@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
+    VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -414,6 +415,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 selects an event-based fallback that is also a simpler debugging
     # baseline for overlap issues.
     "VLLM_DEEPEPLL_RECV_HOOK": _bool("VLLM_DEEPEPLL_RECV_HOOK", True),
+    # Per-rank DeepEP low-latency token capacity. 0 sizes the RDMA buffer and
+    # batched expert workspaces by max_num_batched_tokens; a positive value
+    # caps both and splits larger MoE batches into collective chunks.
+    "VLLM_SAIL_DEEPEP_LL_MAX_TOKENS": _int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
     # -- Profiling (opt-in; see vllm_sail/profiling/) ------------------------
     "VLLM_SAIL_NVTX_PROFILE": _bool(
         "VLLM_SAIL_NVTX_PROFILE",

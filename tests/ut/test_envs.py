@@ -59,6 +59,7 @@ INT_DEFAULTS = {
     "MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS": 2,
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
     "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
+    "DEEPEP_LL_MAX_TOKENS": 0,
 }
 BACKENDS = ("MOE_BACKEND", "DENSE_BACKEND")
 # String env vars with a non-None default.

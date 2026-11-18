@@ -40,6 +40,7 @@ application in the allowlist.
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | Enable the optimized token-group quantization path |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | Use Triton dynamic per-token INT8 quantization |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | Use the deferred receive hook; `0` selects the event-based fallback |
+| `VLLM_SAIL_DEEPEP_LL_MAX_TOKENS` | `0` | Cap per-rank DeepEP LL buffers/workspaces and chunk larger batches; `0` uses `max_num_batched_tokens` |
 
 For example, to request the MoE DeepGEMM backend:
 
