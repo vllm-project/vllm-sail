@@ -164,11 +164,17 @@ def kernel_apply(modules):
     return run, state
 
 
-def test_kernel_chunk_rounds_use_dp_global_max(kernel_apply):
+@pytest.mark.parametrize(
+    "local_sizes,rounds,reads", [([512, 512, 0, 0], 1, 0), (None, 2, 1)]
+)
+def test_kernel_chunk_rounds_use_sp_local_or_dp_global_max(
+    kernel_apply, local_sizes, rounds, reads
+):
     run, state = kernel_apply
     state.capacity, state.max_tokens = 512, 1023
+    state.metadata.local_sizes = local_sizes
     assert run(512).rows == list(range(1, 513))
-    assert len(state.outputs) == 2 and state.dp_reads == 1
+    assert len(state.outputs) == rounds and state.dp_reads == reads
 
 
 @pytest.mark.parametrize(

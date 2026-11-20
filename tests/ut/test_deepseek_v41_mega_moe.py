@@ -162,14 +162,29 @@ def test_step5_megamoe_enables_stage_local_sp_with_pp(megamoe_patch, pp):
     assert not h.step5_model._step5_use_sequence_parallel(config)
 
 
-def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(megamoe_patch):
-    """Excluded tail layers stay BF16 with explicit SP and unchanged param names."""
+@pytest.mark.parametrize(
+    "backend,model_sp,supported_sp,moe_sp",
+    [
+        ("deepep_low_latency", True, True, True),
+        ("deepep_low_latency", False, True, False),
+        ("deepep_low_latency", True, False, False),
+        ("allgather_reducescatter", True, True, False),
+        ("deepep_high_throughput", True, True, False),
+    ],
+)
+def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(
+    megamoe_patch, backend, model_sp, supported_sp, moe_sp
+):
+    """Only supported LL tails retain their input shards; other backends stay replicated."""
     h = megamoe_patch
     h.patch.install()
     quant = h.quant_cls()
     quant.ignored_layers = ["model.layers.88.moe.experts.w13_weight"]
     config = SimpleNamespace(
-        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe")
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+        parallel_config=SimpleNamespace(
+            all2all_backend=backend, use_sequence_parallel_moe=supported_sp
+        ),
     )
     kwargs = dict(
         num_experts=256,
@@ -178,7 +193,7 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(megamoe_patch):
         intermediate_size=2048,
         quant_config=quant,
         prefix="model.layers.88.moe.experts",
-        sequence_parallel=True,
+        sequence_parallel=model_sp,
         activation="swiglustep",
         activation_clamp=7.0,
         renormalize=True,
@@ -190,8 +205,8 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(megamoe_patch):
     assert result.fallback
     assert result.kwargs["prefix"] == kwargs["prefix"]
     assert result.kwargs["quant_config"] is None
-    assert result.kwargs["is_sequence_parallel"] is False
-    assert result.kwargs["runner_args"] == {"sequence_parallel": True}
+    assert result.kwargs["is_sequence_parallel"] is moe_sp
+    assert result.kwargs["runner_args"] == {"sequence_parallel": model_sp}
     assert result.kwargs["reduce_results"]
     assert result.kwargs["router_logits_dtype"] == "fp32"
     assert result.kwargs["skip_padding"] is False
@@ -203,6 +218,143 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(megamoe_patch):
     kwargs["prefix"] = "model.layers.3.moe.experts"
     result = h.step5.Step5MegaMoE(config, **kwargs)
     assert result.kwargs == kwargs
+
+
+class _TailRows:
+    dtype = "bf16"
+
+    def __init__(self, values):
+        self.values = list(values)
+        self.shape = (len(self.values), 1)
+
+    def __getitem__(self, index):
+        if isinstance(index, tuple):
+            index = index[0]
+        return _TailRows(self.values[index])
+
+    def to(self, dtype):
+        return self
+
+    def flatten(self):
+        return self
+
+    def bool(self):
+        return self
+
+    def masked_fill(self, mask, value):
+        return _TailRows(
+            value if padded else row
+            for row, padded in zip(self.values, mask.values, strict=True)
+        )
+
+
+@pytest.mark.parametrize(
+    "moe_sp,with_padding,raises,counts",
+    [
+        (True, True, False, (1, 6)),
+        (False, True, False, (1, 6)),
+        (True, False, True, (96, 96)),
+        (False, True, True, (1, 6)),
+        (True, True, False, (0, 0)),
+        (False, False, False, (0, 0)),
+    ],
+)
+def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
+    moe_sp, with_padding, raises, counts
+):
+    """SP skips the layout round-trip and routes only its local mask and DP counts."""
+    from contextlib import contextmanager, nullcontext
+    from copy import copy
+
+    import numpy as np
+
+    rows = (counts[1] + 3) // 4
+    hidden = _TailRows(range(rows))
+    mask = _TailRows(i == rows - 1 for i in range(rows))
+    metadata = SimpleNamespace(
+        num_tokens_across_dp_cpu=np.array(counts), local_sizes=None
+    )
+    original = SimpleNamespace(is_padding=_TailRows([True] * 96), dp_metadata=metadata)
+    state = {"context": original}
+    calls = []
+
+    @contextmanager
+    def override(context):
+        old = state["context"]
+        state["context"] = context
+        try:
+            yield
+        finally:
+            state["context"] = old
+
+    def gather(x):
+        calls.append("gather")
+        return _TailRows(x.values * 4)
+
+    def shard(x):
+        calls.append("shard")
+        return _TailRows(x.values[rows : 2 * rows])
+
+    class Runner:
+        def __init__(self, *, moe_config):
+            self.moe_config = moe_config
+
+        def forward(self, x, logits):
+            current = state["context"]
+            assert x.shape == logits.shape
+            assert x.shape[0] == (rows if moe_sp else rows * 4)
+            if moe_sp:
+                assert x is hidden and logits is hidden
+                assert current.dp_metadata is metadata
+                assert current.is_padding is (mask if with_padding else None)
+            else:
+                aligned = [((c + 3) // 4) * 4 for c in counts]
+                assert current.dp_metadata.num_tokens_across_dp_cpu.tolist() == aligned
+                assert current.dp_metadata is not metadata
+                if with_padding:
+                    assert current.is_padding.values == mask.values * 4
+                else:
+                    assert current.is_padding is None
+            if raises:
+                raise RuntimeError("tail compute failed")
+            return _TailRows(v + 10 for v in x.values)
+
+    namespace = dict(
+        MoERunner=Runner,
+        copy=copy,
+        nullcontext=nullcontext,
+        get_forward_context=lambda: state["context"],
+        is_forward_context_available=lambda: True,
+        override_forward_context=override,
+        get_tensor_model_parallel_world_size=lambda: 4,
+        sp_all_gather=gather,
+        sp_shard=shard,
+    )
+    cls = function(
+        "vllm_sail/models/step5/mega_moe.py", "PPUStep5BF16MoERunner", namespace
+    )
+    runner = cls(
+        sequence_parallel=True,
+        moe_config=SimpleNamespace(is_sequence_parallel=moe_sp),
+    )
+    if raises:
+        with pytest.raises(RuntimeError, match="tail compute failed"):
+            runner.forward(hidden, hidden, padding=mask if with_padding else None)
+    else:
+        output = runner.forward(hidden, hidden, padding=mask if with_padding else None)
+        expected = [
+            0 if with_padding and i == rows - 1 else i + 10 for i in range(rows)
+        ]
+        assert output.values == expected
+    assert state["context"] is original
+    assert original.is_padding.values == [True] * 96
+    assert metadata.num_tokens_across_dp_cpu.tolist() == list(counts)
+    assert metadata.local_sizes is None
+    assert calls == (
+        []
+        if moe_sp
+        else ["gather"] * (3 if with_padding else 2) + ([] if raises else ["shard"])
+    )
 
 
 def test_megamoe_redirects_late_imports_and_preserves_other_bindings(

@@ -69,7 +69,13 @@ class PPUStep5BF16MoERunner(MoERunner):
 
     def forward(self, hidden_states, router_logits, padding=None):
         context = nullcontext()
-        if self.sequence_parallel:
+        local_sp = self.sequence_parallel and self.moe_config.is_sequence_parallel
+        if local_sp:
+            if is_forward_context_available():
+                local = copy(get_forward_context())
+                local.is_padding = padding
+                context = override_forward_context(local)
+        elif self.sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)
             router_logits = sp_all_gather(router_logits)
             if is_forward_context_available():
@@ -94,7 +100,7 @@ class PPUStep5BF16MoERunner(MoERunner):
                 context = override_forward_context(gathered)
         with context:
             output = super().forward(hidden_states, router_logits)
-        if self.sequence_parallel:
+        if self.sequence_parallel and not local_sp:
             output = sp_shard(output)
         if padding is not None:
             output = output.masked_fill(padding[: output.shape[0], None], 0)

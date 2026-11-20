@@ -114,6 +114,8 @@ def _max_tokens_across_dp() -> int:
     dp_metadata = get_forward_context().dp_metadata
     if dp_metadata is None:
         return 0
+    if dp_metadata.local_sizes is not None:
+        return max(dp_metadata.local_sizes)
     return int(dp_metadata.num_tokens_across_dp_cpu.max())
 
 

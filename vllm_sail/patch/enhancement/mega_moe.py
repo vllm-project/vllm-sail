@@ -145,7 +145,12 @@ def _install_step5():
         fallback.kernel_config.moe_backend = "auto"
         kwargs.pop("activation_clamp")
         sequence_parallel = kwargs.pop("sequence_parallel", False)
-        kwargs["is_sequence_parallel"] = False
+        parallel = vllm_config.parallel_config
+        kwargs["is_sequence_parallel"] = (
+            sequence_parallel
+            and parallel.all2all_backend == "deepep_low_latency"
+            and parallel.use_sequence_parallel_moe
+        )
         kwargs["quant_config"] = None
         with set_current_vllm_config(fallback):
             return FusedMoEFactory(
