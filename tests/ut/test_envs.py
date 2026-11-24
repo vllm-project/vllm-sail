@@ -165,6 +165,7 @@ def test_defaults_and_canonical_snapshot() -> None:
     expected["VLLM_GDN_DECODE_KERNEL"] = "auto"
     expected["VLLM_SAIL_FP8_LOAD_POLICY"] = None
     expected["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] = "flashinfer"
+    expected["VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS"] = 0
     assert envs.snapshot() == expected
     assert set(envs.environment_variables) == set(expected)
     for suffix in (*BOOL_DEFAULTS, *INT_DEFAULTS, *BACKENDS, *STRING_DEFAULTS):

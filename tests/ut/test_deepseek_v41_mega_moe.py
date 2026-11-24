@@ -57,6 +57,7 @@ def megamoe_patch(modules):
 
     platform = SimpleNamespace(ppu=True)
     platform.is_ppu = lambda: platform.ppu
+    platform.is_device_capability = lambda capability: capability == 89
     modules("vllm.platforms", current_platform=platform)
     provider = modules(_MEGAMOE_PROVIDER, DeepGemmMegaMoEExperts=NativeExperts)
     gate_provider = modules(_MEGAMOE_GATE_PROVIDER, bf16_mega_gate=native_gate)
@@ -94,9 +95,26 @@ def megamoe_patch(modules):
         Step5MegaMoE=Step5MoE,
         Step5MegaMoEExperts=NativeExperts,
     )
+
+    class Step5Outer:
+        def __init__(self, vllm_config, prefix=""):
+            self.ep_size = getattr(vllm_config, "ep_size", 32)
+            self.experts = getattr(vllm_config, "experts", None)
+            self.n_logical_experts = self.n_routed_experts = 352
+            self.n_physical_experts = 352
+            self.n_local_physical_experts = 352 // self.ep_size
+            self.n_redundant_experts = 0
+            self.enable_eplb = False
+
+    class Step5Model:
+        def load_weights(self, weights):
+            return set(weights)
+
     step5_model = modules(
         "vllm.models.step5.nvidia.model",
         _step5_use_sequence_parallel=lambda config: False,
+        Step5MoE=Step5Outer,
+        Step5Model=Step5Model,
     )
     modules("torch", float32="fp32")
     modules(
@@ -218,6 +236,128 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(
     kwargs["prefix"] = "model.layers.3.moe.experts"
     result = h.step5.Step5MegaMoE(config, **kwargs)
     assert result.kwargs == kwargs
+
+
+@pytest.mark.parametrize(
+    "static,capability,overlap,ultra,fuse_router",
+    [
+        (0, 80, True, False, True),
+        (0, 89, False, False, False),
+        (0, 89, True, False, False),
+        (32, 89, False, True, True),
+    ],
+)
+def test_step5_enhancement_and_performance_install_together(
+    megamoe_patch, modules, monkeypatch, static, capability, overlap, ultra, fuse_router
+):
+    h = megamoe_patch
+    monkeypatch.setenv("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", str(static))
+    monkeypatch.setenv("VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP", str(int(overlap)))
+    monkeypatch.setenv("VLLM_SAIL_MEGA_MOE_ULTRA_EP", str(int(ultra)))
+    monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", str(int(fuse_router)))
+    h.platform.is_device_capability = lambda requested: requested == capability
+    modules("vllm.envs", VLLM_BATCH_INVARIANT=False, VLLM_MOE_SKIP_PADDING=False)
+    modules(
+        "vllm.forward_context",
+        get_forward_context=lambda: None,
+        is_forward_context_available=lambda: False,
+    )
+    modules(
+        "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
+        vllm_topk_sigmoid=lambda *args, **kwargs: None,
+    )
+    modules(
+        "vllm_sail.models.step5.ops.fused_router",
+        _reduce_router_kernel=object(),
+        register_ops=lambda: None,
+    )
+    modules("vllm_sail.models.step5.mega_moe_dispatch", register_ops=lambda: None)
+
+    class Target:
+        def load_weights(self, weights):
+            return set(weights)
+
+    class Shared:
+        pass
+
+    monkeypatch.setattr(h.step5_model, "Step5ForCausalLM", Target, raising=False)
+    original_init = h.step5_model.Step5MoE.__init__
+
+    def init(self, config, prefix=""):
+        original_init(self, config, prefix)
+        self.share_expert = Shared()
+        self.use_sequence_parallel = True
+
+    monkeypatch.setattr(h.step5_model.Step5MoE, "__init__", init)
+    monkeypatch.setattr(
+        h.step5_model.Step5MoE, "forward", lambda *args: "original", raising=False
+    )
+    h.patch.install()
+    constructor = h.step5_model.Step5MoE.__init__
+    performance = load_patch("vllm_sail/patch/performance/step5_fused_router.py")
+    performance.install()
+    assert h.step5_model.Step5MoE.__init__ is constructor
+    routed = h.ppu()
+    routed.num_experts = 384 if static else 352
+    routed.num_logical_experts = 352
+    routed.num_local_experts = 6 if static else 11
+    outer = h.step5_model.Step5MoE(
+        SimpleNamespace(
+            ep_size=64 if static else 32,
+            experts=SimpleNamespace(routed_experts=routed),
+        )
+    )
+    if capability == 89 and (overlap or ultra):
+        assert routed._sail_shared_expert() is outer.share_expert
+        assert routed._sail_sequence_parallel is True
+    else:
+        assert not hasattr(routed, "_sail_shared_expert")
+    assert (
+        outer.n_physical_experts,
+        outer.n_local_physical_experts,
+        outer.n_redundant_experts,
+    ) == ((384, 6, 32) if static else (352, 11, 0))
+
+
+def test_static_bf16_factory_receives_physical_allocation_and_logical_router(
+    megamoe_patch,
+    modules,
+    monkeypatch,
+):
+    monkeypatch.setenv("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", "32")
+    h = megamoe_patch
+    h.patch.install()
+    router = object()
+    bound = []
+
+    def static_kwargs(kwargs):
+        assert kwargs["num_experts"] == 352
+        return dict(num_experts=384, router=router)
+
+    modules(
+        "vllm_sail.models.step5.static_experts",
+        static_bf16_kwargs=static_kwargs,
+        bind_static_router=lambda runner: bound.append(runner) or runner,
+    )
+    quant = h.quant_cls()
+    quant.ignored_layers = ["model.layers.88.moe.experts.w13_weight"]
+    result = h.step5.Step5MegaMoE(
+        SimpleNamespace(
+            kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+            parallel_config=SimpleNamespace(
+                all2all_backend="deepep_low_latency", use_sequence_parallel_moe=True
+            ),
+        ),
+        num_experts=352,
+        quant_config=quant,
+        prefix="model.layers.88.moe.experts",
+        sequence_parallel=True,
+        activation_clamp=7.0,
+    )
+    assert result.kwargs["num_experts"] == 384
+    assert result.kwargs["router"] is router
+    assert bound == [result]
+    assert result.kwargs["is_sequence_parallel"] is True
 
 
 class _TailRows:

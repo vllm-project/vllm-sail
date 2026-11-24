@@ -116,7 +116,6 @@ def install() -> None:
         return
 
     import functools
-    from weakref import ref
 
     import torch
     from vllm import envs as vllm_envs
@@ -136,23 +135,11 @@ def install() -> None:
         register_ops()
     original_forward = model.Step5MoE.forward
     original_load = model.Step5ForCausalLM.load_weights
-    original_init = model.Step5MoE.__init__
 
     if optimize_dispatch:
         from vllm_sail.models.step5 import mega_moe_dispatch
 
         mega_moe_dispatch.register_ops()
-
-        @patch(model.__name__, "Step5MoE.__init__", **meta)
-        @functools.wraps(original_init)
-        def init(self, *args, **kwargs):
-            original_init(self, *args, **kwargs)
-            # PPU MODIFICATION: begin — the opaque dispatch resolves the current layer.
-            experts = getattr(self.experts, "routed_experts", None)
-            if isinstance(experts, PPUStep5MegaMoEExperts):
-                experts._sail_shared_expert = ref(self.share_expert)
-                experts._sail_sequence_parallel = self.use_sequence_parallel
-            # PPU MODIFICATION: end
 
     @patch(model.__name__, "Step5ForCausalLM.load_weights", **meta)
     @functools.wraps(original_load)

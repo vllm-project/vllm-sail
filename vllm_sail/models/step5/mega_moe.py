@@ -25,6 +25,11 @@ from vllm_sail import envs
 from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_mega_moe import (
     PPUDeepGemmMegaMoEExperts,
 )
+from vllm_sail.models.step5.expert_layout import (
+    build_ep64_layout,
+    build_replica_table,
+    remap_topk_ids,
+)
 from vllm_sail.utils.deep_gemm_mega import mega_moe_api
 
 _FP8_CHANNELWISE = "fp8_channelwise"
@@ -156,12 +161,24 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         if activation == "swiglustep" and activation_clamp != 7.0:
             raise ValueError("Step5 swiglustep requires activation_clamp=7.0")
         group = get_ep_group().device_group
+        logical_experts = num_experts
+        self.static_expert_ids = None
+        if envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS:
+            if group.size() != 64 or num_experts != 352:
+                raise ValueError(
+                    "Static Step5 experts require EP64 and 352 logical experts"
+                )
+            self.static_expert_ids = build_ep64_layout()[
+                group.rank() * 6 : group.rank() * 6 + 6
+            ]
+            num_experts = 384
         if num_experts % group.size():
             raise ValueError("MegaMoE experts must divide evenly across EP ranks")
         local_experts = num_experts // group.size()
         super().__init__(
             vllm_config,
             num_experts=num_experts,
+            num_logical_experts=logical_experts,
             num_local_experts=local_experts,
             experts_start_idx=group.rank() * local_experts,
             top_k=top_k,
@@ -198,6 +215,22 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         if self.ultra_ep_requested:
             self._ultra_ep_compilation = vllm_config.compilation_config
             self._ultra_ep_sp_size = parallel.tensor_parallel_size
+        self.register_buffer("static_replica_table", None, persistent=False)
+        if self.static_expert_ids is not None:
+            self.static_replica_table = torch.tensor(
+                build_replica_table(build_ep64_layout()),
+                dtype=torch.int64,
+                device=self.w13_weight.device,
+            )
+
+    def _map_global_expert_id(self, expert_id):
+        if self.static_expert_ids is None:
+            return super()._map_global_expert_id(expert_id)
+        return [
+            local
+            for local, logical in enumerate(self.static_expert_ids)
+            if logical == expert_id
+        ]
 
     def prepare_weights(self):
         if not self.ready:
@@ -342,9 +375,14 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         )
         bank = "w2" if weight_name.startswith("w2_") else "w13"
         count = loaded_weight.shape[0]
-        if count not in (self.num_experts, self.num_local_experts):
-            raise ValueError("Invalid fused Step5 MegaMoE expert count")
-        start = 0 if count == self.num_experts else self.experts_start_idx
+        if self.static_expert_ids is not None:
+            if count != self.num_logical_experts:
+                raise ValueError("Static Step5 bank must contain all logical experts")
+            start = 0
+        else:
+            if count not in (self.num_experts, self.num_local_experts):
+                raise ValueError("Invalid fused Step5 MegaMoE expert count")
+            start = 0 if count == self.num_experts else self.experts_start_idx
         for index in range(count):
             expert_id = start + index
             value = loaded_weight[index]
@@ -477,6 +515,10 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
             else:
                 topk_ids = torch.where(padding[:tokens, None], -1, topk_ids)
                 topk_weights = torch.where(padding[:tokens, None], 0, topk_weights)
+        if self.static_replica_table is not None:
+            topk_ids = remap_topk_ids(
+                topk_ids, self.static_replica_table, get_ep_group().device_group.rank()
+            )
         api = mega_moe_api(self.mma_type)
         l1, l2 = self._kernel_weights(api)
         replica_kwargs = {}
