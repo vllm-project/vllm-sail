@@ -3872,6 +3872,10 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
+    if tier == "forward_perf" and (
+        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+    ):
+        raise ValidationError("The forward prefill policy requires a TP recipe")
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -4892,8 +4896,8 @@ def _validate_forward_groups(groups: Any, *, context: str) -> None:
     fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
     _check_keys(
         groups,
-        allowed={"prefill", "decode"},
-        required={"prefill", "decode"},
+        allowed={"prefill"},
+        required={"prefill"},
         context=context,
     )
     names = set()
