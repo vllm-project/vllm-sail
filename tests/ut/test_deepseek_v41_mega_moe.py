@@ -258,6 +258,10 @@ def test_step5_enhancement_and_performance_install_together(
     h.platform.is_device_capability = lambda requested: requested == capability
     modules("vllm.envs", VLLM_BATCH_INVARIANT=False, VLLM_MOE_SKIP_PADDING=False)
     modules(
+        "vllm.model_executor.layers.fused_moe.router.routing_simulator_router",
+        RoutingSimulatorRouter=type("RoutingSimulatorRouter", (), {}),
+    )
+    modules(
         "vllm.forward_context",
         get_forward_context=lambda: None,
         is_forward_context_available=lambda: False,
@@ -436,8 +440,9 @@ def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
         return _TailRows(x.values[rows : 2 * rows])
 
     class Runner:
-        def __init__(self, *, moe_config):
+        def __init__(self, *, moe_config, router):
             self.moe_config = moe_config
+            self.router = router
 
         def forward(self, x, logits):
             current = state["context"]
@@ -461,6 +466,7 @@ def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
 
     namespace = dict(
         MoERunner=Runner,
+        RoutingSimulatorRouter=type("RoutingSimulatorRouter", (), {}),
         copy=copy,
         nullcontext=nullcontext,
         get_forward_context=lambda: state["context"],
@@ -476,6 +482,7 @@ def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
     runner = cls(
         sequence_parallel=True,
         moe_config=SimpleNamespace(is_sequence_parallel=moe_sp),
+        router=object(),
     )
     if raises:
         with pytest.raises(RuntimeError, match="tail compute failed"):
@@ -902,7 +909,7 @@ def megamoe_platform_gate(modules):
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         model_config=SimpleNamespace(),
-        parallel_config=SimpleNamespace(enable_eplb=True),
+        parallel_config=SimpleNamespace(enable_eplb=True, use_ubatching=False),
         compilation_config=SimpleNamespace(custom_ops=[]),
         attention_config=SimpleNamespace(),
         speculative_config=None,

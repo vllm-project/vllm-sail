@@ -236,6 +236,15 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        if vllm_config.parallel_config.use_ubatching:
+            from vllm_sail.registry.simulated_router import uniform_simulation_enabled
+
+            if uniform_simulation_enabled():
+                raise ValueError(
+                    "SAIL uniform routing simulation does not support microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size 1."
+                )
+
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401

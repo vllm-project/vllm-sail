@@ -32,6 +32,7 @@ def config(**overrides):
             enable_expert_parallel=True,
             enable_eplb=False,
             enable_dbo=False,
+            use_ubatching=False,
             all2all_backend="deepep_low_latency",
             eplb_config=NS(num_redundant_experts=0),
         ),

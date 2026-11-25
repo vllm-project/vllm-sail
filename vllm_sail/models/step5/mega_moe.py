@@ -7,14 +7,25 @@ from inspect import signature
 from types import SimpleNamespace
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.config import CUDAGraphMode
-from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.distributed import (
+    get_ep_group,
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
     override_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    _get_padding_mask,
+)
+from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+    RoutingSimulatorRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import replace_parameter
@@ -65,10 +76,49 @@ def _fp8_channelwise_config(quant_config, prefix, experts):
     )
 
 
+class PPUStep5BF16SimulationRouter(RoutingSimulatorRouter):
+    def __init__(self, *args, synchronize_tp=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.synchronize_tp = synchronize_tp
+
+    def _compute_routing(
+        self, hidden_states, router_logits, indices_type, *, input_ids=None
+    ):
+        weights, ids = super()._compute_routing(
+            hidden_states, router_logits, indices_type, input_ids=input_ids
+        )
+        if self.synchronize_tp:
+            # Replicated tokens need one Top8 before expert-partition filtering.
+            ids = get_tp_group().broadcast(ids, src=0)
+        padding = _get_padding_mask(weights.shape[0])
+        if padding is not None:
+            ids.masked_fill_(padding[:, None], -1)
+            weights.masked_fill_(padding[:, None], 0)
+        return weights, ids
+
+
 class PPUStep5BF16MoERunner(MoERunner):
     """Tail layers stay BF16 and accept in-stage SP padding."""
 
     def __init__(self, *, sequence_parallel=False, **kwargs):
+        router = kwargs["router"]
+        logical_router = getattr(router, "logical_router", router)
+        if isinstance(logical_router, RoutingSimulatorRouter) and (
+            vllm_envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
+            in {"uniform_random", "fused_uniform_random"}
+        ):
+            masked_router = PPUStep5BF16SimulationRouter(
+                logical_router.top_k,
+                logical_router.global_num_experts,
+                logical_router.kernel_routing_method_type,
+                eplb_state=logical_router.eplb_state,
+                synchronize_tp=not kwargs["moe_config"].is_sequence_parallel,
+            )
+            masked_router.set_capture_fn(logical_router.capture_fn)
+            if logical_router is router:
+                kwargs["router"] = masked_router
+            else:
+                router.logical_router = masked_router
         super().__init__(**kwargs)
         self.sequence_parallel = sequence_parallel
 

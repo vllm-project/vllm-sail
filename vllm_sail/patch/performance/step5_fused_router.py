@@ -120,8 +120,14 @@ def install() -> None:
     import torch
     from vllm import envs as vllm_envs
     from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    # PPU MODIFICATION: begin
+    from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
+        RoutingSimulatorRouter,
+    )
     from vllm.models.step5.nvidia import model
 
+    # PPU MODIFICATION: end
     from vllm_sail.models.step5.mega_moe import PPUStep5MegaMoEExperts
     from vllm_sail.models.step5.ops.fused_router import register_ops
     from vllm_sail.patch.utils import patch
@@ -179,6 +185,9 @@ def install() -> None:
             and bf16_weight.device == hidden_states.device
             and not self.enable_eplb
             and not vllm_envs.VLLM_BATCH_INVARIANT
+            # PPU MODIFICATION: begin
+            and not isinstance(router, RoutingSimulatorRouter)
+            # PPU MODIFICATION: end
             and router.scoring_func == "sigmoid"
             and router.top_k == 8
             and router.capture_fn is None

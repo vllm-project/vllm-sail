@@ -75,6 +75,19 @@ unsupported-op stub. Its fused MTP kernel applies only to eligible batches;
 other batches use the existing Triton path. The new HGGC port still requires
 native build and device correctness verification before deployment.
 
+## Simulated MoE routing
+
+Set `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fused_uniform_random` for PPU
+benchmarks: it generates Top8 distinct IDs for 352 experts with FP32 unit
+weights, requiring modular experts and native `_ppu_C.step5_uniform_random`.
+Other supported shapes use reference routing. Compare against `uniform_random`
+with the same modular backend. Disable microbatching (`--enable-dbo` off,
+`--ubatch-size 1`); direct graphs in `vllm bench forward` are unsupported.
+For distributed Step5 TP/EP runs, use `--moe-backend deep_gemm_mega_moe`
+to synchronize replicated BF16 tail routing.
+These strategies are only for profiling/benchmarks, not balanced assignments
+or valid inference outputs. Validate on hardware before reporting performance.
+
 ## Step5 configuration lifetime
 
 All `VLLM_SAIL_STEP5_*` settings and `VLLM_STEP5_INDEXER_FP8_AS_FP16` use the
