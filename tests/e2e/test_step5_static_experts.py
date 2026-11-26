@@ -63,6 +63,64 @@ def test_sp_sharded_small_batches_use_both_replicas(
     assert selected.count(0) == selected.count(192) == 8 * tokens_per_dp
 
 
+@pytest.mark.ppu
+@pytest.mark.cap89
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("rows", [1, 257])
+def test_ppu_remap_matches_torch_without_intermediate_aten_ops(dtype, rows):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from vllm.platforms import current_platform
+
+    assert current_platform.is_ppu()
+    table = torch.tensor(build_replica_table(build_ep64_layout()))
+    ids = (torch.arange(rows * 8, dtype=dtype).remainder(360) - 8).reshape(rows, 8)
+    expected = remap_topk_ids(ids, table, 4)
+    device_table = torch.cat((table[:1], table)).to("cuda")[1:]
+    device_ids = (
+        torch.cat((ids.new_zeros(1), ids.flatten())).to("cuda")[1:].view_as(ids)
+    )
+    intermediate_ops = []
+
+    class RecordIntermediates(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func not in (
+                torch.ops.aten.empty_like.default,
+                torch.ops.aten.empty.memory_format,
+            ):
+                intermediate_ops.append(str(func))
+            return func(*args, **(kwargs or {}))
+
+    with RecordIntermediates():
+        actual = remap_topk_ids(device_ids, device_table, 4)
+    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(device_ids.cpu(), ids)
+    assert not intermediate_ops
+    torch.testing.assert_close(
+        remap_topk_ids(device_ids[:, ::2], device_table, 4).cpu(), expected[:, ::2]
+    )
+    with RecordIntermediates():
+        empty = remap_topk_ids(device_ids[:0], device_table, 4)
+    assert empty.shape == (0, 8) and empty.dtype == dtype
+    assert not intermediate_ops
+
+
+@pytest.mark.ppu
+@pytest.mark.cap89
+def test_ppu_remap_replay_reads_new_ids_and_masks_out_of_range():
+    from vllm.platforms import current_platform
+
+    assert current_platform.is_ppu()
+    table = torch.tensor(build_replica_table(build_ep64_layout()), device="cuda")
+    ids = torch.zeros((1, 8), dtype=torch.int64, device="cuda")
+    remap_topk_ids(ids, table, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = remap_topk_ids(ids, table, 4)
+    ids.copy_(torch.tensor([[0, 31, 32, 351, -7, 352, 383, 2**32 + 1]]))
+    graph.replay()
+    assert actual.tolist() == [[192, 378, 1, 383, -1, -1, -1, -1]]
+
+
 def test_router_captures_logical_ids_before_static_mapping(upstream_source_root):
     scope = dict(torch=torch, ABC=ABC, abstractmethod=abstractmethod)
     path = upstream_source_root / "vllm/model_executor/layers/fused_moe/router"

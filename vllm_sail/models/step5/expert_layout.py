@@ -88,9 +88,29 @@ def sync_static_metadata(moe):
 def remap_topk_ids(topk_ids, replica_table, source_ep_rank: int):
     import torch
 
-    rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
     # Single-token SP batches only occupy TP rank 0; mix in the DP rank.
     phase = source_ep_rank + source_ep_rank // 4
+    if (
+        topk_ids.is_cuda
+        and topk_ids.ndim == 2
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_contiguous()
+        and not topk_ids.is_neg()
+        and replica_table.device == topk_ids.device
+        and replica_table.shape == (352, 2)
+        and replica_table.dtype == torch.int64
+        and replica_table.is_contiguous()
+        and not replica_table.is_neg()
+    ):
+        from vllm.platforms import current_platform
+
+        if current_platform.is_ppu():
+            from vllm_sail.models.step5.ops.route_padding import remap_static_ids
+
+            with torch.cuda.device(topk_ids.device):
+                return remap_static_ids(topk_ids, replica_table, phase & 1)
+
+    rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
     choices = ((rows + phase) & 1).unsqueeze(1)
     mapped = replica_table[topk_ids.clamp_min(0).long(), choices]
     return torch.where(topk_ids < 0, -1, mapped).to(topk_ids.dtype)
