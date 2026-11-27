@@ -16,6 +16,7 @@ from vllm_sail import envs
 
 BOOL_DEFAULTS = {
     "STEP5_MEGA_MOE_OVERLAP": True,
+    "STEP5_TP_DENSE_FFN": False,
     "MEGA_MOE_ULTRA_EP": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
