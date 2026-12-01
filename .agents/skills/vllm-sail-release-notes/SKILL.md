@@ -78,7 +78,7 @@ Using the evidence bundle and any manual internal test inputs, produce two files
    - Include the exact `generate_notes.md` output inside the collapsible `<details>` block under *Full Changelog & Contributors*.
 
 2. **`dingtalk-signoff-checklist.md`** following [references/dingtalk-signoff-template.md](references/dingtalk-signoff-template.md):
-   - Group sign-off items by owner role (`@发版/工程负责人`, `@M890 CI / 模型负责人`, `@810E 验收负责人`, `@性能验收负责人`, `@相关特性 Owner`).
+   - Group sign-off items by owner role (`@Release/Infra Owner`, `@M890 CI / Model Owner`, `@810E Verification Owner`, `@Perf Owner`, `@Feature Owner`).
    - Surface all automatically detected conflicts upfront (for example, SDK version mismatches between `release-manifest.json` and runtime notes, or limitations superseded by later backports).
    - State the 24-hour cut-off policy: unconfirmed Verified model rows downgrade to `Experimental / Code Integrated`; performance numbers missing conditions are removed.
 
