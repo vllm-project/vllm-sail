@@ -187,6 +187,7 @@ def cpu_megamoe(monkeypatch, modules):
         envs=envs,
         sail_envs=envs,
         _FP8_CHANNELWISE="fp8_channelwise",
+        _INT8_CHANNELWISE="int8_channelwise",
         DeepGemmMegaMoEExperts=torch.nn.Module,
         MEGA_MOE_MXFP4="MXFP4",
         MEGA_MOE_FORMATS=MEGA_MOE_FORMATS,
