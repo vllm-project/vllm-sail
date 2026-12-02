@@ -7,13 +7,26 @@ to support PPU-specific quantization schemes (INT8/INT4 channelwise,
 FP8 channelwise dense + FP4 MoE mixed-precision).
 """
 
-import re
+from __future__ import annotations
 
-from vllm.config import VllmConfig
+import re
+from typing import TYPE_CHECKING
+
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4ForCausalLM as NvidiaDeepseekV4ForCausalLM,
 )
+from vllm.platforms import current_platform
+
+from vllm_sail.models.deepseek_v4.indexer import graph_warmup
+
+if TYPE_CHECKING:
+    import torch
+    from vllm.sequence import IntermediateTensors
+
+    from vllm_sail.models.deepseek_v4.model_state import DeepseekV4ModelState
 
 
 def _make_deepseek_v4_weights_mapper(
@@ -124,3 +137,29 @@ class DeepseekV4ForCausalLM(NvidiaDeepseekV4ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if selected_mapper is not None:
             self.hf_to_vllm_mapper = selected_mapper
+
+    @staticmethod
+    def get_model_state_cls() -> type[DeepseekV4ModelState]:
+        from vllm_sail.models.deepseek_v4.model_state import DeepseekV4ModelState
+
+        return DeepseekV4ModelState
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        *,
+        is_graph_capture_input: bool = False,
+    ) -> torch.Tensor | IntermediateTensors:
+        forward = super().forward
+        if (
+            not is_graph_capture_input
+            or not current_platform.is_ppu()
+            or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        ):
+            return forward(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+        with graph_warmup():
+            return forward(input_ids, positions, intermediate_tensors, inputs_embeds)

@@ -12,6 +12,8 @@ Registered architectures (cross-checked against the PPU fork):
 
 * ``DeepseekV4ForCausalLM`` -> ``vllm_sail.models.deepseek_v4.model`` —
   the fork's ``ppu/model.py`` (A-status, ported in Phase 3).
+* ``DeepseekV4ForConditionalGeneration`` -> ``vllm_sail.models.deepseek_v4.vl_model`` —
+  forwards the graph warmup marker to the text model.
 * ``DeepSeekV4MTPModel`` -> ``vllm_sail.models.deepseek_v4.mtp`` — the
   fork's ``ppu/mtp.py``.
 * ``DSparkDraftModel`` -> ``vllm_sail.models.deepseek_v4.dspark`` — injects
@@ -69,6 +71,9 @@ _REQUIRED_PPU_MODELS: dict[str, str] = {
 
 #: Optional overrides may fail independently without disabling DeepSeek V4.
 _OPTIONAL_PPU_MODELS: dict[str, str] = {
+    "DeepseekV4ForConditionalGeneration": (
+        "vllm_sail.models.deepseek_v4.vl_model:DeepseekV4ForConditionalGeneration"
+    ),
     "MiniMaxM3SparseForCausalLM": (
         "vllm_sail.models.minimax_m3:MiniMaxM3SparseForCausalLM"
     ),
