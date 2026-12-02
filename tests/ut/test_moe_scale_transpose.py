@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Preserve the activation-scale layout selected by the FP8 backend."""
 
+import ast
 from enum import Enum
 from types import ModuleType
 from types import SimpleNamespace as NS
 
 import pytest
 
-from tests.support.source import function
+from tests.support.source import PACKAGE_ROOT, definition, function
 
 PATCH = "vllm_sail/patch/enhancement/fused_moe_ppu.py"
 
@@ -199,6 +200,61 @@ def test_real_per_tensor_config_refills_derived_storage(
         assert second.gemm1_alpha == alpha and second.gemm1_beta == beta
 
 
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("block_shape", [None, [128, 128]])
+def test_fp8_oracle_prepares_ppu_deepgemm_experts_weights(
+    modules, upstream_source_root, block_shape
+):
+    expert_root = PACKAGE_ROOT / "vllm_sail/model_executor/layers/fused_moe/experts"
+    prepare = function(
+        expert_root / "deep_gemm_moe.py", "PPUDeepGemmExperts.prepare_fp8_weights", {}
+    )
+    batched_definition = definition(
+        expert_root / "batched_deep_gemm_moe.py", "PPUBatchedDeepGemmExperts"
+    )
+    assignment = next(
+        node
+        for node in batched_definition.body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "prepare_fp8_weights"
+    )
+    standard = type(
+        "PPUDeepGemmExperts", (), {"prepare_fp8_weights": staticmethod(prepare)}
+    )
+    batched_prepare = eval(
+        compile(ast.Expression(assignment.value), "<batched FP8 preparation>", "eval"),
+        {"PPUDeepGemmExperts": standard},
+    )
+    batched = type(
+        "PPUBatchedDeepGemmExperts", (), {"prepare_fp8_weights": batched_prepare}
+    )
+    convert = function(
+        upstream_source_root / "vllm/model_executor/layers/fused_moe/oracle/fp8.py",
+        "convert_to_fp8_moe_kernel_format",
+        {},
+    )
+
+    weights = tuple(object() for _ in range(4))
+    prepared = tuple(object() for _ in range(4))
+    calls = []
+
+    def prepare_block(*args):
+        calls.append(args)
+        return prepared
+
+    modules(
+        "vllm.model_executor.layers.quantization.utils.fp8_utils",
+        prepare_fp8_moe_layer_for_deepgemm=prepare_block,
+    )
+    layer = NS() if block_shape is None else NS(weight_block_size=block_shape)
+    for expert_cls in (standard, batched):
+        got = convert(expert_cls, layer, *weights, None, None)
+        assert got == (weights if block_shape is None else prepared)
+    assert calls == (
+        [] if block_shape is None else [(*weights, tuple(block_shape))] * 2
+    )
+
+
 @pytest.mark.requires_runtime
 @pytest.mark.upstream_source
 @pytest.mark.parametrize(
@@ -264,30 +320,28 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
     oracle = (
         upstream_source_root / f"vllm/model_executor/layers/fused_moe/oracle/{kind}.py"
     )
-    enum_name = "Fp8MoeBackend" if kind == "fp8" else "Mxfp4MoeBackend"
-    backend = function(oracle, enum_name, {"Enum": Enum})
     if kind == "fp8":
-        original_namespace = {
-            "torch": torch,
-            "Fp8MoeBackend": backend,
-            "move_parameter": move,
-            "set_kernel_parameter": set_kernel,
-        }
-        function(oracle, "_humming_fp8_weight_schema", original_namespace)
-        original = function(
-            oracle, "convert_to_fp8_moe_kernel_format", original_namespace
+        modules(
+            "vllm.model_executor.utils",
+            move_parameter=move,
+            set_kernel_parameter=set_kernel,
         )
-        adapt = function(
-            "vllm_sail/registry/moe_backends/fp8.py",
+        expert_path = oracle.parent.parent / "experts/fused_humming_moe.py"
+        namespace = {"torch": torch}
+        function(expert_path, "_humming_fp8_weight_schema", namespace)
+        prepare = function(
+            expert_path, "HummingExpertsBase.prepare_fp8_weights", namespace
+        )
+        experts_cls = type(
+            "HummingExperts", (), {"prepare_fp8_weights": staticmethod(prepare)}
+        )
+        convert_weights = function(
+            oracle,
             "convert_to_fp8_moe_kernel_format",
-            {
-                "_upstream_convert": original,
-                "Fp8MoeBackend": NS(
-                    PPU_DEEPGEMM=object(), BATCHED_PPU_DEEPGEMM=object()
-                ),
-            },
+            {},
         )
     else:
+        backend = function(oracle, "Mxfp4MoeBackend", {"Enum": Enum})
         original = function(
             oracle,
             "convert_weight_to_mxfp4_moe_kernel_format",
@@ -308,7 +362,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
         canonical[:] = [torch.full(shape, float(multiplier)) for shape in shapes]
         if kind == "fp8":
             inputs = canonical[4:] if with_inputs else [None, None]
-            result = adapt(backend.HUMMING, layer, *canonical[:4], *inputs)
+            result = convert_weights(experts_cls, layer, *canonical[:4], *inputs)
         else:
             result = adapt(
                 backend.HUMMING, layer, *canonical[:4], activation_key=activation

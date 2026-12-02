@@ -242,6 +242,28 @@ def _fused_act_quant_available() -> bool:
 class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
     """DeepGemm-based fused MoE expert implementation."""
 
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: torch.nn.Module,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        block_shape = getattr(layer, "weight_block_size", None)
+        if block_shape is None:
+            return w13, w2, w13_scale, w2_scale
+
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            prepare_fp8_moe_layer_for_deepgemm,
+        )
+
+        return prepare_fp8_moe_layer_for_deepgemm(
+            w13, w2, w13_scale, w2_scale, tuple(block_shape)
+        )
+
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(moe_config=moe_config, quant_config=quant_config)
         self.block_wise = quant_config.block_shape is not None

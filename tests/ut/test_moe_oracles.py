@@ -552,6 +552,7 @@ def test_wna16_bound_maker_uses_shared_format_guard_before_expert_construction(
         ("int4_emulation_moe", "Int4EmulationTritonExperts"),
         ("rdna3_moe", "Rdna3WNA16Experts"),
         ("rdna3_int4_int8_moe", "Rdna3Int4Int8Experts"),
+        ("rocm_aiter_moe", "AiterInt4Experts"),
         ("xpu_moe", "XPUExpertsWNA16"),
         ("zentorch_moe", "ZentorchExpertsWNA16"),
     ):

@@ -801,10 +801,7 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
 
 
 @pytest.mark.upstream_source
-@pytest.mark.parametrize("name", ["_use_k3_situ_aiter", "_use_k3_situ_int4_gfx942"])
-def test_rocm_requant_does_not_select_aiter_on_ppu(
-    upstream_source_root, monkeypatch, name
-):
+def test_rocm_requant_does_not_select_aiter_on_ppu(upstream_source_root, monkeypatch):
     """PPU's CUDA-compatible identity must not trigger ROCm-specific weight shuffling."""
     platforms = ModuleType("vllm.platforms")
     platforms.current_platform = SimpleNamespace(is_rocm=lambda: False)
@@ -812,10 +809,21 @@ def test_rocm_requant_does_not_select_aiter_on_ppu(
     monkeypatch.setitem(sys.modules, "vllm._aiter_ops", None)
     select = function(
         upstream_source_root / "vllm/model_executor/layers/quantization/mxfp4.py",
-        name,
+        "_use_k3_situ_aiter",
         {},
     )
     assert select(SimpleNamespace()) is False
+
+
+@pytest.mark.upstream_source
+def test_online_int4_moe_remains_rocm_only_on_ppu(upstream_source_root):
+    init = function(
+        upstream_source_root / "vllm/model_executor/layers/quantization/online/int4.py",
+        "Int4PerGroup32OnlineMoEMethod.__init__",
+        {"current_platform": SimpleNamespace(is_rocm=lambda: False)},
+    )
+    with pytest.raises(NotImplementedError, match="only supported on ROCm"):
+        init(SimpleNamespace(), moe=SimpleNamespace())
 
 
 @pytest.mark.upstream_source

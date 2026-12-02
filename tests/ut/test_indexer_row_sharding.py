@@ -60,6 +60,7 @@ def row_shard_case():
         table, slot_mapping, compressed_slots = object(), object(), object()
         config = NS(
             attention_config=NS(sparse_mla_shard_q_min_tokens=4),
+            compilation_config=NS(),
             speculative_config=None,
             model_config=NS(hf_text_config=NS(index_topk=8)),
         )
@@ -72,6 +73,9 @@ def row_shard_case():
         shard_namespace["zigzag_split"] = function(
             shard_path, "zigzag_split", shard_namespace
         )
+        shard_namespace["can_use_sequence_parallel_shardq"] = function(
+            shard_path, "can_use_sequence_parallel_shardq", shard_namespace
+        )
         local_ids = function(shard_path, "ShardQSplit.local_token_ids", shard_namespace)
         split_node = definition(shard_path, "ShardQSplit")
         assert [
@@ -82,15 +86,23 @@ def row_shard_case():
             "num_decode_tokens",
             "token_ids",
             "num_tokens_per_rank",
+            "sequence_parallel",
         ]
 
         class Split:
-            def __init__(self, num_decode_tokens, token_ids, num_tokens_per_rank):
+            def __init__(
+                self,
+                num_decode_tokens,
+                token_ids,
+                num_tokens_per_rank,
+                sequence_parallel=False,
+            ):
                 self.num_decode_tokens = num_decode_tokens
                 self.token_ids, self.num_tokens_per_rank = (
                     token_ids,
                     num_tokens_per_rank,
                 )
+                self.sequence_parallel = sequence_parallel
 
             local_token_ids = property(local_ids)
 
@@ -126,6 +138,7 @@ def row_shard_case():
             vllm_config=config,
             tp_size=2,
             use_shardq=shard,
+            use_sp_shardq=False,
             fused_mqa_topk_eligible=False,
             device="cpu",
             _prefill_split_seq_lens=lambda value: value,
@@ -145,7 +158,7 @@ def row_shard_case():
 
         def split(*args):
             shard_calls.append(args)
-            assert args == (common, config)
+            assert args == (common, config, False)
             return build_split(*args)
 
         def searchsorted(sorted_values, values, right=False, out_int32=False, out=None):

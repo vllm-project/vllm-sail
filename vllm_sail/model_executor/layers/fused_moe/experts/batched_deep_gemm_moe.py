@@ -33,6 +33,9 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+    PPUDeepGemmExperts,
+)
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     downcast_to_mxfp4,
 )
@@ -971,6 +974,8 @@ def silu_mul_mxfp4_quant_masked(
 
 
 class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
+    prepare_fp8_weights = staticmethod(PPUDeepGemmExperts.prepare_fp8_weights)
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,

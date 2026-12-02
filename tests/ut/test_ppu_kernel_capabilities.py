@@ -2286,22 +2286,25 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
     platform = ns(get_device_capability=lambda **kw: ns(to_int=lambda: capability))
     platform.is_device_capability_family = lambda value: family(platform, value)
     platform.is_device_capability = lambda value: capability == value
+    platform.has_device_capability = lambda value: capability >= value
 
     def forbidden(*args, **kwargs):
-        pytest.fail("PPU 80/89 must not call the SM100 compute stub")
+        pytest.fail("PPU 80/89 must not call an NVIDIA fused HC path")
 
     torch_boundary = ns(
-        bfloat16="bf16", ops=ns(_C=ns(qwen4_exp_hc_up_gate_mix=forbidden))
+        bfloat16="bf16",
+        float16="fp16",
+        ops=ns(_C=ns(qwen4_exp_hc_up_gate_mix=forbidden)),
     )
-    supported = function(
-        source / "models/qwen4_exp/nvidia/ops/hc.py",
-        "hc_up_gate_mix_supported",
-        {"torch": torch_boundary, "current_platform": platform},
-    )
+    ops_path = source / "models/qwen4_exp/nvidia/ops/hc.py"
+    namespace = {"torch": torch_boundary, "current_platform": platform}
+    small_m = function(ops_path, "hc_up_gate_mix_small_m_supported", namespace)
+    tcgen05 = function(ops_path, "hc_up_gate_mix_tcgen05_supported", namespace)
+    triton = function(ops_path, "hc_up_gate_mix_triton_supported", namespace)
     weight = ns(dtype="bf16", shape=(10240, 320))
-    assert not supported(weight, 4)
+    assert not tcgen05(weight, 4)
     platform.get_device_capability = lambda **kw: ns(to_int=lambda: 100)
-    assert supported(weight, 4)
+    assert tcgen05(weight, 4)
     platform.get_device_capability = lambda **kw: ns(to_int=lambda: capability)
     lowrank, gate, result = object(), object(), object()
     xn = ns(shape=(rows, 10240))
@@ -2322,7 +2325,9 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
         return result
 
     owner = ns(
-        _use_hc_up_gate_mix=supported(weight, 4),
+        _use_hc_up_gate_mix_small_m=small_m(weight, 4),
+        _use_hc_up_gate_mix_tcgen05=tcgen05(weight, 4),
+        _use_hc_up_gate_mix_triton=triton(weight, 4),
         input_mix_weight_up=Linear(),
         hc_count=4,
     )
@@ -2330,9 +2335,10 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
         source / "models/qwen4_exp/nvidia/hyperconnection.py",
         "GatedResidual._up_gate_mix",
         {
-            "MIN_FUSED_UP_M": 512,
+            "current_platform": platform,
             "ReplicatedLinear": Linear,
-            "hc_up_gate_mix": forbidden,
+            "hc_up_gate_mix_tcgen05": forbidden,
+            "hc_up_gate_mix_triton": forbidden,
             "hc_gate_mix": mix,
         },
     )

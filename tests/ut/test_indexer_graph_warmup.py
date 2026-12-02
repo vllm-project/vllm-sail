@@ -58,8 +58,11 @@ def harness(modules, patch_utils_module):
         return indexer.forward(None, "qr", None, "weights", "pos", "rope")
 
     class Manager:
+        def _warmup_for_capture(self, forward_fn):
+            forward_fn()
+
         def capture(self):
-            run()
+            self._warmup_for_capture(run)
             state.capturing = True
             try:
                 return run()

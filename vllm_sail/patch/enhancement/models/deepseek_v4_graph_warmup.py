@@ -11,7 +11,7 @@ from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _GRAPH_WARMUP = ContextVar("ppu_dsv4_graph_warmup", default=False)
 _MANAGER = "vllm.v1.worker.gpu.cudagraph_utils"
-_MANAGER_TARGET = f"{_MANAGER}.CudaGraphManager.capture"
+_MANAGER_TARGET = f"{_MANAGER}.CudaGraphManager._warmup_for_capture"
 _INDEXER = "vllm.models.deepseek_v4.attention"
 _INDEXER_TARGET = f"{_INDEXER}.DeepseekV4Indexer.forward"
 _REMOVE_WHEN = (
@@ -22,21 +22,17 @@ _REMOVE_WHEN = (
 
 @patch(
     _MANAGER,
-    "CudaGraphManager.capture",
+    "CudaGraphManager._warmup_for_capture",
     reason="V2 runner graph warmup must initialize the omitted V4 query path too.",
     remove_when=_REMOVE_WHEN,
 )
-def capture(self, *args, **kwargs):
-    original = getattr(capture, PATCH_MARKER)[_MANAGER_TARGET]
-    return _run_graph_warmup(original, self, args, kwargs)
-
-
-def _run_graph_warmup(original, self, args, kwargs):
+def _warmup_for_capture(self, forward_fn):
+    original = getattr(_warmup_for_capture, PATCH_MARKER)[_MANAGER_TARGET]
     if not current_platform.is_ppu():
-        return original(self, *args, **kwargs)
+        return original(self, forward_fn)
     token = _GRAPH_WARMUP.set(True)
     try:
-        return original(self, *args, **kwargs)
+        return original(self, forward_fn)
     finally:
         _GRAPH_WARMUP.reset(token)
 
