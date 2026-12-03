@@ -20,18 +20,19 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import MoERunner
-from vllm.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsLinearMethod,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.utils.import_utils import has_deep_gemm
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 
 import vllm_sail.envs as ppu_envs
+from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import compute_aligned_M
 from vllm_sail.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
     PPUBatchedDeepGemmExperts,
     PPUBatchedDeepGemmExpertsMXFP4,
@@ -478,20 +479,27 @@ def _bf16_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
     if getattr(module, "bias", None) is not None:
         return False
 
-    # DeepGEMM dense GEMM only supports K-major operands, and the BF16
-    # kernel is only optimized on PPU 1.5 for now.  Its BF16 dense NT
-    # kernel tiles N in pairs and rejects any odd N at JIT time ("BF16 dense
-    # GEMM requires even N"), N == 1 included, so only even N is eligible.
+    # DeepGEMM dense GEMM only supports K-major operands. N support follows
+    # DeepGEMM-for-sail `bf16_gemm_nt`: 890P+ runs any N; otherwise (and on
+    # 810E) N must be even, or take the N=1 GEMV path with K % 8 == 0 and
+    # 16-byte-aligned operands.
     # Keep this in sync with `should_use_deepgemm_for_bf16_linear`, which is
-    # what actually decides the runtime path; skipping an odd N here avoids
-    # warming up (and crashing on) a shape the hot path never sends to
-    # DeepGEMM.
-    if w.ndim != 2 or w.shape[0] % 2 != 0:
+    # what actually decides the runtime path; skipping an unsupported N here
+    # avoids warming up (and crashing on) a shape the hot path never sends
+    # to DeepGEMM.
+    if w.ndim != 2:
         return False
+
+    n, k = w.shape
+    odd_n_ok = current_platform.has_device_capability((8, 9))
+    if n % 2 != 0 and not odd_n_ok:
+        if n != 1 or k % 8 != 0:
+            return False
+        if w.data_ptr() % 16 != 0:
+            return False
 
     return (
         has_deep_gemm()
-        and is_ppu_15()
         and w.dtype == torch.bfloat16
         and w.is_contiguous()
     )
@@ -1224,9 +1232,7 @@ def _fused_moe_grouped_gemm_may_use_deep_gemm_w4a8(
     fused_experts = moe_kernel.impl.fused_experts
     return isinstance(
         fused_experts,
-        PPUBatchedDeepGemmExpertsMXFP4W4A8
-        if masked
-        else PPUDeepGemmExpertsMXFP4W4A8,
+        PPUBatchedDeepGemmExpertsMXFP4W4A8 if masked else PPUDeepGemmExpertsMXFP4W4A8,
     )
 
 
@@ -1303,9 +1309,7 @@ def _deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(
         for num_tokens in m_values:
             # Per-expert token counts for the evenly distributed expert ids.
             base = num_tokens // num_experts
-            rows = torch.full(
-                (num_experts,), base, device=device, dtype=torch.int32
-            )
+            rows = torch.full((num_experts,), base, device=device, dtype=torch.int32)
             rows[0] += num_tokens - base * num_experts
             m_grouped_fp8_fp4_gemm_nt_nopad(
                 (a[:num_tokens], a_scales[:num_tokens]),
@@ -1773,9 +1777,7 @@ def deep_gemm_warmup(model: torch.nn.Module, max_tokens: int):
                 )
                 deepgemm_grouped_w4a16_gemm_nt_masked_warmup(model, max_tokens, pbar)
             if total_w4a8:
-                deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(
-                    model, max_tokens, pbar
-                )
+                deepgemm_grouped_w4a8_gemm_nt_contiguous_warmup(model, max_tokens, pbar)
                 deepgemm_grouped_w4a8_gemm_nt_masked_warmup(model, max_tokens, pbar)
     else:
         if total:

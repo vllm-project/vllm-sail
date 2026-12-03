@@ -15,10 +15,12 @@ import ast
 import importlib
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import vllm_sail.patch as patch_pkg
+from tests.support.source import function
 from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY
 
 
@@ -79,6 +81,10 @@ _ATTENTION_TARGETS = (
     (
         "vllm.v1.attention.backends.mla.flashmla_sparse",
         "FlashMLASparseMetadataBuilder.__init__",
+    ),
+    (
+        "vllm.v1.attention.backends.mla.flashmla_sparse",
+        "FlashMLASparseImpl._fp8_flash_mla_kernel",
     ),
     (
         "vllm.v1.attention.backends.mla.prefill.flash_attn",
@@ -522,6 +528,66 @@ def test_phase4_metadata_shape(installed) -> None:
         assert record.remove_when.strip().lower() != "todo", record.target
 
 
+@pytest.mark.upstream_source
+def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
+    upstream_source_root,
+):
+    name = "_decode_grouped_att_m_fwd"
+    platform = SimpleNamespace(
+        is_rocm=lambda: False, is_ppu=lambda: True, is_device_capability=lambda _: False
+    )
+    namespace = {
+        "current_platform": platform,
+        "is_hip_": False,
+        "triton": SimpleNamespace(
+            next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
+            cdiv=lambda n, d: (n + d - 1) // d,
+        ),
+        "_page_stride": lambda tensor, size: tensor.stride(0),
+        "_use_q_tensor_descriptor": lambda *args: False,
+    }
+    original = function(
+        upstream_source_root / "vllm/v1/attention/ops/triton_decode_attention.py",
+        name,
+        namespace,
+    )
+    patched = function(
+        "vllm_sail/patch/enhancement/attention/triton_decode_attention.py",
+        name,
+        namespace,
+    )
+
+    def tensor(shape):
+        return SimpleNamespace(shape=shape, stride=lambda dim: 1)
+
+    args = (
+        tensor((3, 32, 576)),
+        tensor((4, 16, 1, 576)),
+        tensor((4, 16, 1, 512)),
+        tensor((3, 32, 4, 513)),
+        tensor((3, 16)),
+        tensor((3,)),
+        4,
+        0.1,
+        16,
+        0,
+        1,
+        1,
+    )
+    grid, launch = patched(*args, is_mla=True)
+    assert (grid, launch) == original(*args, is_mla=True)
+    assert grid == (2, 3, 4)
+
+
+@pytest.mark.requires_runtime
+def test_triton_mla_registers_warmup_on_the_runtime_dispatcher(installed):
+    provider = importlib.import_module("vllm.v1.attention.ops.triton_decode_attention")
+    consumer = importlib.import_module("vllm.v1.attention.backends.mla.triton_mla")
+    launcher = provider._decode_grouped_att_m_fwd
+    assert consumer._decode_grouped_att_m_fwd is launcher
+    assert callable(launcher.register_warmup)
+
+
 @pytest.mark.requires_runtime
 def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
     """No-hardware import test for every Phase-4 plugin-side module.
@@ -565,3 +631,26 @@ def test_flash_attn_package_exports_the_ppu_api(installed) -> None:
     assert package.flash_attn_varlen_func is interface.flash_attn_varlen_func
     assert package.get_scheduler_metadata is interface.get_scheduler_metadata
     assert package.compile_flash_attn_varlen_func_from_specs is None
+
+
+@pytest.mark.requires_runtime
+def test_sparse_fp8_decode_patch_registration_contract(installed):
+    from vllm.v1.attention.backends.mla import flashmla_sparse as backend
+
+    from vllm_sail.patch.enhancement.attention import flashmla_sparse_backend as plugin
+    from vllm_sail.patch.utils import original_of, patch
+
+    target = "FlashMLASparseImpl._fp8_flash_mla_kernel"
+    full_target = f"{plugin._MODULE}.{target}"
+    replacement = backend.FlashMLASparseImpl._fp8_flash_mla_kernel
+    assert replacement is plugin.fp8_flash_mla_kernel
+    assert (
+        original_of(replacement, full_target) is plugin._upstream_fp8_flash_mla_kernel
+    )
+    with pytest.raises(RuntimeError, match="already patched"):
+        patch(
+            plugin._MODULE,
+            target,
+            reason="Exercise the sparse FP8 double-install guard.",
+            remove_when="This test completes.",
+        )(replacement)

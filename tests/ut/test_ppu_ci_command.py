@@ -934,6 +934,85 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
 
 
+@pytest.mark.parametrize("intervening_list_503", [False, True])
+def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch(
+    intervening_list_503,
+):
+    queued_old = run(799, sha=OLD, status="queued", conclusion=None)
+    running_old = run(800, sha="d" * 40, status="in_progress", conclusion=None)
+    done_old = run(798, sha="e" * 40, status="completed", conclusion="success")
+    new_queued = run(901, sha=SHA, status="queued", conclusion=None)
+    control, gh, _ = command_setup(existing=[running_old, queued_old, done_old])
+    # 800 cancel hits two 503s before succeeding, AND status POST hits one 503 even after
+    # new run 901 is visible on poll 1 and poll 2's run-list GET itself fails with 503.
+    gh.add(
+        "POST", ROOT + "/actions/runs/800/cancel", http_error(503), http_error(503), {}
+    )
+    gh.add("POST", ROOT + "/actions/runs/799/cancel", http_error(409))
+    gh.add("POST", ROOT + f"/statuses/{'d' * 40}", http_error(503), {})
+    snapshot = {"workflow_runs": [new_queued, running_old, queued_old]}
+    gh.add(
+        "GET",
+        ROOT + RUNS,
+        {"workflow_runs": [running_old, queued_old, done_old]},
+        snapshot,
+        http_error(503) if intervening_list_503 else snapshot,
+        {"workflow_runs": [new_queued]},
+        params={
+            "event": "workflow_dispatch",
+            "created": ">=2026-10-01",
+            "per_page": 100,
+            "page": 1,
+        },
+    )
+    control.command()
+    dispatch_idx = gh.calls.index(gh.writes(DISPATCH)[0])
+    cancel_800_calls = gh.writes("/actions/runs/800/cancel")
+    assert len(cancel_800_calls) == 3
+    assert gh.calls.index(cancel_800_calls[0]) > dispatch_idx
+    assert not gh.writes("/actions/runs/798/cancel")
+    assert not gh.writes(f"/statuses/{OLD}")
+    status_d_calls = gh.writes(f"/statuses/{'d' * 40}")
+    assert len(status_d_calls) == 2
+    sup_status = status_d_calls[-1][2]
+    assert sup_status["state"] == "error"
+    assert sup_status["description"] == f"Cancelled (superseded by {SHA[:12]})"
+    assert f"PPU CI queued for {SHA[:12]}: {new_queued['html_url']}" in reply(gh)
+    assert states(gh) == ["pending"]
+
+
+def test_run_supersede_drops_pending_cancel_when_poll_observes_completion():
+    running_old = run(800, sha=OLD, status="in_progress", conclusion=None)
+    completed_old = run(800, sha=OLD, status="completed", conclusion="success")
+    new_queued = run(901, sha=SHA, status="queued", conclusion=None)
+    control, gh, sleeps = command_setup(existing=[running_old])
+    gh.add("POST", ROOT + "/actions/runs/800/cancel", http_error(503))
+    runs(
+        gh,
+        [running_old],
+        [new_queued, completed_old],
+    )
+    control.command()
+    assert len(gh.writes("/actions/runs/800/cancel")) == 1
+    assert not gh.writes(f"/statuses/{OLD}")
+    assert len(sleeps) == 1
+    assert f"PPU CI queued for {SHA[:12]}: {new_queued['html_url']}" in reply(gh)
+
+
+@pytest.mark.parametrize("failure_mode", ["behind", "launch_http_500"])
+def test_rejected_or_failed_run_never_cancels_existing_prior_sha_run(failure_mode):
+    running_old = run(800, sha=OLD, status="in_progress", conclusion=None)
+    control, gh, _ = command_setup(existing=[running_old])
+    if failure_mode == "behind":
+        gh.add("GET", ROOT + f"/compare/release%2Fnext...{SHA}", {"behind_by": 2})
+    else:
+        gh.add("POST", ROOT + DISPATCH, http_error(500))
+    control.command()
+    assert not gh.writes("/actions/runs/800/cancel")
+    assert not gh.writes(f"/statuses/{OLD}")
+    assert states(gh) == ([] if failure_mode == "behind" else ["pending", "error"])
+
+
 @pytest.mark.parametrize(
     "cpu,state,description",
     [
@@ -1381,6 +1460,17 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         [{"filename": "docs/guide.md", "status": "modified"}],
         [{"filename": "README.md", "status": "modified"}],
         [{"filename": ".github/ISSUE_TEMPLATE/bug_report.yml", "status": "modified"}],
+        [{"filename": ".github/CODEOWNERS", "status": "modified"}],
+        [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
+        [{"filename": "tests/ppu/README.md", "status": "modified"}],
+        [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
+        [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
+        [
+            {
+                "filename": ".agents/skills/vllm-main-upgrade/SKILL.md",
+                "status": "modified",
+            }
+        ],
         [
             {
                 "filename": "docs/new.md",
@@ -1403,6 +1493,8 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
         "skip_ppu": "true",
         "existing_build_run_id": "",
         "wheel_source_sha": "",
+        "run_all_tests": "false",
+        "changed_files": "",
     }
     assert not any(
         c[1] == ROOT + RUNS or "/artifacts" in c[1] or "/compare/" in c[1]
@@ -1799,7 +1891,18 @@ def validate_pair(control, gh, github_output):
     )
     assert all(c[0] == "GET" or "/statuses/" in c[1] for c in gh.calls)
     assert github_output.exists(), "validate must emit the trusted reuse pair"
-    return dict(line.split("=", 1) for line in github_output.read_text().splitlines())
+    raw = dict(line.split("=", 1) for line in github_output.read_text().splitlines())
+    assert raw["run_all_tests"] in {"true", "false"}
+    assert "changed_files" in raw
+    return {
+        k: raw[k]
+        for k in (
+            "pr_head_ref",
+            "skip_ppu",
+            "existing_build_run_id",
+            "wheel_source_sha",
+        )
+    }
 
 
 def test_command_does_not_inspect_files_or_choose_reuse():
@@ -2176,13 +2279,18 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         from scripts.ci.ppu_wheel_manifest import UPSTREAM_BUILD_INPUTS
 
         pin = ".github/vllm-main-verified.commit"
-        base.extend(tree_entry(path) for path in (pin, *UPSTREAM_BUILD_INPUTS))
+        extra_inputs = (
+            "scripts/ci/ppu_ci_images.json",
+            "scripts/ci/ppu_ci_images.py",
+            *UPSTREAM_BUILD_INPUTS,
+        )
+        base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
             tree_entry(
                 pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
             ),
-            *(tree_entry(path) for path in UPSTREAM_BUILD_INPUTS),
+            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])
@@ -2985,3 +3093,136 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     assert "| `glm-5.3-flash` | recipe | pass | 94.00% (1319) | pass | — |" in body3
     assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body3
     assert "50.00%" not in body3
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected_run_all"),
+    [
+        ([{"name": "ready"}], "false"),
+        ([{"name": "ready-run-all-tests"}], "true"),
+        ([{"name": "ready"}, {"name": "ready-run-all-tests"}], "true"),
+    ],
+)
+def test_validate_emits_run_all_tests_and_changed_files_for_selector(
+    labels, expected_run_all, github_output
+):
+    files = [
+        {
+            "filename": "tests/ppu/policy/models/glm-5.3-decode.yaml",
+            "status": "modified",
+        },
+        {
+            "filename": "tests/ppu/README.md",
+            "previous_filename": "tests/ppu/OLD_README.md",
+            "status": "renamed",
+        },
+    ]
+    control, gh, _ = executor_setup()
+    gh.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "labels": labels, "changed_files": len(files)},
+    )
+    gh.page("/pulls/7/files", files)
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "false"
+    assert outputs["run_all_tests"] == expected_run_all
+    if expected_run_all == "true":
+        assert outputs["changed_files"] == ""
+        assert not any(path.endswith("/pulls/7/files") for _, path, _, _ in gh.calls)
+        return
+    assert json.loads(outputs["changed_files"]) == [
+        "tests/ppu/policy/models/glm-5.3-decode.yaml",
+        "tests/ppu/README.md",
+        "tests/ppu/OLD_README.md",
+    ]
+
+
+@pytest.mark.parametrize("extra_byte", [False, True])
+def test_validate_bounds_changed_files_json(extra_byte, github_output):
+    # Both names of a rename and JSON escaping contribute to the wire size.
+    suffix = "源" * 80 + "/" + "a" * 21
+    files = [
+        {
+            "filename": f"src/{i:02}/{suffix}",
+            "previous_filename": f"old/{i:02}/{suffix}",
+            "status": "renamed",
+        }
+        for i in range(32)
+    ]
+    if not extra_byte:
+        files[-1]["filename"] = files[-1]["filename"][:-1]
+    names = [f[k] for f in files for k in ("filename", "previous_filename")]
+    encoded = json.dumps(names, separators=(",", ":"))
+    assert len(encoded.encode()) == 32768 + int(extra_byte)
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": len(files)})
+    gh.page("/pulls/7/files", files)
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "false"
+    assert outputs["run_all_tests"] == ("true" if extra_byte else "false")
+    assert outputs["changed_files"] == ("" if extra_byte else encoded)
+
+
+def test_validate_rejects_control_char_repo_path(github_output):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": 1})
+    gh.page("/pulls/7/files", [{"filename": "docs/bad\nline.md", "status": "modified"}])
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "false"
+    assert outputs["run_all_tests"] == "true"
+    assert outputs["changed_files"] == ""
+
+
+def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
+    github_output,
+):
+    control1, gh1, _ = executor_setup()
+    files_doc = [{"filename": "tests/ppu/README.md", "status": "modified"}]
+    gh1.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "labels": [{"name": "ready-run-all-tests"}], "changed_files": 1},
+    )
+    gh1.page("/pulls/7/files", files_doc)
+    gh1.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    control1.validate()
+    parsed1 = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert parsed1["skip_ppu"] == "false"
+    assert parsed1["run_all_tests"] == "true"
+
+    github_output.write_text("", encoding="utf-8")
+    control2, gh2, _ = executor_setup()
+    gh2.add(
+        "GET",
+        ROOT + "/pulls/7",
+        {**PR, "labels": [{"name": "ready"}], "changed_files": 301},
+    )
+    gh2.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    control2.validate()
+    parsed2 = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert parsed2["skip_ppu"] == "false"
+    assert parsed2["run_all_tests"] == "true"
+    assert parsed2["changed_files"] == ""
+
+
+def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
+    from scripts.ci import ppu_e2e_select
+
+    mod = module()
+    assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
+    assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)

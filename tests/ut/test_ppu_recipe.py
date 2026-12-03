@@ -13,6 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -35,6 +36,43 @@ def _load_module(name: str, path: Path):
 ppu_recipe = _load_module("ppu_recipe", CI_DIR / "ppu_recipe.py")
 ppu_recipe_runner = _load_module("ppu_recipe_runner", CI_DIR / "ppu_recipe_runner.py")
 ppu_e2e_select = _load_module("ppu_e2e_select", CI_DIR / "ppu_e2e_select.py")
+
+
+@pytest.mark.parametrize(
+    "returncode,last_line,error",
+    [
+        (None, "", None),
+        (None, "EngineCore failed to start", "fatal error in vllm serve log"),
+        (1, "", "vllm serve exited with code 1"),
+    ],
+)
+def test_recipe_readiness_after_optional_backend_import_warning(
+    tmp_path, monkeypatch, returncode, last_line, error
+):
+    log = tmp_path / "serve.log"
+    log.write_text(
+        "Module mooncake.ep was found but failed to import\n"
+        "Traceback (most recent call last):\n"
+        "ImportError: Mooncake EP was not built against this torch version.\n"
+        + last_line
+    )
+    proc = SimpleNamespace(poll=lambda: returncode, returncode=returncode)
+    probes = []
+
+    def probe(port, served_name):
+        probes.append((port, served_name))
+        return len(probes) == 2
+
+    monkeypatch.setattr(ppu_recipe_runner, "_probe_ready", probe)
+    monkeypatch.setattr(ppu_recipe_runner.time, "sleep", lambda _: None)
+    kwargs = dict(port=9985, expected_served_name="this-run", timeout=3)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            ppu_recipe_runner._wait_server_ready(proc, log, **kwargs)
+        assert not probes
+    else:
+        ppu_recipe_runner._wait_server_ready(proc, log, **kwargs)
+        assert probes == [(9985, "this-run")] * 2
 
 
 def _parse_sample_kv_transfer_config(raw: str) -> dict:
@@ -545,6 +583,23 @@ def test_resolve_new_tp8_fp8_recipes_and_golden_contracts(
         assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
 
 
+def test_minimax_flash_megamoe_recipe() -> None:
+    recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml"
+    prefill = ppu_recipe.resolve_recipe(recipe, preset="prefill")["flags"]
+    assert prefill[prefill.index("--tensor-parallel-size") + 1] == "8"
+    assert "--enable-expert-parallel" in prefill
+    assert prefill[prefill.index("--moe-backend") + 1] == "deep_gemm_mega_moe"
+
+    decode = ppu_recipe.resolve_recipe(recipe, preset="decode")["flags"]
+    assert "--moe-backend" not in decode
+    assert "--enable-expert-parallel" in decode
+    assert decode[decode.index("--all2all-backend") + 1] == "deepep_low_latency"
+
+    int8 = ppu_recipe.resolve_recipe(recipe, variant="w8a8_int8", preset="prefill")
+    assert "--enable-expert-parallel" not in int8["flags"]
+    assert "--moe-backend" not in int8["flags"]
+
+
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
     base_slug = "deepseek-v4-flash"
     slug = f"{base_slug}-dp-ep"
@@ -583,7 +638,13 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
             assert json.loads(effective[key]) == json.loads(value)
         else:
             assert effective[key] == value
-    fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")
+    fast_default = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", pr_default=True
+    )
+    assert slug not in {item["key"] for item in fast_default["include"]}
+    fast_matrix = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )
     assert slug in {item["key"] for item in fast_matrix["include"]}
 
 
@@ -963,8 +1024,26 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
         assert other + "-only" not in expected
         assert [
             entry["key"]
-            for entry in ppu_e2e_select.build_recipe_matrix("", tier)["include"]
+            for entry in ppu_e2e_select.build_recipe_matrix("", tier, include_all=True)[
+                "include"
+            ]
         ] == expected
+        if tier == "fast_sanity":
+            expected_default = [
+                path.stem
+                for path in sorted(policy_dir.glob("*.yaml"))
+                if yaml.safe_load(path.read_text())
+                .get("tiers", {})
+                .get("fast_sanity", {})
+                .get("pr_default", True)
+                and "fast_sanity" in yaml.safe_load(path.read_text()).get("tiers", {})
+            ]
+            assert [
+                entry["key"]
+                for entry in ppu_e2e_select.build_recipe_matrix(
+                    "", tier, pr_default=True
+                )["include"]
+            ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
             ppu_e2e_select.build_recipe_matrix(f"{other}-only", tier)
 
@@ -1923,6 +2002,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
     assert "`glm-5.3-decode`" in fast_section
     assert "`glm-5.3-decode`" not in nightly_section
     for token in (
+        "— (baseline)",
         "`fp8` (`fp8`)",
         "`decode_ep`",
         "`pd_prefill`",
@@ -1932,6 +2012,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
         "`pd_disagg` (decode)",
     ):
         assert token in catalog_section
+    assert "`default` (baseline)" not in catalog_section
     legacy_section = actual.split("## Nightly CI — Remaining Legacy Accuracy Cases", 1)[
         1
     ]
@@ -2938,7 +3019,18 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
         else:
             assert dpep_flags[key] == value
 
-    fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+    fast_default_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
+    }
+    assert "qwen3.8-flash-next" in fast_default_keys
+    assert "qwen3.8-flash-next-dp8-ep" not in fast_default_keys
+
+    fast_matrix = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )["include"]
     fast_keys = {item["key"] for item in fast_matrix}
     assert "qwen3.8-flash-next" in fast_keys
     assert "qwen3.8-flash-next-dp8-ep" in fast_keys
@@ -3265,12 +3357,22 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 ) -> None:
     # Checked-in repo matrix: GLM-5.3 has prefill (TP4) + decode (TP8) in fast_sanity,
     # and only prefill (TP4) in model_sanity; catalog-only fp8 is absent.
-    fast_checked = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+    fast_checked = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )["include"]
     fast_by_key = {item["key"]: item for item in fast_checked}
     assert fast_by_key["glm-5.3"]["ppu_count"] == 4
     assert fast_by_key["glm-5.3"]["preset"] == "prefill"
     assert fast_by_key["glm-5.3-decode"]["ppu_count"] == 8
     assert fast_by_key["glm-5.3-decode"]["preset"] == "decode"
+    fast_default_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
+    }
+    assert "glm-5.3" in fast_default_keys
+    assert "glm-5.3-decode" not in fast_default_keys
 
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
@@ -3300,6 +3402,7 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     policy_dir = tmp_path / "tests/ppu/policy/models"
     base_fs = yaml.safe_load((policy_dir / "glm-5.3-decode.yaml").read_text())
     base_fs["tiers"].pop("model_sanity", None)
+    base_fs["tiers"]["fast_sanity"].pop("pr_default", None)
     base_fs.pop("accuracy_gate", None)
 
     ep_pol = copy.deepcopy(base_fs)
@@ -3316,14 +3419,28 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     e810_pol["tiers"]["fast_sanity"]["preset"] = "prefill"
     (policy_dir / "glm-5.3-810e.yaml").write_text(yaml.safe_dump(e810_pol))
 
-    selected_keys = {
+    default_selected_keys = {
         item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
     }
-    assert {"glm-5.3", "glm-5.3-decode"} <= selected_keys
-    assert "glm-5.3-decode-ep" not in selected_keys
-    assert "glm-5.3-pd-prefill" not in selected_keys
-    assert "glm-5.3-810e" not in selected_keys
+    assert "glm-5.3" in default_selected_keys
+    assert "glm-5.3-decode" not in default_selected_keys
+    assert not (
+        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"}
+        & default_selected_keys
+    )
+    all_selected_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", include_all=True
+        )["include"]
+    }
+    assert {"glm-5.3", "glm-5.3-decode"} <= all_selected_keys
+    assert not (
+        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"} & all_selected_keys
+    )
 
     # Explicitly requesting non-single-node or wrong-hardware policy fails fast
     with pytest.raises(ValueError, match="not runnable on single-node CI"):
@@ -3366,8 +3483,10 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("tp1", None, "zhenwu_m890"),
     ]
     no_override_bf16 = copy.deepcopy(qwen_doc)
+    no_override_bf16["variants"] = {"default": {"precision": "bf16"}}
     no_override_bf16["presets"] = {
         "prefill": {"args": ["--max-num-batched-tokens", "8192"]},
         "decode": {
@@ -3397,6 +3516,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     # 1b. Portable BF16 recipe with M890 and 810E presets + hardware_overrides passes
     #     structure validation, parser checks, catalog expansion, and hardware-aware policies.
     small_bf16 = copy.deepcopy(qwen_doc)
+    small_bf16["variants"] = {"default": {"precision": "bf16"}}
     small_bf16["model"]["model_id"] = "Qwen/Qwen3-8B"
     small_bf16["ppu"]["hf_model_id"] = "Qwen/Qwen3-8B"
     small_bf16["ppu"]["assets"] = {"model": "qwen3-8b", "tokenizer": "qwen3-8b"}
@@ -4762,6 +4882,7 @@ def test_pr462_p1_selector_and_runner_require_http_frontend_mode(
     orig_recipe = yaml.safe_load((ROOT / recipe_rel).read_text(encoding="utf-8"))
     orig_policy = yaml.safe_load((ROOT / policy_rel).read_text(encoding="utf-8"))
     orig_policy["tiers"].pop("model_sanity", None)
+    orig_policy["tiers"]["fast_sanity"].pop("pr_default", None)
     orig_policy.pop("accuracy_gate", None)
 
     rec_path = tmp_path / recipe_rel
@@ -5875,8 +5996,12 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
             ([], {"VLLM_API_KEY": "example-only"}),
         ):
             bad_auth_doc = copy.deepcopy(base_doc)
-            bad_auth_doc["presets"][slot_name].setdefault("args", []).extend(auth_args)
-            bad_auth_doc["presets"][slot_name].setdefault("env", {}).update(auth_env)
+            slot_cfg = bad_auth_doc.setdefault("presets", {}).setdefault(
+                slot_name,
+                {"hardware": "zhenwu_m890", "args": ["--max-model-len", "65536"]},
+            )
+            slot_cfg.setdefault("args", []).extend(auth_args)
+            slot_cfg.setdefault("env", {}).update(auth_env)
             auth_rec_path = (
                 tmp_path / "tests" / "ppu" / "recipes" / f"bad_auth_{slot_name}.yaml"
             )
@@ -6658,7 +6783,9 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         # glm-5.3 (prefill) skipped by default scan; glm-5.3-decode (decode, plain HTTP) kept
         assert [
             r["key"]
-            for r in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+            for r in ppu_e2e_select.build_recipe_matrix(
+                "", "fast_sanity", include_all=True
+            )["include"]
         ] == ["glm-5.3-decode"], label
         with pytest.raises(ValueError, match="enables TLS"):
             ppu_e2e_select.build_recipe_matrix("glm-5.3", "fast_sanity")
@@ -8138,3 +8265,167 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
         assert accuracy_gate.check_generation_config(
             golden, stages["evalscope"]["generation"]
         ) == (True, None)
+
+
+def test_long_context_presets_reject_noop_and_accept_real_override(
+    tmp_path: Path,
+) -> None:
+    kimi_doc = yaml.safe_load(
+        (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
+    )
+    for slot_name in ("eval_longctx", "prefill_long"):
+        for equivalent_args in (
+            [],
+            ["--max-model-len", "16384"],
+            ["--max-model-len", "16K"],
+            ["--max-model-len=16K"],
+            ["--max-model-len", "16.384k"],
+            ["--cpu-distributed-timeout-seconds=3600"],
+            ["--cpu-distributed-timeout-seconds=03600"],
+            ["--gpu-memory-utilization", "0.90"],
+        ):
+            noop_doc = copy.deepcopy(kimi_doc)
+            noop_doc["presets"] = {
+                slot_name: {"hardware": "zhenwu_m890", "args": equivalent_args}
+            }
+            with pytest.raises(
+                ppu_recipe.ValidationError,
+                match=rf"presets\.{slot_name}: no-op long-context preset.*variant baseline",
+            ):
+                ppu_recipe.validate_serving_recipe_structure(
+                    noop_doc, context=f"noop_{slot_name}"
+                )
+            noop_path = tmp_path / f"noop_{slot_name}.yaml"
+            noop_path.write_text(
+                yaml.safe_dump(noop_doc, sort_keys=False), encoding="utf-8"
+            )
+            with pytest.raises(
+                ppu_recipe.ValidationError,
+                match=rf"presets\.{slot_name}: no-op long-context preset.*variant baseline",
+            ):
+                ppu_recipe.validate_paths([noop_path], vllm_parser_mode="skip")
+
+    m31_doc = yaml.safe_load(
+        (RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    noop_prefill_long = copy.deepcopy(m31_doc)
+    noop_prefill_long["presets"]["prefill_long"] = {
+        "hardware": "zhenwu_m890",
+        "args": [],
+    }
+    noop_prefill_long_path = tmp_path / "noop_prefill_long.yaml"
+    noop_prefill_long_path.write_text(
+        yaml.safe_dump(noop_prefill_long, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.prefill_long: no-op long-context preset",
+    ):
+        ppu_recipe.validate_paths([noop_prefill_long_path], vllm_parser_mode="skip")
+
+    dsv4_pro_doc = yaml.safe_load(
+        (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    same_as_prefill = copy.deepcopy(dsv4_pro_doc)
+    same_as_prefill["presets"]["prefill"]["args"] = ["--max-num-seqs", "128"]
+    same_as_prefill["presets"]["prefill_long"] = {
+        "hardware": "zhenwu_m890",
+        "select": {"features": {"spec_decoding": False}},
+        "args": ["--max-num-seqs", "128"],
+    }
+    same_as_prefill_path = tmp_path / "same_as_prefill.yaml"
+    same_as_prefill_path.write_text(
+        yaml.safe_dump(same_as_prefill, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.prefill_long: no-op long-context preset.*preset 'prefill'",
+    ):
+        ppu_recipe.validate_paths([same_as_prefill_path], vllm_parser_mode="skip")
+
+    auto_alias = copy.deepcopy(dsv4_pro_doc)
+    auto_alias["presets"]["eval_longctx"] = {
+        "hardware": "zhenwu_m890",
+        "args": ["--max-model-len", "-1"],
+    }
+    auto_alias_path = tmp_path / "auto_alias.yaml"
+    auto_alias_path.write_text(
+        yaml.safe_dump(auto_alias, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
+    ):
+        ppu_recipe.validate_paths([auto_alias_path], vllm_parser_mode="skip")
+
+    for valid_args in (
+        ["--max-model-len", "131072"],
+        ["--max-model-len=131072"],
+        ["--max-model-len", "128K"],
+        ["--max-model-len=128K"],
+    ):
+        real_eval = copy.deepcopy(kimi_doc)
+        real_eval["presets"] = {
+            "eval_longctx": {
+                "hardware": "zhenwu_m890",
+                "args": valid_args,
+            }
+        }
+        ppu_recipe.validate_serving_recipe_structure(real_eval, context="real_eval")
+        real_eval_path = tmp_path / "real_eval.yaml"
+        real_eval_path.write_text(
+            yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
+        )
+        report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
+        assert report["checked_combinations"] == 2
+
+
+def test_diff_reports_historical_base_noop_long_context_deletions(
+    tmp_path: Path,
+) -> None:
+    kimi_doc = yaml.safe_load(
+        (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
+    )
+    base_doc = copy.deepcopy(kimi_doc)
+    base_doc["presets"] = {"eval_longctx": {"hardware": "zhenwu_m890", "args": []}}
+
+    base_root = tmp_path / "base"
+    head_root = tmp_path / "head"
+    rel_recipe = Path("tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml")
+    for root_dir, doc in ((base_root, base_doc), (head_root, kimi_doc)):
+        target = root_dir / rel_recipe
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    diff_md = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_root, head_root=head_root
+    )
+    assert "invalid" not in diff_md
+    assert "Kimi-K2.6.yaml (default, zhenwu_m890, eval_longctx)" in diff_md
+    assert "`catalog` -> `—`" in diff_md
+    assert "Kimi-K2.6.yaml (default, zhenwu_m890, baseline)" not in diff_md
+
+
+@pytest.mark.parametrize("bad_value", ["yes", 1, None, []])
+def test_fast_sanity_pr_default_requires_strict_bool(bad_value: object) -> None:
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["fast_sanity"]["pr_default"] = bad_value
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"tiers\.fast_sanity\.pr_default must be boolean",
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="bad_pr_default")
+
+
+def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    assert "(PR core)" in rendered
+    assert "(PR on-change)" in rendered
+    assert "PR default tiering in `fast_sanity`" in rendered
+    assert ppu_recipe.render_ci_matrix_markdown() == (
+        ROOT / "tests" / "ppu" / "README.md"
+    ).read_text(encoding="utf-8")
