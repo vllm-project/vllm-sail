@@ -98,8 +98,9 @@ def test_ppu_remap_matches_torch_without_intermediate_aten_ops(dtype, rows):
     torch.testing.assert_close(
         remap_topk_ids(device_ids[:, ::2], device_table, 4).cpu(), expected[:, ::2]
     )
+    empty_ids = device_ids[:0]
     with RecordIntermediates():
-        empty = remap_topk_ids(device_ids[:0], device_table, 4)
+        empty = remap_topk_ids(empty_ids, device_table, 4)
     assert empty.shape == (0, 8) and empty.dtype == dtype
     assert not intermediate_ops
 
