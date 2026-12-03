@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import argparse
 import json
 import os
 import signal
@@ -112,13 +113,14 @@ def test_snapshot_provenance_supports_commit_and_local_cache_ref(tmp_path, modul
         runner.snapshot_provenance(snapshots / "invalid ref")
 
 
-def test_result_validation_and_comparison(tmp_path, modules):
+@pytest.mark.parametrize("routing", ["zipf", "balanced"])
+def test_result_validation_and_comparison(tmp_path, modules, routing):
     _, runner = modules
     expected = {"prefill_4k": [{"query_len": 4096}]}
     path = tmp_path / "prefill.json"
     rank = {
         "finite": True,
-        "routing": "zipf",
+        "routing": routing,
         "latency_us": {
             "timer": "graph_events_rank_max",
             "median": 100,
@@ -137,7 +139,10 @@ def test_result_validation_and_comparison(tmp_path, modules):
             }
         ],
     )
-    metrics = runner.read_measurements(path, expected, 8)
+    metrics = runner.read_measurements(path, expected, 8, routing=routing)
+    wrong_routing = "balanced" if routing == "zipf" else "zipf"
+    with pytest.raises(ValueError, match="rank evidence"):
+        runner.read_measurements(path, expected, 8, routing=wrong_routing)
     with pytest.raises(ValueError, match="rank count"):
         runner.read_measurements(path, expected, 4)
     baseline = {"schema_version": 1, "config": {"devices": 8}, "metrics": metrics}
@@ -149,7 +154,10 @@ def test_result_validation_and_comparison(tmp_path, modules):
     }
 
 
-def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modules):
+@pytest.mark.parametrize("routing", ["zipf", "balanced"])
+def test_run_measures_when_torch_fingerprint_differs(
+    tmp_path, monkeypatch, modules, routing
+):
     recipe, runner = modules
     policy = recipe._load_yaml(POLICY)
     baseline = json.loads(BASELINE.read_text())
@@ -166,6 +174,14 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
         image_stack,
         {"sdk_sha256": baseline["config"]["sdk_sha256"], "torch_sha256": "f" * 64},
     )
+
+    def add_forward_args(parser):
+        choices = ["auto", "real", "balanced"]
+        if routing == "zipf":
+            choices.append("zipf")
+            parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--routing", choices=choices)
+
     imports = {
         "torch": SimpleNamespace(
             cuda=SimpleNamespace(
@@ -178,6 +194,10 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
         "vllm.platforms": SimpleNamespace(
             current_platform=SimpleNamespace(is_ppu=lambda: True)
         ),
+        "vllm.benchmarks.forward.main": SimpleNamespace(add_cli_args=add_forward_args),
+        "vllm.utils.argparse_utils": SimpleNamespace(
+            FlexibleArgumentParser=argparse.ArgumentParser
+        ),
         "vllm.benchmarks.forward.shapes": SimpleNamespace(
             parse_case=lambda raw: SimpleNamespace(
                 name=raw.partition("=")[0], requests=[]
@@ -189,7 +209,9 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
     launch = Mock()
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
-    monkeypatch.setattr(runner, "read_measurements", lambda *_: baseline["metrics"])
+    monkeypatch.setattr(
+        runner, "read_measurements", lambda *_, **__: baseline["metrics"]
+    )
     args = SimpleNamespace(
         recipe=ROOT / policy["recipe"],
         policy=POLICY,
@@ -200,6 +222,9 @@ def test_run_measures_when_torch_fingerprint_differs(tmp_path, monkeypatch, modu
     )
     assert runner.run(args) == 0
     launch.assert_called_once()
+    command = launch.call_args.args[0]
+    assert command[command.index("--routing") + 1] == routing
+    assert ("--exclude-sampler" in command) == (routing == "zipf")
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
     assert {"checkpoint_files_sha256", "torch_sha256"} <= set(

@@ -50,9 +50,12 @@ def snapshot_provenance(checkpoint):
     return provenance
 
 
-def commands(resolved, groups, checkpoint, results_dir):
+def commands(
+    resolved, groups, checkpoint, results_dir, *, routing="zipf", exclude_sampler=True
+):
     from ppu_recipe import _parse_flag_entries, _render_entries
 
+    sampler_options = ["--exclude-sampler"] if exclude_sampler else []
     ignored = {"--enable-auto-tool-choice", "--tool-call-parser", "--reasoning-parser"}
     result = {}
     for name, group in groups.items():
@@ -91,8 +94,8 @@ def commands(resolved, groups, checkpoint, results_dir):
             "--kv-len-jitter",
             "0",
             "--routing",
-            "zipf",
-            "--exclude-sampler",
+            routing,
+            *sampler_options,
             "--iters",
             str(ITERS),
             "--samples",
@@ -108,8 +111,7 @@ def benchmark_args(argv, model_id):
     args = argv[argv.index(VLLM_CLI_MODULE) + 1 : -2]
     args[args.index("--model") + 1] = model_id
     # Earlier vLLM builds excluded sampling by default when recording the baseline.
-    args.remove("--exclude-sampler")
-    return args
+    return [arg for arg in args if arg != "--exclude-sampler"]
 
 
 def run_benchmark(argv, env, log):
@@ -149,7 +151,7 @@ def positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def read_measurements(path, expected, rank_count):
+def read_measurements(path, expected, rank_count, *, routing="zipf"):
     from _baseline_store import compute_cv
 
     data = json.loads(path.read_text())
@@ -168,7 +170,7 @@ def read_measurements(path, expected, rank_count):
             latency = rank["latency_us"]
             if (
                 rank["finite"] is not True
-                or rank["routing"] != "zipf"
+                or rank["routing"] != routing
                 or latency["timer"] != "graph_events_rank_max"
                 or latency["median"] != median
                 or latency["count"] != ITERS * SAMPLES
@@ -250,8 +252,10 @@ def run(args):
     import torch
     from huggingface_hub import snapshot_download
     from ppu_recipe import _load_yaml, redact_and_verify_public_payload, resolve_recipe
+    from vllm.benchmarks.forward.main import add_cli_args
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     output = args.results_dir
     output.mkdir(parents=True, exist_ok=True)
@@ -290,7 +294,19 @@ def run(args):
     }
     provenance = json.loads((output.parent / "provenance.json").read_text())
     stack = json.loads(args.image_stack.read_text())
-    cmd = commands(resolved, groups, checkpoint, output)
+    forward_parser = FlexibleArgumentParser(add_help=False)
+    add_cli_args(forward_parser)
+    options = forward_parser._option_string_actions
+    # Prebuilt vLLM images can predate Zipf routing and timed sampling.
+    routing = "zipf" if "zipf" in options["--routing"].choices else "balanced"
+    cmd = commands(
+        resolved,
+        groups,
+        checkpoint,
+        output,
+        routing=routing,
+        exclude_sampler="--exclude-sampler" in options,
+    )
     current = {
         "schema_version": 1,
         "config": {
@@ -344,7 +360,7 @@ def run(args):
             )
             return 1
         current["metrics"].update(
-            read_measurements(output / f"{name}.json", expected, count)
+            read_measurements(output / f"{name}.json", expected, count, routing=routing)
         )
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)
