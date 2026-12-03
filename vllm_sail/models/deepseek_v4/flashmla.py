@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import torch
+from vllm.config import VllmConfig
 from vllm.models.deepseek_v4.nvidia.flashmla import (
     DeepseekV4FlashMLAAttention as NvidiaDeepseekV4FlashMLAAttention,
 )
 from vllm.platforms import current_platform
 
+from vllm_sail.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_sail.models.deepseek_v4.ops.o_proj import (
     compute_fp8_einsum_recipe,
     deep_gemm_fp8_channel_o_proj,
@@ -24,6 +26,9 @@ class DeepseekV4FlashMLAAttention(NvidiaDeepseekV4FlashMLAAttention):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
+
+    def _get_indexer_cls(self, vllm_config: VllmConfig) -> type[DeepseekV4Indexer]:
+        return DeepseekV4Indexer
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         if self.wo_a.weight.dtype == torch.int8:
