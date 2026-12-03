@@ -86,31 +86,36 @@
   },
   "metrics": {
     "prefill_100k": {
-      "cv": 0.0001434492248469746,
-      "median_us": 2780285.0
+      "cv": 0.0002757069053186514,
+      "median_us": 2672478.75
     },
     "prefill_16k": {
-      "cv": 0.0002380200137035089,
-      "median_us": 432487.25
+      "cv": 0.00019643216355061459,
+      "median_us": 416366.4375
     },
     "prefill_4k": {
-      "cv": 0.0005346692252805342,
-      "median_us": 128799.75
+      "cv": 0.000346503240374685,
+      "median_us": 124155.75
     },
     "prefill_64k": {
-      "cv": 0.00019195069752097002,
-      "median_us": 1721236.375
+      "cv": 0.0003042205290344282,
+      "median_us": 1652245.5
     }
   },
   "provenance": {
     "checkpoint_revision": null,
     "checkpoint_source": "local_export",
     "commits": {
-      "vllm": "047f6bfbb22cf4815162125f107e6dd90c72478a",
-      "vllm-sail": "69c51ee1778ba8095f6f2f3a0395b41d89e9c71e"
+      "vllm": "baf1dbedbdfdd45ef1f77740c7a9752b520998c0",
+      "vllm-sail": "eb2774a6b132d8a6f6de6d58e30984554e58cfc5"
     },
-    "runtime_image_digest": "@sha256:2537e1a4f8b52be77fed0384b94cc2d76899ccb24c8e2ba7fc05cfebf1e9a152",
-    "runtime_image_id": "sha256:5d8190e243dcb76eba6c7f9cff2b776a5a3e3809bc9c742d33875e43795a6ca2"
+    "hardware": "zhenwu_m890",
+    "policy": "deepseek-v4.1-flash",
+    "precision": "mxfp4",
+    "preset": null,
+    "runtime_image_digest": null,
+    "runtime_image_id": "sha256:5d8190e243dcb76eba6c7f9cff2b776a5a3e3809bc9c742d33875e43795a6ca2",
+    "variant": "default"
   },
   "schema_version": 1
 }

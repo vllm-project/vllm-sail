@@ -4906,7 +4906,7 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
         label = f"{context}.groups.{group}"
         config = _check_keys(
             raw,
-            allowed=fields | {"kv_cache_memory_bytes"},
+            allowed=fields,
             required=fields,
             context=label,
         )

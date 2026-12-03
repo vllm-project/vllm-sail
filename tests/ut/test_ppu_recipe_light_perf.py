@@ -63,7 +63,9 @@ def test_recipe_resolves_only_the_tp_prefill_command(tmp_path, modules):
         assert "--engram-config" in cmd
         assert cmd[cmd.index("--model") + 1] == str(tmp_path)
     assert "--max-model-len=102528" in commands["prefill"]
-    assert "--kv-cache-memory-bytes=17179869184" in commands["prefill"]
+    assert not any(
+        arg.startswith("--kv-cache-memory-bytes") for arg in commands["prefill"]
+    )
     prefill = commands["prefill"]
     assert [prefill[i + 1] for i, flag in enumerate(prefill) if flag == "--case"] == [
         "prefill_4k=4096",
