@@ -38,7 +38,7 @@ model:
     - --cpu-distributed-timeout-seconds
     - "3600"
   base_env:
-    VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+    VLLM_ENGINE_READY_TIMEOUT_S: "7200"
 features:
   tool_calling:
     args:
@@ -61,7 +61,7 @@ features:
       dspark:
         args:
           - --speculative-config
-          - '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+          - '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic"}'
 variants:
   default:
     precision: mxfp4
