@@ -3325,6 +3325,9 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
     assert parsed2["changed_files"] == ""
 
 
+REUSE_LAUNCHER = "scripts/ci/ppu_upstream_reuse.sh"
+
+
 @pytest.mark.parametrize(
     "extra_path,expected",
     [
@@ -3336,7 +3339,7 @@ def test_validate_ready_run_all_tests_overrides_skip_ppu_and_over_300_files(
         ("vllm_sail/platform.py", "false"),
         (".github/vllm-main-verified.commit", "false"),
         (".github/workflows/_ppu-upstream-reuse.yaml", "false"),
-        ("scripts/ci/ppu_upstream_reuse.sh", "false"),
+        (REUSE_LAUNCHER, "false"),
     ],
 )
 def test_validate_selects_upstream_reuse_only_for_case_data(
@@ -3354,12 +3357,48 @@ def test_validate_selects_upstream_reuse_only_for_case_data(
         {**PR, "base": {**PR["base"], "ref": "main"}, "changed_files": len(files)},
     )
     gh.page("/pulls/7/files", files)
+    launcher_tree = tree_payload([tree_entry(REUSE_LAUNCHER)])
+    add_tree(gh, SHA, launcher_tree)
+    add_tree(gh, ENV["GITHUB_SHA"], launcher_tree)
     control.validate()
     outputs = dict(
         line.split("=", 1) for line in github_output.read_text().splitlines()
     )
     assert outputs["upstream_reuse_only"] == expected
     assert outputs["skip_ppu"] == outputs["run_all_tests"] == "false"
+
+
+@pytest.mark.parametrize(
+    "candidate_tree",
+    [
+        pytest.param(
+            tree_payload([tree_entry(REUSE_LAUNCHER, oid=OLD)]), id="old-launcher"
+        ),
+        pytest.param(tree_payload([]), id="missing-launcher"),
+        pytest.param(http_error(503), id="tree-unavailable"),
+    ],
+)
+def test_validate_keeps_cpu_ut_when_reuse_launcher_cannot_be_verified(
+    candidate_tree, github_output
+):
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "base": {**PR["base"], "ref": "main"}})
+    gh.page(
+        "/pulls/7/files",
+        [
+            {
+                "filename": "tests/upstream_reuse/REUSE_MANIFEST.toml",
+                "status": "modified",
+            }
+        ],
+    )
+    add_tree(gh, SHA, candidate_tree)
+    add_tree(gh, ENV["GITHUB_SHA"], tree_payload([tree_entry(REUSE_LAUNCHER)]))
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["upstream_reuse_only"] == outputs["skip_ppu"] == "false"
 
 
 @pytest.mark.parametrize(

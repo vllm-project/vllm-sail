@@ -598,8 +598,7 @@ class Controller:
         attempt = self.env.get("GITHUB_RUN_ATTEMPT", "1")
         self.status(h, "pending", f"Running (attempt {attempt})")
         labels = [x.get("name") for x in pr.get("labels") or () if isinstance(x, dict)]
-        force_all = "ready-run-all-tests" in labels
-        paths = None if force_all else self.changed_paths(pr, h)
+        paths = None if "ready-run-all-tests" in labels else self.changed_paths(pr, h)
         skip = paths is not None and all(
             path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
             for path in paths
@@ -609,13 +608,20 @@ class Controller:
             cjson = ""
         run_all = not skip and not cjson
         fixture_dir = "tests/upstream_reuse/config_fixtures/"
-        upstream_reuse_only = (
-            bool(cjson)
+        launcher = "scripts/ci/ppu_upstream_reuse.sh"
+        upstream_reuse_only = bool(
+            cjson
             and pr["base"]["ref"] == self.default_branch
             and all(
                 path == "tests/upstream_reuse/REUSE_MANIFEST.toml"
                 or (path.startswith(fixture_dir) and path.endswith(".json"))
                 for path in paths
+            )
+            and best_effort(
+                lambda: (
+                    self.tree_entries(h)[launcher]
+                    == self.tree_entries(self.env["GITHUB_SHA"])[launcher]
+                )
             )
         )
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
