@@ -3,9 +3,9 @@
 # Container entrypoint executed inside K8s PPU worker pods via cluster-run.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test}
+mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity}
 case "${mode}" in
-    pin-ut|upstream-reuse|recipe-sanity|model-test) ;;
+    pin-ut|upstream-reuse|recipe-sanity) ;;
     *) printf 'Unknown K8s pod runtime mode: %s\n' "${mode}" >&2; exit 2 ;;
 esac
 
@@ -195,10 +195,6 @@ cleanup_and_pack() {
     local code=$?
     trap - EXIT
     set +e
-    local smoke_log="${SAIL_K8S_SMOKE_SERVE_LOG:-/tmp/vllm_serve.log}"
-    if [[ "${mode}" == "model-test" && ! -e "${artifacts_dir}/serve.log" && -f "${smoke_log}" && ! -L "${smoke_log}" ]]; then
-        cp "${smoke_log}" "${artifacts_dir}/serve.log" >/dev/null 2>&1 || true
-    fi
     if [[ -d "${artifacts_dir}" && ! -L "${artifacts_dir}" ]]; then
         local py_bin
         py_bin="$(command -v python3 || command -v python || true)"
@@ -383,22 +379,5 @@ case "${mode}" in
         export RESULTS_DIR="${artifacts_dir}"
         export VLLM_PORT="${VLLM_PORT:-9985}"
         bash "${source_dir}/scripts/ci/ppu_e2e_recipe_sanity.sh"
-        ;;
-    model-test)
-        MODEL_ID=${MODEL_ID:-${MODEL_PATH:-}}
-        : "${MODEL_ID:?MODEL_ID or legacy MODEL_PATH is required for model-test}"
-        : "${SERVED_NAME:?SERVED_NAME is required for model-test}"
-        : "${TP_SIZE:?TP_SIZE is required for model-test}"
-        [[ "${MODEL_ID}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || {
-            echo "MODEL_ID must be an owner/name Hugging Face ID" >&2
-            exit 2
-        }
-        export HF_HOME="${HF_HOME:-/nas_aisw/datasets/hf_cache}"
-        [[ -d "${HF_HOME}" ]] || { echo "HF_HOME is not a directory" >&2; exit 2; }
-        export HF_HUB_OFFLINE=1
-        export TRANSFORMERS_OFFLINE=1
-        export EXTRA_SERVE_FLAGS="${EXTRA_SERVE_FLAGS:-}"
-        export SERVE_LOG="${artifacts_dir}/serve.log"
-        bash "${source_dir}/scripts/ci/ppu_e2e_smoke.sh"
         ;;
 esac

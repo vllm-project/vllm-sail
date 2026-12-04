@@ -115,9 +115,12 @@ def benchmark_args(argv, model_id):
 
 
 def run_benchmark(argv, env, log):
-    from ppu_recipe_runner import _stop_server as stop_process_group
-
-    from scripts.eval.ppu_model_sanity import defer_termination_signals
+    from ppu_recipe_runner import (
+        _stop_server as stop_process_group,
+    )
+    from ppu_recipe_runner import (
+        defer_termination_signals,
+    )
 
     def interrupted(signum, _frame):
         raise SystemExit(128 + signum)

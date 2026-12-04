@@ -1496,7 +1496,10 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
                 "filename": "tests/ut/fixtures/evalscope_1_14_1_gsm8k_report_v2.json",
                 "status": "modified",
             },
-            {"filename": "tests/ut/test_model_sanity_runner.py", "status": "modified"},
+            {
+                "filename": "tests/ut/test_model_generation_sanity.py",
+                "status": "modified",
+            },
         ],
         [
             {"filename": "scripts/ci/ppu_notify_summary.py", "status": "modified"},

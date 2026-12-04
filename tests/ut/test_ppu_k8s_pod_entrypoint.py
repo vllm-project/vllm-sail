@@ -158,15 +158,6 @@ def test_k8s_pod_entrypoint_bash_syntax():
                 "PPU_CI_QUEUE_S": "12",
             },
         ),
-        (
-            "model-test",
-            "ppu_e2e_smoke.sh",
-            {
-                "MODEL_ID": "Qwen/Qwen3-30B-A3B",
-                "SERVED_NAME": "qwen3",
-                "TP_SIZE": "1",
-            },
-        ),
     ],
 )
 def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
@@ -232,45 +223,6 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         members[expected_key].decode("utf-8").strip()
         == f"mode={mode} cvd=3 vllm={expected_vllm} sail={SAIL_SHA}"
     )
-
-
-def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
-    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
-    src = staged / ".ppu-test-source-100-1"
-    hf_home = tmp_path / "hf_cache"
-    (hf_home / "hub").mkdir(parents=True)
-    smoke_log = tmp_path / "vllm_serve.log"
-
-    _write_exec(
-        src / "scripts" / "ci" / "ppu_e2e_smoke.sh",
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f'printf "smoke-serve-ok\\n" > "{smoke_log}"\n',
-    )
-    env = {
-        **_clean_host_device_env(),
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "SOURCE_DIR": str(staged),
-        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
-        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
-        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
-        "SAIL_K8S_ART_NONCE": ART_NONCE,
-        "SAIL_K8S_SMOKE_SERVE_LOG": str(smoke_log),
-        "PPU_CI_SOURCE_SHA": SAIL_SHA,
-        "PPU_CI_DEVICE_COUNT": "1",
-        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
-        "NVIDIA_VISIBLE_DEVICES": "0",
-        "HF_HOME": str(hf_home),
-        "MODEL_ID": "Qwen/Qwen3-30B-A3B",
-        "SERVED_NAME": "qwen3",
-        "TP_SIZE": "1",
-    }
-    res = subprocess.run(
-        ["bash", str(ENTRYPOINT), "model-test"], env=env, capture_output=True, text=True
-    )
-    assert res.returncode == 0, res.stderr
-    members = _extract_stdout_bundle(res.stdout)
-    assert members == {"serve.log": b"smoke-serve-ok\n"}
 
 
 def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
@@ -433,12 +385,10 @@ def test_k8s_pod_entrypoint_rejects_oversized_structured_artifact(tmp_path):
         ("pin-ut", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
         ("upstream-reuse", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
         ("recipe-sanity", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
-        ("model-test", "1", {"NVIDIA_VISIBLE_DEVICES": "3"}, "3"),
         ("recipe-sanity", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
-        ("model-test", "2", {"NVIDIA_VISIBLE_DEVICES": "6,7"}, "6,7"),
         ("pin-ut", "1", {"CUDA_VISIBLE_DEVICES": "3"}, "3"),
         (
-            "model-test",
+            "pin-ut",
             "1",
             {"NVIDIA_VISIBLE_DEVICES": "all", "CUDA_VISIBLE_DEVICES": "3"},
             "3",
@@ -458,7 +408,6 @@ def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
         "pin-ut": "ppu_pin_ut.sh",
         "upstream-reuse": "ppu_upstream_reuse.sh",
         "recipe-sanity": "ppu_e2e_recipe_sanity.sh",
-        "model-test": "ppu_e2e_smoke.sh",
     }
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
     src = staged / ".ppu-test-source-100-1"
@@ -555,7 +504,7 @@ def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
 def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
     tmp_path, device_count, device_env, expected_err
 ):
-    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
     env = {
         **_clean_host_device_env(),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -570,7 +519,7 @@ def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
         **device_env,
     }
     res = subprocess.run(
-        ["bash", str(ENTRYPOINT), "model-test"],
+        ["bash", str(ENTRYPOINT), "recipe-sanity"],
         env=env,
         capture_output=True,
         text=True,

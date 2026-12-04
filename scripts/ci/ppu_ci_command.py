@@ -22,7 +22,7 @@ TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".spl
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
     ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
-    ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
+    ".github/workflows/_ppu-recipe-fast-sanity.yaml "
     ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
     "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py "
@@ -42,7 +42,7 @@ SKIP_PPU_FILES = {
     *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
     *(
         f"tests/ut/test_{n}.py"
-        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity model_sanity_runner nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_nightly_legacy_summary ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_sanity ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
+        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_nightly_legacy_summary ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
     ),
 }
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"

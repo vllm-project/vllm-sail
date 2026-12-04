@@ -21,7 +21,6 @@ import ast
 import importlib
 import importlib.util
 import pathlib
-import py_compile
 import sys
 import types
 from enum import Enum
@@ -201,9 +200,8 @@ def test_package_order_keeps_v41_int8_ahead_of_the_v4_patch() -> None:
 
 
 def test_patch_modules_compile_on_bare_cpu() -> None:
-    for path in _patch_module_files():
-        py_compile.compile(str(path), doraise=True)
-    py_compile.compile(str(MODELS_PATCH_DIR / "__init__.py"), doraise=True)
+    for path in [*_patch_module_files(), MODELS_PATCH_DIR / "__init__.py"]:
+        compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
 def test_every_patch_has_well_formed_metadata() -> None:
