@@ -8,8 +8,7 @@ import pytest
 from tests.support.source import function
 
 
-@pytest.mark.upstream_source
-def test_glm_mla_keeps_the_mixed_precision_quantizer(upstream_source_root, modules):
+def test_glm_mla_keeps_the_mixed_precision_quantizer(modules):
     class Fp8Config:
         def __init__(self, serialized):
             self.is_checkpoint_fp8_serialized = serialized
@@ -22,7 +21,7 @@ def test_glm_mla_keeps_the_mixed_precision_quantizer(upstream_source_root, modul
         "vllm.model_executor.layers.quantization.quark.quark", QuarkConfig=QuarkConfig
     )
     use_bf16 = function(
-        upstream_source_root / "vllm/models/glm5next/common/model.py",
+        "vllm_sail/models/glm5_next/model.py",
         "_mla_dequantized_at_load",
         {},
     )

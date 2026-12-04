@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU patches for the live glm5next kpool sparse-attention indexer.
 
-The registry maps ``Glm5NextForConditionalGeneration`` to
-``vllm.models.glm5next``; ``common.attention`` imports ``SparseAttnIndexerKpool``
+SAIL's GLM-5.3 model imports ``SparseAttnIndexerKpool``
 from the package selector ``vllm.models.glm5next.sparse_indexer``, which picks
 ``nvidia/sparse_indexer.py`` on every non-ROCm platform -- PPU included. That
 class's ``forward_cuda`` calls CUDA DeepGEMM's fp8/fp4 MQA logits and the
@@ -79,13 +78,13 @@ if not _unavailable:
         else frozenset()
     )
 
-#: Modules that must expose the class patched here. ``common.attention`` builds
-#: the live op; the selector re-exports the class for every other importer. A
+#: Modules that must expose the class patched here. SAIL's attention builds
+#: the op; the selector re-exports the class for every other importer. A
 #: future platform split (e.g. an ``amd/`` variant picked on PPU) would land in
 #: one of these and must be adapted before PPU can run.
 _EXPECTED_CONSUMERS = (
     "vllm.models.glm5next.sparse_indexer",
-    "vllm.models.glm5next.common.attention",
+    "vllm_sail.models.glm5_next.attention",
 )
 
 

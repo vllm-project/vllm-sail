@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """PPU INT8 implementation of the glm5_next kpool sparse-attention indexer.
 
-The live model is ``vllm.models.glm5next`` (registry entry
-``Glm5NextForConditionalGeneration``): ``common.model`` -> ``common.attention``
--> ``glm5next/sparse_indexer.py`` selects ``nvidia/sparse_indexer.py`` on every
+SAIL's GLM-5.3 attention uses vLLM's ``glm5next/sparse_indexer.py``, which
+selects ``nvidia/sparse_indexer.py`` on every
 non-ROCm platform, including PPU. That module function writes fp8 pools with
 CUDA Triton kernels and reads them back through CUDA DeepGEMM's fp8/fp4
 MQA-logits kernels. PPU 1.0 cannot compile the fp8 Triton stores, and PPU

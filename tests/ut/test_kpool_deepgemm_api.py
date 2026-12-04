@@ -13,7 +13,7 @@ PATCH = "vllm_sail/patch/enhancement/attention/sparse_attn_indexer_kpool.py"
 TARGET = "vllm.models.glm5next.nvidia.sparse_indexer"
 CONSUMERS = (
     "vllm.models.glm5next.sparse_indexer",
-    "vllm.models.glm5next.common.attention",
+    "vllm_sail.models.glm5_next.attention",
 )
 
 

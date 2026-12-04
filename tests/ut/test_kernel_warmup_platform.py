@@ -831,7 +831,7 @@ def test_glm_real_kda_constructor_registers_l2norm_and_preserves_quant_config(
     def fused_conv(*args, **kwargs):
         return NS(weight=torch.empty(3, 1, 4), bias=None)
 
-    path = upstream_source_root / "vllm/models/glm5next/common/kda.py"
+    path = "vllm_sail/models/glm5_next/kda.py"
     namespace = dict(
         nn=torch.nn,
         torch=torch,

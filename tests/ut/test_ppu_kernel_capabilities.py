@@ -2436,41 +2436,21 @@ def test_kimi_real_constructor_resolves_sleep_and_ppu_flags_before_tail_admissio
     assert warnings == []
 
 
-@pytest.mark.upstream_source
-@pytest.mark.parametrize("preloaded", [False, True])
 @pytest.mark.parametrize("ppu", [False, True])
-def test_glm_mega_admission_is_consistent_for_preloaded_model_classes(
-    modules,
-    upstream_source_root,
-    preloaded,
-    ppu,
-):
+def test_glm_mega_admission(modules, ppu):
     ns = types.SimpleNamespace
     platform = ns(is_ppu=lambda: ppu)
-    modules("vllm.platforms", current_platform=platform)
-    modules("torch")
-    modules("vllm.logger", init_logger=lambda name: ns(warning=lambda *args: None))
-    modules(
-        "vllm.models.glm5next.nvidia.ops.kpool_compress", fwht128_quant_fp8=lambda q: q
-    )
-    original = function(
-        upstream_source_root / "vllm/models/glm5next/common/model.py",
+    initialize = function(
+        "vllm_sail/models/glm5_next/model.py",
         "Glm5NextMoE._init_mega_moe_experts",
-        {},
+        {"current_platform": platform},
     )
     modules(
         "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe",
         MegaMoEActivation=object,
     )
     modules("vllm.models.glm5next.nvidia.mega_moe", Glm5NextMegaMoEExperts=object)
-    cls = type("Glm5NextMoE", (), {"_init_mega_moe_experts": original})
-    model = modules("vllm.models.glm5next.common.model", Glm5NextMoE=cls)
-    captured = model.Glm5NextMoE if preloaded else None
-    patch_module = load_patch("vllm_sail/patch/enhancement/models/glm5_next.py")
-    captured = captured if preloaded else model.Glm5NextMoE
-    owner = captured()
     config = ns(parallel_config=ns(enable_expert_parallel=False))
     expected = "SAIL MegaMoE only supports MXFP4" if ppu else "requires expert parallel"
     with pytest.raises(NotImplementedError, match=expected):
-        owner._init_mega_moe_experts(config, object(), object(), "model.layers.45.mlp")
-    assert patch_module._upstream_init_mega_moe_experts is original
+        initialize(object(), config, object(), object(), "model.layers.45.mlp")

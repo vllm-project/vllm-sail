@@ -103,21 +103,14 @@ def test_forward_native_delegates_upstream_on_fp8_ppu(monkeypatch) -> None:
 
 
 def test_fwht_redirect_delegates_original_on_fp8_ppu(monkeypatch) -> None:
-    from vllm_sail.patch.enhancement.models import glm5_next as patch_module
-    from vllm_sail.patch.utils import PATCH_MARKER
+    from vllm.models.glm5next.nvidia.ops import kpool_compress
+
+    from vllm_sail.models.glm5_next import attention
 
     sentinel = object()
-    markers = getattr(patch_module.fwht128_quant_fp8, PATCH_MARKER)
-    key = "vllm.models.glm5next.nvidia.ops.kpool_compress.fwht128_quant_fp8"
-    monkeypatch.setitem(markers, key, lambda _q: sentinel)
-    monkeypatch.setattr(
-        type(patch_module.current_platform), "is_ppu", lambda self: True
-    )
-    monkeypatch.setattr(
-        type(patch_module.current_platform),
-        "supports_fp8",
-        lambda self: True,
-    )
+    assert attention.fwht128_quant_fp8 is kpool_compress.fwht128_quant_fp8
+    monkeypatch.setattr(attention, "fwht128_quant_fp8", lambda _q: sentinel)
+    monkeypatch.setattr(attention, "current_platform", _fp8_ppu())
 
     q = torch.zeros((2, 128), dtype=torch.bfloat16)
-    assert patch_module.fwht128_quant_fp8(q) is sentinel
+    assert attention._quantize_indexer_query(q) is sentinel
