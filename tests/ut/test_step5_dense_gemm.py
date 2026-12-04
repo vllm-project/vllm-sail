@@ -156,6 +156,8 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
     modules("vllm_sail.patch.performance.step5_dense_gemm", install=dense.install)
     for name in (
         "fla",
+        "kimi_k3_attn_res",
+        "mla_mqa_query_concat",
         "qsa_select_config",
         "step5_dp_coordination",
         "step5_dsa",
