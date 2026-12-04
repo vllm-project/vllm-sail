@@ -78,7 +78,8 @@ SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(r"^(?:int8|(?:w[48]a8_int8|w4a16)(?:_[a-z0-9]+)?)$")
+_MULTI_NODE_KINDS = frozenset({"multi_node", "multi_node_ep"})
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--data-parallel-address",
@@ -100,6 +101,7 @@ ALLOWED_ENV_PREFIXES = (
     "TORCH_",
     "OMP_",
     "DG_",
+    "DEEPEP_",
     "HGGC_",
     "MC_",
     "MOONCAKE_",
@@ -123,7 +125,8 @@ FORBIDDEN_RECIPE_ENV = frozenset(
         "VLLM_USE_RUST_FRONTEND",
     }
 )
-EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
+EXTERNAL_ENV_PREFIXES = ("DG_", "DEEPEP_", "HGGC_")
+UNSET_ALLOWED_ENV_PREFIXES = ("SAILSHMEM_", "NVSHMEM_")
 EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
 JSON_FLAGS = frozenset(
     {
@@ -131,6 +134,7 @@ JSON_FLAGS = frozenset(
         "--compilation-config",
         "--engram-config",
         "--hf-overrides",
+        "--kernel-config",
         "--kv-transfer-config",
         "--limit-mm-per-prompt",
         "--override-generation-config",
@@ -190,6 +194,11 @@ ALLOWED_PRESET_SLOTS = frozenset(
     }
 )
 LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
+_PRESET_SETTINGS = frozenset(
+    {"topology", "tp", "select", "args", "env", "unset_env", "remove_args", "json_args"}
+)
+ASSET_PLACEHOLDERS = frozenset({"draft_model"})
+DRAFT_MODEL_PLACEHOLDER = "{draft_model}"
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -488,6 +497,8 @@ def _check_keys(
         raise ValidationError(
             f"{context}: expected mapping, got {type(mapping).__name__}"
         )
+    if any(not isinstance(key, str) for key in mapping):
+        raise ValidationError(f"{context}: mapping keys must be strings")
     unknown = sorted(set(mapping) - set(allowed))
     if unknown:
         raise ValidationError(f"{context}: unknown key(s): {', '.join(unknown)}")
@@ -1324,6 +1335,7 @@ def _validate_hardware_precision(
     hardware: str,
     precision: Any,
     context: str,
+    explicit_hardware: str | None = None,
 ) -> None:
     if hardware not in SUPPORTED_HARDWARE:
         raise ValidationError(
@@ -1340,10 +1352,14 @@ def _validate_hardware_precision(
                 f"precision variants, got {prec!r}"
             )
     elif hardware == "zhenwu_810e":
-        if not _810E_PRECISION_RE.fullmatch(prec):
+        explicit_mxfp4 = explicit_hardware == hardware and prec in {
+            "mxfp4",
+            "mxfp4_fp8",
+        }
+        if not _810E_PRECISION_RE.fullmatch(prec) and not explicit_mxfp4:
             raise ValidationError(
                 f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"variants, w4a16 variants, or explicitly bound mxfp4/mxfp4_fp8, got {prec!r}"
             )
 
 
@@ -1394,7 +1410,10 @@ def _validate_topology_block(
         context=context,
     )
     kind = checked["kind"]
-    if kind not in {"single_node", "multi_node_ep", "pd_disagg"}:
+    if (
+        not isinstance(kind, str)
+        or kind not in {"single_node", "pd_disagg"} | _MULTI_NODE_KINDS
+    ):
         raise ValidationError(f"{context}.kind invalid: {kind!r}")
     nodes = checked["nodes"]
     devices = checked["devices_per_node"]
@@ -1406,9 +1425,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node_ep" and nodes < 2:
+    if kind in _MULTI_NODE_KINDS and nodes < 2:
         raise ValidationError(
-            f"{context}: multi_node_ep topology requires nodes >= 2, got {nodes}"
+            f"{context}: {kind} topology requires nodes >= 2, got {nodes}"
         )
     if "role" in checked:
         if kind != "pd_disagg":
@@ -1730,16 +1749,16 @@ def _validate_topology_flag_and_placeholder_wiring(
                 f"{context}: single_node topology must not set --kv-transfer-config; "
                 f"declare paired pd_disagg presets instead"
             )
-    elif topo_kind == "multi_node_ep":
+    elif topo_kind in _MULTI_NODE_KINDS:
         if "--kv-transfer-config" in flag_names:
             raise ValidationError(
-                f"{context}: multi_node_ep topology must not set --kv-transfer-config; "
+                f"{context}: {topo_kind} topology must not set --kv-transfer-config; "
                 f"use paired pd_disagg presets instead"
             )
         bad_pd_ph = sorted(placeholders & _PD_DISAGG_PLACEHOLDERS)
         if bad_pd_ph:
             raise ValidationError(
-                f"{context}: multi_node_ep topology must not contain pd_disagg placeholder(s): "
+                f"{context}: {topo_kind} topology must not contain pd_disagg placeholder(s): "
                 f"{', '.join(bad_pd_ph)}"
             )
     elif topo_kind == "pd_disagg" and topo_nodes == 1:
@@ -1799,9 +1818,7 @@ def _validate_topology_flag_and_placeholder_wiring(
             )
 
     if topo_nodes > 1:
-        topo_label = (
-            "multi-node pd_disagg" if topo_kind == "pd_disagg" else "multi_node_ep"
-        )
+        topo_label = "multi-node pd_disagg" if topo_kind == "pd_disagg" else topo_kind
         missing = sorted(MULTI_NODE_REQUIRED_PLACEHOLDERS - placeholders)
         if missing:
             raise ValidationError(
@@ -3168,8 +3185,7 @@ def check_single_node_sanity_compatibility(
         )
 
     server_env = dict(resolved.get("server_env", {}))
-    effective_env: dict[str, str] = dict(os.environ if base_env is None else base_env)
-    effective_env.update({k: str(v) for k, v in server_env.items()})
+    effective_env = recipe_server_environment(resolved, base_env=base_env)
     http_port = _extract_argv_http_port(resolved.get("argv", ()), default=9985)
 
     if "flags" in resolved:
@@ -3284,7 +3300,23 @@ def _validate_resolved_topology_and_placeholders(
 ) -> tuple[list[str], dict[str, str]]:
     """Validate topology/placeholder invariants and return dummy-substituted flags/env."""
     flags = list(resolved["flags"])
+    # An asset map can supply a local draft path just like the main checkpoint.
+    # Validate the authored public reference and keep the mapped path in argv.
+    if draft_hf_model_id := resolved.get("draft_hf_model_id"):
+        draft_entries = _parse_flag_entries(flags)
+        spec = _flag_value(draft_entries, "--speculative-config")
+        if spec and json.loads(spec).get("model") == resolved.get(
+            "resolved_draft_model"
+        ):
+            flags = _render_entries(
+                _merge_json_flag(
+                    draft_entries, "--speculative-config", {"model": draft_hf_model_id}
+                )
+            )
     server_env = dict(resolved["server_env"])
+    base_env = recipe_server_environment(
+        {"unset_env": resolved.get("unset_env", ())}, base_env=base_env
+    )
     topo = resolved["topology"]
     topo_kind = topo["kind"]
     topo_nodes = int(topo["nodes"])
@@ -3339,12 +3371,12 @@ def _validate_resolved_topology_and_placeholders(
             f"vLLM world size ({ppu_count})"
         )
 
+    if topo_kind in _MULTI_NODE_KINDS and ppu_count != topo_capacity:
+        raise ValidationError(
+            f"{context}: {topo_kind} parallelism ({ppu_count}) must match "
+            f"declared topology capacity ({topo_nodes}x{topo['devices_per_node']}={topo_capacity})"
+        )
     if topo_kind == "multi_node_ep":
-        if ppu_count != topo_capacity:
-            raise ValidationError(
-                f"{context}: multi_node_ep parallelism ({ppu_count}) must match "
-                f"declared topology capacity ({topo_nodes}x{topo['devices_per_node']}={topo_capacity})"
-            )
         ep_enabled = _effective_bool_flag(
             entries,
             "--enable-expert-parallel",
@@ -3598,6 +3630,34 @@ def _effective_variant_identity(
     }
 
 
+def _apply_env_layer(
+    server_env: dict[str, str],
+    unset_env: set[str],
+    layer: Mapping[str, Any],
+    env_key: str,
+) -> None:
+    values = layer.get(env_key, {})
+    server_env.update(values)
+    unset_env.difference_update(values)
+    for name in layer.get("unset_env", ()):
+        server_env.pop(name, None)
+        unset_env.add(name)
+
+
+def recipe_server_environment(
+    resolved: Mapping[str, Any],
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build the server environment, applying explicit recipe removals last."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.update({k: str(v) for k, v in resolved.get("server_env", {}).items()})
+    env.update({k: str(v) for k, v in resolved.get("runtime_env", {}).items()})
+    for name in resolved.get("unset_env", ()):
+        env.pop(name, None)
+    return env
+
+
 def _resolve_recipe_from_doc(
     recipe: Mapping[str, Any],
     *,
@@ -3720,6 +3780,7 @@ def _resolve_recipe_from_doc(
         hardware=eff_hardware,
         precision=var_blk["precision"],
         context=f"{recipe_label}.variants.{eff_variant}",
+        explicit_hardware=var_blk.get("hardware"),
     )
 
     if tier == "light_perf":
@@ -3729,26 +3790,33 @@ def _resolve_recipe_from_doc(
 
     ordered: list[tuple[str, str | None, bool]] = []
     server_env: dict[str, str] = {}
+    unset_env: set[str] = set()
+    preset_layers = (
+        preset_blk,
+        preset_blk.get("hardware_overrides", {}).get(eff_hardware, {}),
+        preset_blk.get("variant_overrides", {}).get(eff_variant, {}),
+    )
 
     # 1. base_args / base_env
     model_blk = recipe["model"]
     ordered = _apply_flag_entries(ordered, list(model_blk.get("base_args", [])))
-    server_env.update(model_blk.get("base_env", {}))
+    _apply_env_layer(server_env, unset_env, model_blk, "base_env")
 
     # 2. variants.<variant>
     ordered = _apply_flag_entries(ordered, list(var_blk.get("extra_args", [])))
-    server_env.update(var_blk.get("extra_env", {}))
+    _apply_env_layer(server_env, unset_env, var_blk, "extra_env")
 
     # 3. hardware_overrides.<hw>
     hw_blk = recipe.get("hardware_overrides", {}).get(eff_hardware, {})
     ordered = _apply_flag_entries(ordered, list(hw_blk.get("extra_args", [])))
-    server_env.update(hw_blk.get("extra_env", {}))
+    _apply_env_layer(server_env, unset_env, hw_blk, "extra_env")
 
     # 4. enabled features (ppu.default_features overridden by preset.select.features)
-    enabled_features = {name: True for name in ppu_blk.get("default_features", [])}
-    select_features = preset_blk.get("select", {}).get("features", {})
-    for feat_name, flag_on in select_features.items():
-        enabled_features[feat_name] = bool(flag_on)
+    enabled_features: dict[str, bool | str] = dict.fromkeys(
+        ppu_blk.get("default_features", []), True
+    )
+    for layer in preset_layers:
+        enabled_features.update(layer.get("select", {}).get("features", {}))
 
     features_blk = recipe.get("features", {})
     active_features: list[str] = []
@@ -3760,30 +3828,38 @@ def _resolve_recipe_from_doc(
         active_features.append(feat_name)
         feat = features_blk[feat_name]
         if "modes" in feat:
-            mode_name = feat.get("default_mode") or next(iter(feat["modes"]))
-            mode_cfg = feat["modes"][mode_name]
-            ordered = _apply_flag_entries(ordered, list(mode_cfg.get("args", [])))
-            server_env.update(mode_cfg.get("env", {}))
-        else:
-            ordered = _apply_flag_entries(ordered, list(feat.get("args", [])))
-            server_env.update(feat.get("env", {}))
-
-    # 5. presets.<slot>
-    if preset_blk:
-        if preset_blk.get("remove_args"):
-            ordered = _remove_flag_entries(ordered, list(preset_blk["remove_args"]))
-        if preset_blk.get("tp") is not None:
-            ordered = _apply_flag_entries(
-                ordered, ["--tensor-parallel-size", str(preset_blk["tp"])]
+            mode_name = (
+                is_enabled
+                if isinstance(is_enabled, str)
+                else feat.get("default_mode") or next(iter(feat["modes"]))
             )
-        for json_flag, json_patch in preset_blk.get("json_args", {}).items():
-            ordered = _merge_json_flag(ordered, json_flag, json_patch)
-        ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
-        server_env.update(preset_blk.get("env", {}))
+            feat = feat["modes"][mode_name]
+        ordered = _apply_flag_entries(ordered, list(feat.get("args", [])))
+        _apply_env_layer(server_env, unset_env, feat, "env")
 
-    eff_topology = copy.deepcopy(
-        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
-    )
+    # 5. preset, then its matching hardware and variant overrides
+    topology = var_blk.get("topology") or ppu_blk["topology"]
+    for layer in preset_layers:
+        if layer.get("remove_args"):
+            ordered = _remove_flag_entries(ordered, list(layer["remove_args"]))
+        if layer.get("tp") is not None:
+            ordered = _apply_flag_entries(
+                ordered, ["--tensor-parallel-size", str(layer["tp"])]
+            )
+        for json_flag, json_patch in layer.get("json_args", {}).items():
+            ordered = _merge_json_flag(ordered, json_flag, json_patch)
+        ordered = _apply_flag_entries(ordered, list(layer.get("args", [])))
+        _apply_env_layer(server_env, unset_env, layer, "env")
+        topology = layer.get("topology", topology)
+
+    eff_topology = copy.deepcopy(topology)
+    if (
+        eff_preset in {"pd_prefill", "pd_decode"}
+        and eff_topology["kind"] != "pd_disagg"
+    ):
+        raise ValidationError(
+            f"{recipe_label}.presets.{eff_preset}: requires topology.kind='pd_disagg'"
+        )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
             eff_topology["role"] = "prefill"
@@ -3804,6 +3880,19 @@ def _resolve_recipe_from_doc(
     asset_name = eff_assets["model"]
     hf_model_id = eff_identity["hf_model_id"]
     resolved_model = assets_map.get(asset_name, hf_model_id)
+    resolved_draft_model = None
+    draft_hf_model_id = None
+    speculative = _flag_value(ordered, "--speculative-config")
+    if speculative and json.loads(speculative).get("model") == DRAFT_MODEL_PLACEHOLDER:
+        draft_asset = eff_assets.get("draft_model")
+        draft_hf_model_id = var_blk.get(
+            "draft_hf_model_id", ppu_blk.get("draft_hf_model_id")
+        )
+        if not draft_asset or not draft_hf_model_id:
+            raise ValidationError(
+                f"{recipe_label}: {{draft_model}} requires assets.draft_model and draft_hf_model_id"
+            )
+        resolved_draft_model = assets_map.get(draft_asset, draft_hf_model_id)
     effective_served_name = served_model_name or eff_identity["served_name"]
     golden_model_key = eff_identity["golden_model_key"]
 
@@ -3824,7 +3913,9 @@ def _resolve_recipe_from_doc(
             )
         eff_model_dir = model_dir
         if eff_model_dir is None:
-            lookup_env = {**os.environ, **{k: str(v) for k, v in server_env.items()}}
+            lookup_env = recipe_server_environment(
+                {"server_env": server_env, "unset_env": unset_env}, base_env=base_env
+            )
             eff_model_dir = resolve_local_checkpoint_dir(resolved_model, env=lookup_env)
         ordered = _merge_json_flag(
             ordered,
@@ -3832,6 +3923,14 @@ def _resolve_recipe_from_doc(
             build_layer_hf_overrides(eff_layers, eff_model_dir),
         )
 
+    digest_flags = ordered
+    if resolved_draft_model is not None:
+        digest_flags = _merge_json_flag(
+            ordered, "--speculative-config", {"model": draft_hf_model_id}
+        )
+        ordered = _merge_json_flag(
+            ordered, "--speculative-config", {"model": resolved_draft_model}
+        )
     flags_only = _render_entries(ordered)
     argv = [
         "vllm",
@@ -3848,7 +3947,7 @@ def _resolve_recipe_from_doc(
 
     resolved_ctx = f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
     _validate_topology_flag_and_placeholder_wiring(
-        flags_only,
+        _render_entries(digest_flags),
         server_env,
         topo_kind=str(eff_topology["kind"]),
         topo_nodes=int(eff_topology["nodes"]),
@@ -3868,7 +3967,7 @@ def _resolve_recipe_from_doc(
         server_env,
         topo_nodes=int(eff_topology["nodes"]),
         context=recipe_label,
-        base_env=base_env,
+        base_env=recipe_server_environment({"unset_env": unset_env}, base_env=base_env),
         http_port=port,
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
@@ -3893,9 +3992,11 @@ def _resolve_recipe_from_doc(
         "cache": eff_cache,
         "dummy_weights": eff_dummy,
         "layer_override": eff_layers,
-        "flags": _canonical_flags(ordered),
+        "flags": _canonical_flags(digest_flags),
         "server_env": dict(sorted(server_env.items())),
     }
+    if unset_env:
+        digest_payload["unset_env"] = sorted(unset_env)
     config_digest = hashlib.sha256(
         json.dumps(digest_payload, separators=(",", ":"), sort_keys=True).encode(
             "utf-8"
@@ -3906,6 +4007,7 @@ def _resolve_recipe_from_doc(
         "argv": argv,
         "flags": flags_only,
         "server_env": server_env,
+        "unset_env": sorted(unset_env),
         "runtime_env": runtime_env,
         "ppu_count": ppu_count,
         "dp_size": dp_val,
@@ -3930,6 +4032,9 @@ def _resolve_recipe_from_doc(
         "layer_override": eff_layers,
         "dummy_weights": eff_dummy,
     }
+    if resolved_draft_model is not None:
+        result["resolved_draft_model"] = resolved_draft_model
+        result["draft_hf_model_id"] = draft_hf_model_id
     _validate_resolved_topology_and_placeholders(
         result, context=resolved_ctx, base_env=base_env
     )
@@ -4087,20 +4192,7 @@ def _validate_env_block(
 ) -> None:
     checked = _check_str_dict(env, context=context)
     for name, val in checked.items():
-        if name in FORBIDDEN_RECIPE_ENV:
-            raise ValidationError(
-                f"{context}: runtime-mode env {name!r} must not be set in recipe"
-            )
-        if not name.startswith(ALLOWED_ENV_PREFIXES):
-            raise ValidationError(
-                f"{context}: env {name!r} does not match allowed prefixes"
-            )
-        if (name.startswith(EXTERNAL_ENV_PREFIXES) or name in EXTERNAL_ENV_EXACT) and (
-            name not in external_env
-        ):
-            raise ValidationError(
-                f"{context}: external env {name!r} must be listed in ppu.external_env"
-            )
+        _validate_recipe_env_name(name, external_env=external_env, context=context)
         unknown_ph = sorted(
             set(_PLACEHOLDER_RE.findall(val)) - set(TOPOLOGY_PLACEHOLDERS)
         )
@@ -4109,6 +4201,39 @@ def _validate_env_block(
                 f"{context}: env {name!r} has unknown placeholder(s): "
                 f"{', '.join(unknown_ph)}"
             )
+
+
+def _validate_recipe_env_name(
+    name: str, *, external_env: set[str], context: str, unset: bool = False
+) -> None:
+    action = "unset" if unset else "set"
+    if name in FORBIDDEN_RECIPE_ENV:
+        raise ValidationError(
+            f"{context}: runtime-mode env {name!r} must not be {action} in recipe"
+        )
+    prefixes = ALLOWED_ENV_PREFIXES + (UNSET_ALLOWED_ENV_PREFIXES if unset else ())
+    if not name.startswith(prefixes):
+        prefix_type = "unset prefixes" if unset else "prefixes"
+        raise ValidationError(
+            f"{context}: env {name!r} does not match allowed {prefix_type}"
+        )
+    if (name.startswith(EXTERNAL_ENV_PREFIXES) or name in EXTERNAL_ENV_EXACT) and (
+        name not in external_env
+    ):
+        raise ValidationError(
+            f"{context}: external env {name!r} must be listed in ppu.external_env"
+        )
+
+
+def _validate_unset_env(value: Any, *, external_env: set[str], context: str) -> None:
+    for name in _check_str_list(value, context=context):
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+            raise ValidationError(
+                f"{context}: invalid environment variable name {name!r}"
+            )
+        _validate_recipe_env_name(
+            name, external_env=external_env, context=context, unset=True
+        )
 
 
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -4171,14 +4296,7 @@ def _validate_flag_list(
                 raise ValidationError(
                     f"{context}: JSON flag {flag} must decode to a JSON object"
                 )
-            unknown_ph = sorted(
-                _find_placeholders_in_obj(parsed) - set(TOPOLOGY_PLACEHOLDERS)
-            )
-            if unknown_ph:
-                raise ValidationError(
-                    f"{context}: JSON flag {flag} has unknown placeholder(s): "
-                    f"{', '.join(unknown_ph)}"
-                )
+            _validate_json_placeholders(flag, parsed, context=context)
         elif val is not None:
             unknown_ph = sorted(
                 set(_PLACEHOLDER_RE.findall(val)) - set(TOPOLOGY_PLACEHOLDERS)
@@ -4188,6 +4306,18 @@ def _validate_flag_list(
                     f"{context}: flag {flag} has unknown placeholder(s): "
                     f"{', '.join(unknown_ph)}"
                 )
+
+
+def _validate_json_placeholders(
+    flag: str, value: Mapping[str, Any], *, context: str
+) -> None:
+    if flag == "--speculative-config" and value.get("model") == DRAFT_MODEL_PLACEHOLDER:
+        value = {key: item for key, item in value.items() if key != "model"}
+    unknown = sorted(_find_placeholders_in_obj(value) - TOPOLOGY_PLACEHOLDERS.keys())
+    if unknown:
+        raise ValidationError(
+            f"{context}: JSON flag {flag} has unknown placeholder(s): {', '.join(unknown)}"
+        )
 
 
 _HUMAN_READABLE_INT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgGtT])$")
@@ -4281,8 +4411,10 @@ def _canonical_flag_value(flag: str, val: str | None) -> str | None:
 
 def _canonical_serving_signature(
     resolved: Mapping[str, Any],
-) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]]:
-    """Normalize resolved flags and server_env for semantic no-op comparison."""
+) -> tuple[
+    tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...], tuple[str, ...]
+]:
+    """Normalize resolved flags and environment changes for no-op comparison."""
     parsed_flags: dict[str, str | None] = {
         flag: _canonical_flag_value(flag, val)
         for flag, val, _ in _parse_flag_entries(list(resolved["flags"]))
@@ -4290,6 +4422,7 @@ def _canonical_serving_signature(
     return (
         tuple(sorted(parsed_flags.items())),
         tuple(sorted(dict(resolved["server_env"]).items())),
+        tuple(resolved.get("unset_env", ())),
     )
 
 
@@ -4334,6 +4467,82 @@ def _validate_non_noop_long_context_presets(
             )
 
 
+def _validate_preset_settings(
+    settings: Mapping[str, Any],
+    *,
+    preset: str,
+    features: Mapping[str, Any],
+    external_env: set[str],
+    context: str,
+) -> None:
+    if "topology" in settings:
+        pd_roles = {"pd_prefill": "prefill", "pd_decode": "decode"}
+        topo = _validate_topology_block(
+            settings["topology"],
+            context=f"{context}.topology",
+            allow_role=True,
+            expected_role=pd_roles.get(preset),
+        )
+        if preset in pd_roles and topo["kind"] != "pd_disagg":
+            raise ValidationError(f"{context}.topology.kind must be 'pd_disagg'")
+        if topo["kind"] == "pd_disagg" and preset not in pd_roles:
+            raise ValidationError(
+                f"{context}: pd_disagg topology must use paired 'pd_prefill' and "
+                "'pd_decode' preset slots"
+            )
+    if "tp" in settings and (type(settings["tp"]) is not int or settings["tp"] <= 0):
+        raise ValidationError(f"{context}.tp must be positive int")
+    if "select" in settings:
+        select = _check_keys(
+            settings["select"], allowed={"features"}, context=f"{context}.select"
+        )
+        selections = _check_keys(
+            select.get("features", {}),
+            allowed=set(features),
+            context=f"{context}.select.features",
+        )
+        for name, selection in selections.items():
+            if isinstance(selection, bool):
+                continue
+            if (
+                not isinstance(selection, str)
+                or not selection
+                or selection not in features[name].get("modes", {})
+            ):
+                raise ValidationError(
+                    f"{context}.select.features.{name} must be a boolean or select a known mode"
+                )
+    _check_str_list(settings.get("remove_args", []), context=f"{context}.remove_args")
+    json_args = _check_keys(
+        settings.get("json_args", {}),
+        allowed=JSON_FLAGS,
+        context=f"{context}.json_args",
+    )
+    for flag, value in json_args.items():
+        if not isinstance(value, dict):
+            raise ValidationError(f"{context}.json_args.{flag} invalid")
+        _validate_json_placeholders(flag, value, context=f"{context}.json_args.{flag}")
+    _validate_flag_list(settings.get("args", []), context=f"{context}.args")
+    _validate_env_block(
+        settings.get("env", {}), external_env=external_env, context=f"{context}.env"
+    )
+    _validate_unset_env(
+        settings.get("unset_env", []),
+        external_env=external_env,
+        context=f"{context}.unset_env",
+    )
+
+
+def _validate_draft_asset(
+    assets: Mapping[str, str], repo_id: Any, *, context: str
+) -> None:
+    if "draft_model" in assets:
+        if not assets["draft_model"].strip() or repo_id is None:
+            raise ValidationError(
+                f"{context}: assets.draft_model requires a non-empty asset key and draft_hf_model_id"
+            )
+
+
 def validate_serving_recipe_structure(
     recipe: dict[str, Any],
     *,
@@ -4368,6 +4577,7 @@ def validate_serving_recipe_structure(
             "upstream_schema",
             "assets",
             "hf_model_id",
+            "draft_hf_model_id",
             "golden_model_key",
             "served_name",
             "topology",
@@ -4389,11 +4599,18 @@ def validate_serving_recipe_structure(
         )
     assets = _check_keys(
         ppu["assets"],
-        allowed={"model", "tokenizer"},
+        allowed={"model", "tokenizer"} | ASSET_PLACEHOLDERS,
         required={"model", "tokenizer"},
         context=f"{context}.ppu.assets",
     )
     _check_str_dict(assets, context=f"{context}.ppu.assets")
+    if "draft_hf_model_id" in ppu:
+        _validate_hf_model_id(
+            ppu["draft_hf_model_id"], context=f"{context}.ppu.draft_hf_model_id"
+        )
+    _validate_draft_asset(
+        assets, ppu.get("draft_hf_model_id"), context=f"{context}.ppu"
+    )
 
     _validate_topology_block(ppu["topology"], context=f"{context}.ppu.topology")
 
@@ -4407,7 +4624,7 @@ def validate_serving_recipe_structure(
 
     model = _check_keys(
         recipe["model"],
-        allowed={"model_id", "base_args", "base_env"},
+        allowed={"model_id", "base_args", "base_env", "unset_env"},
         required={"model_id", "base_args"},
         context=f"{context}.model",
     )
@@ -4418,6 +4635,11 @@ def validate_serving_recipe_structure(
         model.get("base_env", {}),
         external_env=external_env,
         context=f"{context}.model.base_env",
+    )
+    _validate_unset_env(
+        model.get("unset_env", []),
+        external_env=external_env,
+        context=f"{context}.model.unset_env",
     )
 
     features = recipe.get("features", {})
@@ -4441,6 +4663,13 @@ def validate_serving_recipe_structure(
             if not isinstance(fcfg["modes"], dict) or not fcfg["modes"]:
                 raise ValidationError(
                     f"{context}.features.{fname}.modes must be non-empty mapping"
+                )
+            if "default_mode" in fcfg and (
+                not isinstance(fcfg["default_mode"], str)
+                or fcfg["default_mode"] not in fcfg["modes"]
+            ):
+                raise ValidationError(
+                    f"{context}.features.{fname}.default_mode must select a known mode"
                 )
             for mname, mcfg in fcfg["modes"].items():
                 _check_keys(
@@ -4491,8 +4720,10 @@ def validate_serving_recipe_structure(
                 "topology",
                 "extra_args",
                 "extra_env",
+                "unset_env",
                 "assets",
                 "hf_model_id",
+                "draft_hf_model_id",
                 "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
@@ -4522,6 +4753,7 @@ def validate_serving_recipe_structure(
                 hardware=hw,
                 precision=vcfg["precision"],
                 context=f"{context}.variants.{vname}",
+                explicit_hardware=vcfg.get("hardware"),
             )
         variant_compat_hw_map[vname] = compat_hw
         if "topology" in vcfg:
@@ -4531,14 +4763,24 @@ def validate_serving_recipe_structure(
         if "assets" in vcfg:
             v_assets = _check_keys(
                 vcfg["assets"],
-                allowed={"model", "tokenizer"},
+                allowed={"model", "tokenizer"} | ASSET_PLACEHOLDERS,
                 required={"model", "tokenizer"},
                 context=f"{context}.variants.{vname}.assets",
             )
             _check_str_dict(v_assets, context=f"{context}.variants.{vname}.assets")
+        _validate_draft_asset(
+            {**assets, **vcfg.get("assets", {})},
+            vcfg.get("draft_hf_model_id", ppu.get("draft_hf_model_id")),
+            context=f"{context}.variants.{vname}",
+        )
         if "hf_model_id" in vcfg:
             _validate_hf_model_id(
                 vcfg["hf_model_id"], context=f"{context}.variants.{vname}.hf_model_id"
+            )
+        if "draft_hf_model_id" in vcfg:
+            _validate_hf_model_id(
+                vcfg["draft_hf_model_id"],
+                context=f"{context}.variants.{vname}.draft_hf_model_id",
             )
         for key in ("golden_model_key", "served_name"):
             if key in vcfg and (
@@ -4554,6 +4796,11 @@ def validate_serving_recipe_structure(
             vcfg.get("extra_env", {}),
             external_env=external_env,
             context=f"{context}.variants.{vname}.extra_env",
+        )
+        _validate_unset_env(
+            vcfg.get("unset_env", []),
+            external_env=external_env,
+            context=f"{context}.variants.{vname}.unset_env",
         )
 
     if len(variants_blk) > 1:
@@ -4634,7 +4881,7 @@ def validate_serving_recipe_structure(
             )
         _check_keys(
             hcfg,
-            allowed={"extra_args", "extra_env"},
+            allowed={"extra_args", "extra_env", "unset_env"},
             context=f"{context}.hardware_overrides.{hname}",
         )
         _validate_flag_list(
@@ -4645,6 +4892,11 @@ def validate_serving_recipe_structure(
             hcfg.get("extra_env", {}),
             external_env=external_env,
             context=f"{context}.hardware_overrides.{hname}.extra_env",
+        )
+        _validate_unset_env(
+            hcfg.get("unset_env", []),
+            external_env=external_env,
+            context=f"{context}.hardware_overrides.{hname}.unset_env",
         )
 
     presets_blk = recipe.get("presets", {})
@@ -4659,17 +4911,8 @@ def validate_serving_recipe_structure(
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         _check_keys(
             pcfg,
-            allowed={
-                "hardware",
-                "variants",
-                "topology",
-                "tp",
-                "select",
-                "args",
-                "env",
-                "remove_args",
-                "json_args",
-            },
+            allowed=_PRESET_SETTINGS
+            | {"hardware", "variants", "hardware_overrides", "variant_overrides"},
             context=f"{context}.presets.{pname}",
         )
         if "hardware" in pcfg and pcfg["hardware"] not in SUPPORTED_HARDWARE:
@@ -4697,73 +4940,38 @@ def validate_serving_recipe_structure(
                         f"{context}.presets.{pname}: variant {vname!r} compatible hardware "
                         f"{sorted(variant_compat_hw_map[vname])} conflicts with preset hardware {pcfg['hardware']!r}"
                     )
-        expected_role = (
-            "prefill"
-            if pname == "pd_prefill"
-            else ("decode" if pname == "pd_decode" else None)
-        )
-        if "topology" in pcfg:
-            ptopo = _validate_topology_block(
-                pcfg["topology"],
-                context=f"{context}.presets.{pname}.topology",
-                allow_role=True,
-                expected_role=expected_role,
-            )
-            if pname in {"pd_prefill", "pd_decode"} and ptopo["kind"] != "pd_disagg":
-                raise ValidationError(
-                    f"{context}.presets.{pname}.topology.kind must be 'pd_disagg'"
-                )
-            if ptopo["kind"] == "pd_disagg" and pname not in {
-                "pd_prefill",
-                "pd_decode",
-            }:
-                raise ValidationError(
-                    f"{context}.presets.{pname}: pd_disagg topology must use "
-                    f"paired 'pd_prefill' and 'pd_decode' preset slots"
-                )
-        elif pname in {"pd_prefill", "pd_decode"}:
-            if ppu["topology"]["kind"] != "pd_disagg":
-                raise ValidationError(
-                    f"{context}.presets.{pname}: requires topology.kind='pd_disagg'"
-                )
-        if "tp" in pcfg and (type(pcfg["tp"]) is not int or pcfg["tp"] <= 0):
-            raise ValidationError(f"{context}.presets.{pname}.tp must be positive int")
-        if "select" in pcfg:
-            sel = _check_keys(
-                pcfg["select"],
-                allowed={"features"},
-                context=f"{context}.presets.{pname}.select",
-            )
-            for fname, enabled in sel.get("features", {}).items():
-                if fname not in features or not isinstance(enabled, bool):
-                    raise ValidationError(
-                        f"{context}.presets.{pname}.select.features.{fname} invalid"
-                    )
-        _check_str_list(
-            pcfg.get("remove_args", []),
-            context=f"{context}.presets.{pname}.remove_args",
-        )
-        for jflag, jval in pcfg.get("json_args", {}).items():
-            if jflag not in JSON_FLAGS or not isinstance(jval, dict):
-                raise ValidationError(
-                    f"{context}.presets.{pname}.json_args.{jflag} invalid"
-                )
-            unknown_jph = sorted(
-                _find_placeholders_in_obj(jval) - set(TOPOLOGY_PLACEHOLDERS)
-            )
-            if unknown_jph:
-                raise ValidationError(
-                    f"{context}.presets.{pname}.json_args.{jflag} has unknown placeholder(s): "
-                    f"{', '.join(unknown_jph)}"
-                )
-        _validate_flag_list(
-            pcfg.get("args", []), context=f"{context}.presets.{pname}.args"
-        )
-        _validate_env_block(
-            pcfg.get("env", {}),
+        preset_context = f"{context}.presets.{pname}"
+        _validate_preset_settings(
+            pcfg,
+            preset=pname,
+            features=features,
             external_env=external_env,
-            context=f"{context}.presets.{pname}.env",
+            context=preset_context,
         )
+        allowed_overrides = {
+            "hardware_overrides": (
+                {pcfg["hardware"]} if "hardware" in pcfg else SUPPORTED_HARDWARE
+            ),
+            "variant_overrides": pcfg.get("variants", variants_blk),
+        }
+        for field, allowed in allowed_overrides.items():
+            overrides = _check_keys(
+                pcfg.get(field, {}),
+                allowed=set(allowed),
+                context=f"{preset_context}.{field}",
+            )
+            for key, override in overrides.items():
+                override_context = f"{preset_context}.{field}.{key}"
+                _check_keys(
+                    override, allowed=_PRESET_SETTINGS, context=override_context
+                )
+                _validate_preset_settings(
+                    override,
+                    preset=pname,
+                    features=features,
+                    external_env=external_env,
+                    context=override_context,
+                )
         if variants_blk:
             matched_variants = [
                 vname
@@ -5012,6 +5220,7 @@ def validate_policy_structure(
             hardware=policy["hardware"],
             precision=var_cfg.get("precision"),
             context=f"{context} ({policy['recipe']}#{policy_variant})",
+            explicit_hardware=var_cfg.get("hardware"),
         )
         var_explicit_hw = var_cfg.get("hardware")
         if var_explicit_hw is not None and var_explicit_hw != policy["hardware"]:
@@ -5713,7 +5922,9 @@ def _format_features(resolved: dict[str, Any]) -> str:
     return ", ".join(_md_code(name) for name in features)
 
 
-def _format_flags_and_env(flags: list[str], server_env: dict[str, str]) -> str:
+def _format_flags_and_env(
+    flags: list[str], server_env: dict[str, str], unset_env: Sequence[str] = ()
+) -> str:
     for flag_name, _, _ in _parse_flag_entries(flags):
         if flag_name == "--api-key":
             raise ValidationError(
@@ -5733,6 +5944,8 @@ def _format_flags_and_env(flags: list[str], server_env: dict[str, str]) -> str:
             _md_code(f"{k}={v}") for k, v in sorted(server_env.items())
         )
         parts.append(f"env: {env_items}")
+    if unset_env:
+        parts.append("unset: " + ", ".join(_md_code(key) for key in unset_env))
     return "<br>".join(parts)
 
 
@@ -5806,7 +6019,7 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
     cards = int(resolved["ppu_count"])
     topo = resolved["topology"]
     kind = str(topo["kind"])
-    if kind == "multi_node_ep":
+    if kind in _MULTI_NODE_KINDS:
         return (
             f"{hw} / {cards} / {_md_code(kind)} "
             f"({topo['nodes']}x{topo['devices_per_node']})"
@@ -5962,7 +6175,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_fast_sanity_weights(pol_doc, resolved),
-                _format_flags_and_env(resolved["flags"], resolved["server_env"]),
+                _format_flags_and_env(
+                    resolved["flags"], resolved["server_env"], resolved["unset_env"]
+                ),
             ]
         )
 
@@ -5997,7 +6212,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_features(resolved),
                 _format_model_sanity_stages(pol_doc),
                 replaces_text,
-                _format_flags_and_env(resolved["flags"], resolved["server_env"]),
+                _format_flags_and_env(
+                    resolved["flags"], resolved["server_env"], resolved["unset_env"]
+                ),
             ]
         )
 
@@ -6038,7 +6255,9 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         _format_topology_summary(resolved),
                         _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
-                            resolved["flags"], resolved["server_env"]
+                            resolved["flags"],
+                            resolved["server_env"],
+                            resolved["unset_env"],
                         ),
                     ]
                 )
@@ -6352,6 +6571,7 @@ def _collect_resolved_diff_entries(
                             "tier": tier_name,
                             "argv": list(resolved["argv"]),
                             "env": dict(sorted(env.items())),
+                            "unset_env": resolved["unset_env"],
                         }
                 except ValidationError as exc:
                     if strict:
@@ -6399,6 +6619,7 @@ def _collect_resolved_diff_entries(
                             "tier": tier_str,
                             "argv": list(resolved["argv"]),
                             "env": dict(sorted(env.items())),
+                            "unset_env": resolved["unset_env"],
                         }
                 except ValidationError as exc:
                     if strict:
@@ -6455,12 +6676,10 @@ def _group_argv_units(argv: list[str]) -> list[str]:
 
 
 def _format_env_diff(
-    base_env: dict[str, str] | None, head_env: dict[str, str] | None
+    base: Mapping[str, Any] | None, head: Mapping[str, Any] | None
 ) -> str:
-    b_env = base_env or {}
-    h_env = head_env or {}
-    if b_env == h_env:
-        return "—"
+    b_env = (base or {}).get("env", {})
+    h_env = (head or {}).get("env", {})
     parts: list[str] = []
     for key in sorted(set(b_env) | set(h_env)):
         if key not in h_env:
@@ -6470,6 +6689,10 @@ def _format_env_diff(
         elif b_env[key] != h_env[key]:
             parts.append(_md_code(f"- {key}={b_env[key]}"))
             parts.append(_md_code(f"+ {key}={h_env[key]}"))
+    b_unset = set((base or {}).get("unset_env", ()))
+    h_unset = set((head or {}).get("unset_env", ()))
+    parts.extend(_md_code(f"- unset {key}") for key in sorted(b_unset - h_unset))
+    parts.extend(_md_code(f"+ unset {key}") for key in sorted(h_unset - b_unset))
     return _md_cell("\n".join(parts)) if parts else "—"
 
 
@@ -6538,6 +6761,7 @@ def render_resolved_diff_markdown(
             and b_item["tier"] == h_item["tier"]
             and b_item["argv"] == h_item["argv"]
             and b_item["env"] == h_item["env"]
+            and b_item.get("unset_env", []) == h_item.get("unset_env", [])
         ):
             continue
         label = (h_item or b_item)["label"]  # type: ignore[index]
@@ -6556,10 +6780,7 @@ def render_resolved_diff_markdown(
                     b_item["argv"] if b_item is not None else None,
                     h_item["argv"] if h_item is not None else None,
                 ),
-                _format_env_diff(
-                    b_item["env"] if b_item is not None else None,
-                    h_item["env"] if h_item is not None else None,
-                ),
+                _format_env_diff(b_item, h_item),
             ]
         )
 
