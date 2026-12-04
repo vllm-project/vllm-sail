@@ -137,7 +137,7 @@ def source_record(relative):
 
 
 try:
-    recipes = root / "tests/ppu/recipes"
+    recipes = root / "recipes/models"
     if not recipes.is_dir() or recipes.is_symlink():
         raise ValueError("invalid recipes tree")
     tree_digest = hashlib.sha256()

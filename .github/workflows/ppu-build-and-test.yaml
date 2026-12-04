@@ -179,7 +179,7 @@ jobs:
                 -f "$ci_dir/ppu_recipe_retention.py" &&
                 -f "$ci_dir/ppu_runtime_container.sh" &&
                 -f "$ci_dir/ppu_e2e_select.py" &&
-                -d "${SOURCE_DIR}/tests/ppu/recipes" &&
+                -d "${SOURCE_DIR}/recipes/models" &&
                 -d "${SOURCE_DIR}/tests/ppu/policy/models" ]] &&
              grep -Eq '^[[:space:]]*recipe-sanity\)' "$ci_dir/ppu_runtime_container.sh" &&
              grep -Eq "^[[:space:]]*(if|elif)[[:space:]]+.*argv\\[0\\][[:space:]]*==[[:space:]]*['\"]--recipes['\"][[:space:]]*:" \

@@ -1491,7 +1491,7 @@ def test_runtime_preflight_detects_the_upstream_reuse_entry_script(
         "scripts/ci/ppu_recipe_runner.py",
         "scripts/ci/ppu_recipe_retention.py",
         "scripts/ci/ppu_e2e_select.py",
-        "tests/ppu/recipes",
+        "recipes/models",
         "tests/ppu/policy/models",
         "selector dispatch",
         "runtime dispatch",
@@ -1504,7 +1504,7 @@ def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missi
         if step.get("id") == "recipe"
     )
     assert step["env"] == {"SOURCE_DIR": "${{ steps.workspace.outputs.source }}"}
-    for directory in ("scripts/ci", "tests/ppu/recipes", "tests/ppu/policy/models"):
+    for directory in ("scripts/ci", "recipes/models", "tests/ppu/policy/models"):
         if directory != missing:
             (tmp_path / directory).mkdir(parents=True)
     for script in (
@@ -4385,7 +4385,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         "configs/copied-model.yml",
         "copied-model.yaml",
         ".github/workflows/recipe-validate.yaml",
-        "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+        "recipes/models/Qwen/Qwen3.8-27B.yaml",
         "tests/e2e/models/test_dummy.py",
         "scripts/ci/ppu_recipe.py",
     ):
@@ -4412,6 +4412,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     (repo / "scripts/ci").mkdir(parents=True)
     (repo / "tests/e2e/models").mkdir(parents=True)
     shutil.copytree(ROOT / "tests/ppu", repo / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", repo / "recipes")
     shutil.copy2(ROOT / "scripts/ci/ppu_recipe.py", repo / "scripts/ci/ppu_recipe.py")
     shutil.copy2(
         ROOT / "scripts/ci/ppu_e2e_select.py", repo / "scripts/ci/ppu_e2e_select.py"
@@ -4490,7 +4491,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
 
     # Counterexample: stray ppu-serving/v1 YAML copied under configs/ fails the workflow step.
     shutil.copy2(
-        repo / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+        repo / "recipes/models/Qwen/Qwen3.8-27B.yaml",
         repo / "configs/copied-model.yaml",
     )
     subprocess.run(["git", "add", "configs/copied-model.yaml"], cwd=repo, check=True)
@@ -4514,7 +4515,7 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     )
     assert stray_res.returncode != 0
     assert (
-        "stray 'ppu-serving/v1' recipe file(s) outside tests/ppu/recipes/*.yaml: "
+        "stray 'ppu-serving/v1' recipe file(s) outside recipes/models/*.yaml: "
         "configs/copied-model.yaml"
     ) in (stray_res.stdout + stray_res.stderr)
 
@@ -4808,7 +4809,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_all_empty),
             "RUN_ALL_TESTS": "true",
-            "CHANGED_FILES_JSON": '["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"]',
+            "CHANGED_FILES_JSON": '["recipes/models/moonshotai/Kimi-K3.1.yaml"]',
             "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
         },
         capture_output=True,
