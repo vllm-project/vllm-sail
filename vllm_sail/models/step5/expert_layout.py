@@ -69,6 +69,76 @@ def validate_static_experts_config(vllm_config) -> bool:
     return True
 
 
+def validate_dynamic_eplb_config(vllm_config, *, skip_padding: bool) -> bool:
+    parallel = vllm_config.parallel_config
+    if not parallel.enable_eplb:
+        return False
+    model = vllm_config.model_config
+    if model is None:
+        return False
+    if getattr(model.hf_config, "model_type", None) == "step5_mtp":
+        spec = vllm_config.speculative_config
+        if spec is None or model is not spec.draft_model_config:
+            raise ValueError("Step5 EPLB requires a matching target for MTP")
+        model = spec.target_model_config
+    if getattr(model.hf_config, "model_type", None) not in ("step5", "step5_vl"):
+        return False
+    if vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
+        return False
+    if model.quantization != "mxfp4" or model.hf_text_config.moe_num_experts != 352:
+        raise ValueError("Step5 MegaMoE EPLB requires 352 logical MXFP4 experts")
+    if (
+        not parallel.enable_expert_parallel
+        or parallel.tensor_parallel_size != 4
+        or parallel.data_parallel_size not in (2, 8, 16)
+        or parallel.data_parallel_size_local != 2
+        or parallel.pipeline_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.enable_dbo
+        or parallel.use_ubatching
+        or parallel.enable_elastic_ep
+    ):
+        raise ValueError("Step5 MegaMoE EPLB requires fixed TP4/EP8, EP32 or EP64, PP1")
+    if (
+        envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS
+        or envs.VLLM_SAIL_MEGA_MOE_ULTRA_EP
+        or envs.VLLM_SAIL_MEGA_MOE_MMA_TYPE != "mxf4xmxf4"
+    ):
+        raise ValueError(
+            "Step5 EPLB requires mxf4xmxf4 without static replicas or UltraEP"
+        )
+    config = parallel.eplb_config
+    if envs.VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP and not config.use_async:
+        raise ValueError("Step5 shared-expert overlap with EPLB requires async NIXL")
+    if not skip_padding:
+        raise ValueError("Step5 EPLB requires VLLM_MOE_SKIP_PADDING=1")
+    if parallel.data_parallel_size == 16 and (
+        not config.use_async or config.communicator != "nixl"
+    ):
+        raise ValueError("Step5 EP64 EPLB requires async NIXL")
+    ep_size = parallel.tensor_parallel_size * parallel.data_parallel_size
+    if (352 + config.num_redundant_experts) % ep_size:
+        raise ValueError("Step5 physical experts must divide evenly across EP ranks")
+    if (352 + config.num_redundant_experts) // ep_size > 128:
+        raise ValueError("Step5 MegaMoE supports at most 128 local physical experts")
+    if config.step_interval < config.window_size:
+        raise ValueError("Step5 EPLB requires step_interval >= window_size")
+    if config.use_async:
+        if config.communicator != "nixl":
+            raise ValueError("Step5 kernel P2P EPLB requires synchronous migration")
+    elif config.communicator not in ("pynccl", "torch_nccl"):
+        raise ValueError("Step5 EPLB requires synchronous device P2P or async NIXL")
+    if config.policy != "default":
+        raise ValueError("Step5 EPLB requires the default core policy")
+    if (
+        model.enable_sleep_mode
+        or vllm_config.aux_output_config.enable_return_routed_experts
+    ):
+        raise ValueError("Step5 EPLB does not support sleep or routed-expert output")
+    return True
+
+
 def sync_static_metadata(moe):
     routed = moe.experts.routed_experts
     actual = getattr(routed, "moe_config", routed)

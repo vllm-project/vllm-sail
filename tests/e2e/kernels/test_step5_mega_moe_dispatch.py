@@ -48,12 +48,15 @@ def test_step5_overlap_graph(monkeypatch):
             return x + 3
 
     monkeypatch.setenv("VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP", "1")
+    monkeypatch.setenv("VLLM_DISABLE_SHARED_EXPERTS_STREAM", "0")
+    monkeypatch.setenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", "256")
     monkeypatch.setattr(
         dispatch,
         "get_forward_context",
         lambda: SimpleNamespace(no_compile_layers={"experts": Experts()}),
     )
     x = torch.randn(64, 192, device="cuda", dtype=torch.bfloat16)
+    assert dispatch.overlap_allowed(x.shape[0], True)
     name = dispatch._encode_layer_name("experts")
     stream = dispatch.aux_stream()
     if stream is None:

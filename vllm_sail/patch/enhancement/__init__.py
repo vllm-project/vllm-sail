@@ -25,6 +25,7 @@ from vllm_sail.patch.enhancement import fused_moe_ppu
 from vllm_sail.patch.enhancement import int8_quant  # noqa: F401
 from vllm_sail.patch.enhancement import kernel_warmup  # noqa: F401
 from vllm_sail.patch.enhancement import mega_moe
+from vllm_sail.patch.enhancement import eplb
 from vllm_sail.patch.enhancement import triton_warmup
 from vllm_sail.patch.enhancement import modular_kernel  # noqa: F401
 from vllm_sail.patch.enhancement import online_quantization_dtype  # noqa: F401
@@ -42,6 +43,7 @@ compressed_tensors_ppu.install()
 triton_warmup.install()
 fused_moe_ppu.install()
 mega_moe.install()
+eplb.install()
 mxfp4.install()
 step5_kv_transfer_mooncake.install()
 simulated_router_graphs.install()

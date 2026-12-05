@@ -245,6 +245,18 @@ class PPUPlatform(NvmlCudaPlatform):
                     "Disable --enable-dbo and set --ubatch-size 1."
                 )
 
+        if vllm_config.parallel_config.enable_eplb:
+            from vllm import envs as vllm_envs
+
+            from vllm_sail.models.step5.expert_layout import (
+                validate_dynamic_eplb_config,
+            )
+
+            if validate_dynamic_eplb_config(
+                vllm_config, skip_padding=vllm_envs.VLLM_MOE_SKIP_PADDING
+            ) and not cls.has_device_capability(89):
+                raise ValueError("Step5 MegaMoE EPLB requires PPU compute capability >= 8.9")
+
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401

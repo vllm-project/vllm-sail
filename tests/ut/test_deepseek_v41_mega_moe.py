@@ -123,6 +123,8 @@ def megamoe_patch(modules):
         "vllm_sail.models.step5.mega_moe",
         PPUStep5MegaMoEExperts=PPUExperts,
         PPUStep5BF16MoERunner=Step5MoE,
+        PPUStep5EplbMegaMoE=type("EplbWrapper", (Step5MoE,), {}),
+        PPUStep5EplbRoutedExperts=type("EplbRoutedExperts", (), {}),
     )
     return SimpleNamespace(
         step5=step5,
@@ -203,7 +205,9 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         parallel_config=SimpleNamespace(
-            all2all_backend=backend, use_sequence_parallel_moe=supported_sp
+            all2all_backend=backend,
+            use_sequence_parallel_moe=supported_sp,
+            enable_eplb=False,
         ),
     )
     kwargs = dict(
@@ -238,6 +242,50 @@ def test_step5_megamoe_preserves_bf16_tail_and_parameter_prefix(
     kwargs["prefix"] = "model.layers.3.moe.experts"
     result = h.step5.Step5MegaMoE(config, **kwargs)
     assert result.kwargs == kwargs
+
+
+def test_step5_eplb_factory_keeps_logical_router_and_passes_bf16_replica_config(
+    megamoe_patch,
+    modules,
+):
+    h = megamoe_patch
+    h.patch.install()
+    quant = h.quant_cls()
+    vc = SimpleNamespace(
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
+        parallel_config=SimpleNamespace(
+            enable_eplb=True,
+            eplb_config=SimpleNamespace(num_redundant_experts=32),
+            all2all_backend="deepep_low_latency",
+            use_sequence_parallel_moe=True,
+        ),
+    )
+    kwargs = dict(
+        num_experts=352,
+        top_k=8,
+        hidden_size=4096,
+        intermediate_size=1536,
+        quant_config=quant,
+        prefix="model.layers.3.moe.experts",
+        activation="swiglustep",
+        activation_clamp=7.0,
+        sequence_parallel=True,
+        renormalize=True,
+        scoring_func="sigmoid",
+        e_score_correction_bias=object(),
+        routed_scaling_factor=3.0,
+    )
+    result = h.step5.Step5MegaMoE(vc, **kwargs)
+    types = modules("vllm_sail.models.step5.mega_moe")
+    assert isinstance(result, types.PPUStep5EplbMegaMoE)
+    assert result.kwargs["num_experts"] == 352
+    quant.ignored_layers = ["model.layers.88.moe.experts.w13_weight"]
+    kwargs["prefix"] = "model.layers.88.moe.experts"
+    result = h.step5.Step5MegaMoE(vc, **kwargs)
+    assert result.kwargs["enable_eplb"] is True
+    assert result.kwargs["num_redundant_experts"] == 32
+    assert result.kwargs["routed_experts_cls"] is types.PPUStep5EplbRoutedExperts
+    assert result.kwargs["num_experts"] == 352
 
 
 @pytest.mark.parametrize(
@@ -352,7 +400,9 @@ def test_static_bf16_factory_receives_physical_allocation_and_logical_router(
         SimpleNamespace(
             kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
             parallel_config=SimpleNamespace(
-                all2all_backend="deepep_low_latency", use_sequence_parallel_moe=True
+                all2all_backend="deepep_low_latency",
+                use_sequence_parallel_moe=True,
+                enable_eplb=False,
             ),
         ),
         num_experts=352,
@@ -470,6 +520,7 @@ def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
     namespace = dict(
         MoERunner=Runner,
         RoutingSimulatorRouter=type("RoutingSimulatorRouter", (), {}),
+        PPUStep5EplbRouter=type("PPUStep5EplbRouter", (), {}),
         copy=copy,
         nullcontext=nullcontext,
         get_forward_context=lambda: state["context"],
@@ -485,7 +536,7 @@ def test_step5_bf16_runner_keeps_ll_shards_and_restores_context(
     runner = cls(
         sequence_parallel=True,
         moe_config=SimpleNamespace(is_sequence_parallel=moe_sp),
-        router=object(),
+        router=SimpleNamespace(eplb_state=None),
     )
     if raises:
         with pytest.raises(RuntimeError, match="tail compute failed"):
@@ -900,6 +951,7 @@ def test_megamoe_unknown_geometry_still_checks_hardware_and_api(modules, missing
 @pytest.fixture
 def megamoe_platform_gate(modules):
     calls = []
+    modules("vllm.envs", VLLM_MOE_SKIP_PADDING=True)
     modules("vllm_sail.ops")
     modules(
         "vllm_sail.models.deepseek_v41.config",
@@ -930,7 +982,7 @@ def megamoe_platform_gate(modules):
     )
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
-        model_config=SimpleNamespace(),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="other_moe")),
         parallel_config=SimpleNamespace(enable_eplb=True, use_ubatching=False),
         compilation_config=SimpleNamespace(custom_ops=[]),
         attention_config=SimpleNamespace(),
@@ -1563,6 +1615,7 @@ class _MegaTensor:
 @pytest.fixture
 def step5_int8_experts(modules, monkeypatch):
     from vllm_sail import envs
+    from vllm_sail.models.step5.expert_layout import validate_dynamic_eplb_config
 
     for name in (
         "MEGA_MOE_MMA_TYPE",
@@ -1648,6 +1701,8 @@ def step5_int8_experts(modules, monkeypatch):
             device_group=SimpleNamespace(size=lambda: 2, rank=lambda: 1)
         ),
         is_int8_w8a8_scheme=utility.is_int8_w8a8_scheme,
+        validate_dynamic_eplb_config=validate_dynamic_eplb_config,
+        vllm_envs=SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
     )
     parent = function(_MEGAMOE_IMPL, _MEGAMOE_CLASS, namespace)
     namespace["PPUDeepGemmMegaMoEExperts"] = parent
@@ -1658,6 +1713,12 @@ def step5_int8_experts(modules, monkeypatch):
         "vllm_sail/models/step5/mega_moe.py", "PPUStep5MegaMoEExperts", namespace
     )
     config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="step5"),
+            hf_text_config=SimpleNamespace(moe_num_experts=4),
+            quantization="compressed-tensors",
+        ),
+        kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         parallel_config=SimpleNamespace(
             enable_expert_parallel=True,
             enable_eplb=False,
@@ -1901,7 +1962,9 @@ def test_step5_int8_ignored_tail_keeps_bf16_and_rejects_partial_banks(
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         parallel_config=SimpleNamespace(
-            all2all_backend="allgather_reducescatter", use_sequence_parallel_moe=False
+            all2all_backend="allgather_reducescatter",
+            use_sequence_parallel_moe=False,
+            enable_eplb=False,
         ),
     )
     kwargs = dict(quant_config=quant, prefix=prefix, activation_clamp=7.0)
