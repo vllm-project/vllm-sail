@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.request import (
     HTTPRedirectHandler,
@@ -33,6 +34,20 @@ _MANIFEST_TYPES = (
     "application/vnd.docker.distribution.manifest.list.v2+json",
 )
 _MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+
+class _ImageStageError(ValueError):
+    """Public diagnostics must never contain exception text or image references."""
+
+
+@contextmanager
+def _stage(name):
+    try:
+        yield
+    except _ImageStageError:
+        raise
+    except Exception:
+        raise _ImageStageError(name) from None
 
 
 def _validate_registry_host(host_port: str) -> None:
@@ -171,8 +186,9 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
 def select_recipe_image(config: dict, environ=None) -> dict:
     """Select a digest, resolving mutable tags against the trusted repository.
 
-    Runner overrides retain the main / v0.34.0 split, but cannot expand the
-    exact repository allowlist derived from the trusted configuration.
+    As in the host workflow, main uses checked-in config and the release can
+    use its runner-specific default. A repository override is only relevant
+    to an explicit tag or digest; neither can expand the repository allowlist.
     """
     env = os.environ if environ is None else environ
     version = env.get("PPU_CI_RUNTIME_VERSION", "")
@@ -181,16 +197,18 @@ def select_recipe_image(config: dict, environ=None) -> dict:
     trusted_image = validate_runtime_image(config["runtime_image"])
     allowed_repo = _image_repo(trusted_image)
     suffix = "_V034" if version == "v0.34.0" else ""
-    image = env.get("PPU_CI_RUNTIME_IMAGE" + suffix) or trusted_image
+    image = (env.get("PPU_CI_RUNTIME_IMAGE_V034") if suffix else None) or trusted_image
     image = validate_runtime_image(image)
     repo = _image_repo(image)
-    override_repo = env.get("PPU_CI_RUNTIME_IMAGE_REPO" + suffix, "")
+    tag = env.get("PPU_CI_RUNTIME_IMAGE_TAG", "")
+    digest = env.get("PPU_CI_RUNTIME_IMAGE_DIGEST", "")
+    override_repo = (
+        env.get("PPU_CI_RUNTIME_IMAGE_REPO" + suffix, "") if tag or digest else ""
+    )
     if override_repo:
         _validate_repo(override_repo)
     if repo != allowed_repo or (override_repo and override_repo != allowed_repo):
         raise ValueError("Runtime image repository is not allowed")
-    tag = env.get("PPU_CI_RUNTIME_IMAGE_TAG", "")
-    digest = env.get("PPU_CI_RUNTIME_IMAGE_DIGEST", "")
     if tag and (not _TAG_RE.fullmatch(tag) or ".." in tag):
         raise ValueError("Invalid runtime image tag")
     if digest and not _DIGEST_RE.fullmatch(digest):
@@ -202,29 +220,31 @@ def select_recipe_image(config: dict, environ=None) -> dict:
             tag = image.rsplit(":", 1)[1]
             # The default is already verified by the Nightly scheduler and its
             # run receipt. A changed reference cannot reuse this offline lock.
-            lock = json.loads(
-                Path(__file__)
-                .with_name("ppu_recipe_default_image.lock.json")
-                .read_text()
-            )
-            if (
-                image == trusted_image
-                and tag == lock["tag"]
-                and hashlib.sha256(image.encode()).hexdigest()
-                == lock["reference_sha256"]
-            ):
-                digest = lock["digest"]
-                if not _DIGEST_RE.fullmatch(digest):
-                    raise ValueError("Invalid default image lock")
+            with _stage("default-lock"):
+                lock = json.loads(
+                    Path(__file__)
+                    .with_name("ppu_recipe_default_image.lock.json")
+                    .read_text()
+                )
+                if (
+                    image == trusted_image
+                    and tag == lock["tag"]
+                    and hashlib.sha256(image.encode()).hexdigest()
+                    == lock["reference_sha256"]
+                ):
+                    digest = lock["digest"]
+                    if not _DIGEST_RE.fullmatch(digest):
+                        raise ValueError("Invalid default image lock")
     if not digest:
-        digest = resolve_manifest_digest(override_repo or repo, tag)
+        with _stage("registry-manifest"):
+            digest = resolve_manifest_digest(override_repo or repo, tag)
     return {"image": f"{override_repo or repo}@{digest}", "digest": "@" + digest}
 
 
 def _append_kv(target: Path, key: str, value: str) -> None:
     if "\n" in value or "\r" in value or "\0" in value:
         raise ValueError(f"Refusing multiline value for {key}")
-    with target.open("a", encoding="utf-8") as handle:
+    with _stage("output-write"), target.open("a", encoding="utf-8") as handle:
         handle.write(f"{key}={value}\n")
 
 
@@ -271,7 +291,8 @@ def _main(argv=None) -> int:
     )
     args = parser.parse_args(argv)
 
-    config = load_ci_images(args.config)
+    with _stage("trusted-config"):
+        config = load_ci_images(args.config)
     if args.recipe_image or args.resolve_image:
         if (
             args.github_output is None
@@ -279,7 +300,8 @@ def _main(argv=None) -> int:
             or args.print_runtime_image
         ):
             raise ValueError("Image selection requires only a step output file")
-        selected = select_recipe_image(config)
+        with _stage("reference-policy"):
+            selected = select_recipe_image(config)
         if args.resolve_image:
             if not selected["digest"]:
                 raise ValueError("An immutable runtime digest is required")
@@ -306,6 +328,9 @@ def main(argv=None) -> int:
     """Fail closed without logging private references, paths or exception text."""
     try:
         return _main(argv)
+    except _ImageStageError as exc:
+        print(f"::error::Runtime image selection failed ({exc}).", file=sys.stderr)
+        return 2
     except Exception:
         print("::error::Runtime image selection failed.", file=sys.stderr)
         return 2

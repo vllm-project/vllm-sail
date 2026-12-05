@@ -141,7 +141,7 @@ def test_manifest_size_is_bounded(monkeypatch):
     monkeypatch.setattr(images, "_MAX_MANIFEST_BYTES", len(BODY) - 1)
     registry(monkeypatch)
     with pytest.raises(ValueError, match="size"):
-        images.select_recipe_image(CONFIG, {"PPU_CI_RUNTIME_IMAGE_TAG": "nightly-1"})
+        images.resolve_manifest_digest(REPO, "nightly-1")
 
 
 def test_redirects_are_rejected():
@@ -176,7 +176,16 @@ def test_checked_in_default_uses_verified_digest_without_registry():
         .with_name("ppu_recipe_default_image.lock.json")
         .read_text()
     )
-    assert images.select_recipe_image(config, {}) == {
+    # The old host workflow exported the reviewed main config over any ambient
+    # default image. Neither a stale default tag nor an unused override repo
+    # may cause a private registry read for a no-input Nightly run.
+    assert images.select_recipe_image(
+        config,
+        {
+            "PPU_CI_RUNTIME_IMAGE": REPO + ":ambient",
+            "PPU_CI_RUNTIME_IMAGE_REPO": "other.example/unused",
+        },
+    ) == {
         "image": images._image_repo(config["runtime_image"]) + "@" + lock["digest"],
         "digest": "@" + lock["digest"],
     }
@@ -190,7 +199,10 @@ def test_checked_in_default_uses_verified_digest_without_registry():
             "PPU_CI_RUNTIME_IMAGE_DIGEST": DIGEST,
             "PPU_CI_RUNTIME_IMAGE_TAG": "nightly-1",
         },
-        {"PPU_CI_RUNTIME_IMAGE": REPO + "@" + DIGEST},
+        {
+            "PPU_CI_RUNTIME_VERSION": "v0.34.0",
+            "PPU_CI_RUNTIME_IMAGE_V034": REPO + "@" + DIGEST,
+        },
     ],
 )
 def test_pinned_references_and_supplied_digest_need_no_lookup(env):
@@ -219,8 +231,8 @@ def test_tag_only_resolves_even_with_pinned_runner_image(monkeypatch):
 @pytest.mark.parametrize(
     "version,expected",
     [
-        ("", ":main-runner"),
-        ("main", ":main-runner"),
+        ("", ":v0.34.0-build"),
+        ("main", ":v0.34.0-build"),
         ("v0.34.0", ":release-runner"),
     ],
 )
@@ -245,8 +257,10 @@ def test_version_specific_runner_overrides(version, expected, monkeypatch):
     [
         {"PPU_CI_RUNTIME_VERSION": "v0.35.0"},
         {"PPU_CI_RUNTIME_VERSION": "MAIN"},
-        {"PPU_CI_RUNTIME_IMAGE": "other.example/team/runtime:base"},
-        {"PPU_CI_RUNTIME_IMAGE": REPO + ":bad\nOUTPUT=1"},
+        {
+            "PPU_CI_RUNTIME_VERSION": "v0.34.0",
+            "PPU_CI_RUNTIME_IMAGE_V034": REPO + ":bad\nOUTPUT=1",
+        },
         {"PPU_CI_RUNTIME_IMAGE_REPO": REPO + "-other"},
         {
             "PPU_CI_RUNTIME_IMAGE_REPO": "other.example/team/runtime",
@@ -266,7 +280,9 @@ def test_version_specific_runner_overrides(version, expected, monkeypatch):
 )
 def test_repository_and_version_rejected_before_lookup(env):
     with pytest.raises(ValueError):
-        images.select_recipe_image(CONFIG, env)
+        images.select_recipe_image(
+            CONFIG, {**env, "PPU_CI_RUNTIME_IMAGE_TAG": "requested"}
+        )
 
 
 @pytest.mark.parametrize(
@@ -384,12 +400,24 @@ def test_cli_registry_errors_are_generic_without_retry(
     assert not output.exists()
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "::error::Runtime image selection failed.\n"
+    assert (
+        captured.err == "::error::Runtime image selection failed (registry-manifest).\n"
+    )
 
 
-@pytest.mark.parametrize("case", ["config", "input", "arguments", "unpinned"])
+@pytest.mark.parametrize(
+    "case,phase",
+    [
+        ("config", "trusted-config"),
+        ("input", "reference-policy"),
+        ("arguments", ""),
+        ("unpinned", "registry-manifest"),
+        ("lock", "default-lock"),
+        ("output", "output-write"),
+    ],
+)
 def test_cli_validation_errors_do_not_expose_inputs(
-    monkeypatch, tmp_path, capsys, case
+    monkeypatch, tmp_path, capsys, case, phase
 ):
     args, output = cli_args(tmp_path, "--resolve-image")
     if case == "config":
@@ -400,11 +428,19 @@ def test_cli_validation_errors_do_not_expose_inputs(
         args.append("--registry.example/private/path")
     elif case == "unpinned":
         registry(monkeypatch, digests=[])
+    elif case == "lock":
+        monkeypatch.setattr(
+            images, "__file__", str(tmp_path / "private-uninstalled-module.py")
+        )
+    elif case == "output":
+        monkeypatch.setenv("PPU_CI_RUNTIME_IMAGE_DIGEST", DIGEST)
+        args[-1] = str(tmp_path / "private-missing-parent" / "output")
     assert images.main(args) == 2
     assert not output.exists()
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "::error::Runtime image selection failed.\n"
+    suffix = f" ({phase})" if phase else ""
+    assert captured.err == f"::error::Runtime image selection failed{suffix}.\n"
 
 
 def test_image_selection_does_not_use_subprocess_or_docker():

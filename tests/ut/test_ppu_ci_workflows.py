@@ -6235,3 +6235,87 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
         assert fp_id["runtime_image_digest"] is None
         assert prov_id["runtime_image_id"] == config_sha
         assert "runtime_image_digest" not in prov_id
+
+
+def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path):
+    sanity_steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    runtime_image = next(s for s in sanity_steps if s.get("id") == "runtime-image")
+    retain = next(s for s in sanity_steps if s.get("id") == "retain")
+    publish = next(s for s in sanity_steps if s.get("id") == "publish")
+    enforce = next(
+        s for s in sanity_steps if s.get("name") == "Enforce model sanity verdict"
+    )
+    resolve_step = next(
+        s
+        for s in workflow("ppu-accuracy-nightly.yaml")["jobs"]["resolve-image"]["steps"]
+        if s.get("id") == "resolve"
+    )
+
+    for step in (runtime_image, resolve_step):
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO"] == ""
+        assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO_V034"] == ""
+
+    base_ctx = {
+        "steps.runtime.outcome": "success",
+        "steps.verify-trusted.outcome": "success",
+        "steps.tools.outcome": "success",
+        "steps.collect.outcome": "success",
+    }
+    assert (
+        expression(retain["if"], {**base_ctx, "steps.recipe.outcome": "skipped"})
+        is False
+    )
+    for recipe_outcome in ("success", "failure", "cancelled"):
+        assert (
+            expression(
+                retain["if"], {**base_ctx, "steps.recipe.outcome": recipe_outcome}
+            )
+            is True
+        )
+    assert (
+        expression(
+            retain["if"],
+            {
+                **base_ctx,
+                "steps.recipe.outcome": "skipped",
+                "steps.collect.outcome": "failure",
+            },
+        )
+        is True
+    )
+
+    private_dir = tmp_path / "private"
+    public_dir = tmp_path / "public"
+    private_dir.mkdir()
+    public_dir.mkdir()
+    summary_md = tmp_path / "summary.md"
+    pub = subprocess.run(
+        ["bash", "-e", "-c", publish["run"]],
+        env={
+            **os.environ,
+            "RECIPE_OUTCOME": "skipped",
+            "RETENTION_OUTCOME": "skipped",
+            "RETENTION": "",
+            "MODEL_KEY": "glm-5.3-flash",
+            "PRIVATE_DIR": str(private_dir),
+            "PUBLIC_DIR": str(public_dir),
+            "GITHUB_STEP_SUMMARY": str(summary_md),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Recipe sanity: not_run\nretention: not_configured\n" in pub.stdout
+    published = json.loads((public_dir / "summary.json").read_text(encoding="utf-8"))
+    assert published["status"] == "not_run"
+    assert published["retention"] == "not_configured"
+    assert (
+        expression(
+            enforce["if"],
+            {
+                "steps.publish.outcome": "success",
+                "steps.publish.outputs.status": "not_run",
+            },
+        )
+        is True
+    )

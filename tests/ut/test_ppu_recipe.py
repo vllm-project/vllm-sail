@@ -1488,6 +1488,7 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
             {"trace": "private-marker"},
             {"serving": {"path": "private-marker"}},
             {"serving": {**candidate["serving"], "preset": "gh" + "p_" + "x" * 20}},
+            {"serving": {**candidate["serving"], "preset": "gh" + "r_" + "x" * 20}},
             {"score": 0.25, "score_num": 330},
             {"chip": "810e"},
         ):

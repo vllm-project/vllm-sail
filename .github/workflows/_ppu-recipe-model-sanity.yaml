@@ -319,6 +319,8 @@ jobs:
           MODEL_ID: ${{ matrix.model.model_id }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
+          PPU_CI_RUNTIME_IMAGE_REPO: ""
+          PPU_CI_RUNTIME_IMAGE_REPO_V034: ""
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
@@ -382,7 +384,7 @@ jobs:
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
         env:
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -420,7 +422,7 @@ jobs:
           esac
           case "$RETENTION" in
             retained|not_configured|failed) retention="$RETENTION" ;;
-            *) retention=failed ;;
+            *) if [[ "$status" == not_run && "$RETENTION_OUTCOME" == skipped ]]; then retention=not_configured; else retention=failed; fi ;;
           esac
           reason=not_applicable
           if [[ "$RECIPE_OUTCOME" == failure ]]; then
