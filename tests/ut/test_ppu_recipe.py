@@ -1029,6 +1029,38 @@ def test_policy_rejects_removed_replacement_field(claims) -> None:
         ppu_recipe.validate_policy_structure(policy, context="test policy")
 
 
+@pytest.mark.parametrize("mode", ["default", "all", "on-change", "explicit"])
+def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
+    source = tmp_path / "candidate"
+    shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    policy_rel = "tests/ppu/policy/models/glm-5.3.yaml"
+    path = source / policy_rel
+    policy = yaml.safe_load(path.read_text())
+    case = "glm-5.3" if mode == "explicit" else ""
+    options = {
+        "default": {"pr_default": True},
+        "all": {"include_all": True},
+        "on-change": {"changed_files": [policy_rel]},
+        "explicit": {},
+    }[mode]
+
+    def select():
+        return ppu_e2e_select.build_recipe_matrix(
+            case, "fast_sanity", repo_root=source, **options
+        )
+
+    expected = select()
+    assert expected["include"]
+    policy["replaces_legacy_cases"] = ["glm-5.3-mxfp4-tp4"]
+    path.write_text(yaml.safe_dump(policy))
+    assert select() == expected
+    assert yaml.safe_load(path.read_text()) == policy
+    policy["unknown_policy_key"] = True
+    path.write_text(yaml.safe_dump(policy))
+    with pytest.raises(ppu_recipe.ValidationError, match="unknown_policy_key"):
+        select()
+
+
 def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
     policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
     del policy["tiers"]["model_sanity"]

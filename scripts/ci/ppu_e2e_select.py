@@ -286,6 +286,10 @@ def _recipe_entries(
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
+        if tier == "fast_sanity" and active_root.resolve() != REPO_ROOT.resolve():
+            # The trusted selector reads policy data from older PR checkouts.
+            # Ignore retired scheduling metadata, not other unknown keys.
+            pol_doc.pop("replaces_legacy_cases", None)
         if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
             _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
@@ -296,8 +300,16 @@ def _recipe_entries(
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
         rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
-        resolved = ppu_recipe.resolve_recipe(
-            rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        rec_doc = ppu_recipe._load_yaml(rec_path)
+        ppu_recipe.validate_serving_recipe_structure(
+            rec_doc, context=str(rec_path), validate_expansions=False
+        )
+        resolved = ppu_recipe._resolve_recipe_from_doc(
+            rec_doc,
+            recipe_label=str(rec_path),
+            policy=pol_doc,
+            policy_label=str(pol_path),
+            tier=tier,
         )
         eff_max_devices = (
             max_devices
