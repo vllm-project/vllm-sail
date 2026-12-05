@@ -8,6 +8,26 @@ dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
 if [[ "$mode" == recipe-mounts ]]; then
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
+        # PR source is untrusted. Reproduce the legacy mount scope or stop
+        # before scheduling; never fall back to the complete dataset root.
+        hf_home="${dataset_root}/hf_cache"
+        gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+        [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
+        model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
+        rev=''
+        if ! { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null ||
+            [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]] || ! snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) ||
+            [[ ! -d "$snapshot" || ! -d "$gsm" || ! -d "$hf_home" ]]; then
+            echo 'Cannot resolve scoped PR model mounts on the orchestration runner' >&2
+            exit 2
+        fi
+        volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+        if [[ "$snapshot" != "$hf_home/"* ]]; then
+            [[ "$snapshot" == "$dataset_root/checkpoints/"* && "$snapshot" =~ ^/[a-zA-Z0-9_./-]+$ ]] || exit 2
+            volumes+=",${snapshot}:${snapshot}:ro"
+        fi
+    fi
     for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
     done

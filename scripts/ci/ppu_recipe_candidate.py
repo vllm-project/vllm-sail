@@ -6,16 +6,23 @@ import math
 import os
 import re
 import stat
+import sys
 from datetime import datetime
 from pathlib import Path
 
 
 def validate(doc, model, checkpoint, hardware):
+    # Only the verified workflow checkout is on this isolated CLI's import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ppu_recipe import redact_and_verify_public_payload
+
+    redact_and_verify_public_payload(doc, allow_loopback=False)
+
     def require(condition):
         if not condition:
             raise ValueError("Invalid public GSM8K candidate")
 
-    slug = r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}"
+    slug = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
     repo = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*"
     require(re.fullmatch(slug, model) and re.fullmatch(repo, checkpoint))
     require(
@@ -76,7 +83,7 @@ def validate(doc, model, checkpoint, hardware):
     require(all(type(v) in (int, float) and math.isfinite(v) for v in gen.values()))
     require(
         type(doc["score"]) in (float, int)
-        and 0 <= doc["score"] <= 1
+        and 0.9 <= doc["score"] <= 1
         and type(doc["score_num"]) is int
         and doc["score_num"] == round(doc["score"] * 1319)
     )

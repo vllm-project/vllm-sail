@@ -160,10 +160,25 @@ def test_redirects_are_rejected():
         {"PPU_CI_RUNTIME_IMAGE_ALLOWED_REPOS": "other.example/team/"},
     ],
 )
-def test_default_versioned_image_needs_no_lookup(env):
+def test_default_versioned_tag_is_pinned(env, monkeypatch):
+    calls = registry(monkeypatch)
     assert images.select_recipe_image(CONFIG, env) == {
-        "image": CONFIG["runtime_image"],
-        "digest": "",
+        "image": REPO + "@" + DIGEST,
+        "digest": "@" + DIGEST,
+    }
+    assert len(calls) == 1
+
+
+def test_checked_in_default_uses_verified_digest_without_registry():
+    config = images.load_ci_images()
+    lock = json.loads(
+        images.Path(images.__file__)
+        .with_name("ppu_recipe_default_image.lock.json")
+        .read_text()
+    )
+    assert images.select_recipe_image(config, {}) == {
+        "image": images._image_repo(config["runtime_image"]) + "@" + lock["digest"],
+        "digest": "@" + lock["digest"],
     }
 
 
@@ -209,7 +224,8 @@ def test_tag_only_resolves_even_with_pinned_runner_image(monkeypatch):
         ("v0.34.0", ":release-runner"),
     ],
 )
-def test_version_specific_runner_overrides(version, expected):
+def test_version_specific_runner_overrides(version, expected, monkeypatch):
+    calls = registry(monkeypatch)
     env = {
         "PPU_CI_RUNTIME_VERSION": version,
         "PPU_CI_RUNTIME_IMAGE": REPO + ":main-runner",
@@ -218,9 +234,10 @@ def test_version_specific_runner_overrides(version, expected):
         "PPU_CI_RUNTIME_IMAGE_REPO_V034": REPO,
     }
     assert images.select_recipe_image(CONFIG, env) == {
-        "image": REPO + expected,
-        "digest": "",
+        "image": REPO + "@" + DIGEST,
+        "digest": "@" + DIGEST,
     }
+    assert calls[0][0].full_url.endswith("/manifests/" + expected[1:])
 
 
 @pytest.mark.parametrize(
@@ -303,10 +320,11 @@ def cli_args(tmp_path, mode):
 
 @pytest.mark.parametrize("pinned", [False, True])
 def test_recipe_cli_masks_before_writing_outputs(monkeypatch, tmp_path, capsys, pinned):
+    calls = registry(monkeypatch)
     args, output = cli_args(tmp_path, "--recipe-image")
     if pinned:
         monkeypatch.setenv("PPU_CI_RUNTIME_IMAGE_DIGEST", DIGEST)
-    expected_image = REPO + "@" + DIGEST if pinned else CONFIG["runtime_image"]
+    expected_image = REPO + "@" + DIGEST
     original_append = images._append_kv
 
     def append(target, key, value):
@@ -317,7 +335,8 @@ def test_recipe_cli_masks_before_writing_outputs(monkeypatch, tmp_path, capsys, 
 
     monkeypatch.setattr(images, "_append_kv", append)
     assert images.main(args) == 0
-    expected_digest = "@" + DIGEST if pinned else ""
+    assert len(calls) == (0 if pinned else 1)
+    expected_digest = "@" + DIGEST
     assert output.read_text() == f"image={expected_image}\ndigest={expected_digest}\n"
     assert capsys.readouterr().err == ""
 
@@ -379,6 +398,8 @@ def test_cli_validation_errors_do_not_expose_inputs(
         monkeypatch.setenv("PPU_CI_RUNTIME_IMAGE_TAG", "registry.example/private/path")
     elif case == "arguments":
         args.append("--registry.example/private/path")
+    elif case == "unpinned":
+        registry(monkeypatch, digests=[])
     assert images.main(args) == 2
     assert not output.exists()
     captured = capsys.readouterr()

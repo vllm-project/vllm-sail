@@ -612,6 +612,8 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_mode: false
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
@@ -631,6 +633,8 @@ jobs:
       needs.build.result == 'success' &&
       (needs.resolve-image.result == 'success' || needs.resolve-image.result == 'skipped') }}
     uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
     with:
       pr_head_sha: ${{ needs.select.outputs.target_sha }}
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}

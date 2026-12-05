@@ -3025,7 +3025,12 @@ def test_recipe_retention_and_publication(
     )
     assert upload["with"]["path"] == "${{ steps.runtime.outputs.public }}/summary.json"
     assert steps.index(runtime) < steps.index(retain) < steps.index(publish)
-    assert retain["if"] == "always() && steps.runtime.outcome == 'success'"
+    assert "steps.runtime.outcome == 'success'" in retain["if"]
+    if tier == "model_sanity":
+        assert (
+            "steps.verify-trusted.outcome == 'success'" in retain["if"]
+            and "steps.tools.outcome == 'success'" in retain["if"]
+        )
     if tier == "model_sanity":
         light_perf = config[True]["workflow_call"]["inputs"]["light_perf"]
         assert light_perf["type"] == "boolean"
@@ -5384,9 +5389,6 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         )
         assert collect_step["env"]["ARTIFACT_MODE"] == mode
         collect_script = collect_step["run"]
-        if filename == "_ppu-recipe-fast-sanity.yaml":
-            assert "ppu_k8s_recipe_collect.py" in collect_script
-            collect_script = (ROOT / "scripts/ci/ppu_k8s_recipe_collect.py").read_text()
         assert "SAIL_K8S_ARTIFACT_BUNDLE_BEGIN" in collect_script
         assert "SAIL_K8S_ARTIFACT_BUNDLE_CHUNK" in collect_script
         assert "O_NOFOLLOW" in collect_script

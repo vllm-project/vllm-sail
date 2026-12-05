@@ -2,6 +2,10 @@ name: PPU recipe model sanity
 
 on:
   workflow_call:
+    secrets:
+      PPU_CI_MANIFEST_PULL_AUTH:
+        description: Optional read-only grant for resolving mutable tags on the orchestration runner
+        required: false
     inputs:
       pr_mode:
         type: boolean
@@ -149,6 +153,7 @@ jobs:
                   or not all(isinstance(entry, dict) for entry in entries)
                   or [entry.get("key") for entry in entries] != expected
                   or any(entry.get("hardware", "zhenwu_m890") != os.environ.get("HARDWARE", "zhenwu_m890") for entry in entries)
+                  or any(type(entry.get("ppu_count")) is not int or not 1 <= entry["ppu_count"] <= (16 if os.environ.get("HARDWARE") == "zhenwu_810e" else 8) for entry in entries)
               ):
                   raise ValueError
           except (ValueError, KeyError, TypeError, RecursionError):
@@ -267,6 +272,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify trusted CI revision
+        id: verify-trusted
         env:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
@@ -300,6 +306,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Provision trusted runner tools
+        id: tools
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -307,6 +314,9 @@ jobs:
       - name: Set the CI runtime image
         id: runtime-image
         env:
+          PPU_CI_MANIFEST_PULL_AUTH: ${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}
+          PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
+          MODEL_ID: ${{ matrix.model.model_id }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
           PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag }}
@@ -357,7 +367,7 @@ jobs:
 
       - name: Collect and validate K8s pod artifacts
         id: collect
-        if: always() && steps.runtime.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
@@ -372,7 +382,7 @@ jobs:
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
         env:
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -389,7 +399,7 @@ jobs:
 
       - name: Publish public recipe sanity summary
         id: publish
-        if: always() && steps.runtime.outcome == 'success' && !inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && !inputs.light_perf
         env:
           RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
@@ -424,7 +434,6 @@ jobs:
                 ;;
             esac
           fi
-          printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason"
           python3 -I - "$status" "$retention" "$reason" <<'PY'
           import json
           import os
@@ -546,6 +555,18 @@ jobs:
               "baseline_completeness": baseline,
               "micro_e2e": verdict(private.get("micro_e2e_passed")),
           }
+          if public["status"] == "pass":
+              g = public["gsm8k"]
+              if not (g["gate"] == "pass" and g["evaluated_samples"] == g["expected_samples"] == 1319 and
+                      all(g[k] is not None for k in ("score", "minimum_score", "golden_score")) and
+                      g["minimum_score"] <= g["score"] and (g["maximum_score"] is None or g["score"] <= g["maximum_score"])):
+                  public.update(status="fail", failure_reason="gsm8k_gate_failed")
+              elif public["micro_e2e"] != "pass":
+                  public.update(status="fail", failure_reason="micro_e2e_failed")
+          print(f"Recipe sanity: {public['status']}\nretention: {public['retention']}\nfailure_reason: {public['failure_reason']}")
+          if os.environ.get("GITHUB_OUTPUT"):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  print("status=" + public["status"], file=output)
           cluster_queue = os.environ.get("CLUSTER_QUEUE_S", "")
           if re.fullmatch(r"[0-9]{1,5}", cluster_queue):
               public["timings"]["queue_s"] = min(86400, (public["timings"]["queue_s"] or 0) + int(cluster_queue))
@@ -599,7 +620,11 @@ jobs:
           GOLDEN_KEY: ${{ matrix.model.golden_model_key }}
           CHECKPOINT: ${{ matrix.model.model_id }}
           HARDWARE: ${{ inputs.hardware }}
-        run: python3 -I "$TRUSTED_DIR/scripts/ci/ppu_recipe_candidate.py"
+        run: |
+          if [[ -f "$PRIVATE_DIR/results/gsm8k.pending-review.json" ]]; then
+            python3 -I -m pip install --no-cache-dir PyYAML==6.0.3
+            python3 -I "$TRUSTED_DIR/scripts/ci/ppu_recipe_candidate.py"
+          fi
 
       - name: Upload golden candidate for review
         if: always() && steps.candidate.outputs.ready == 'true'
@@ -612,7 +637,7 @@ jobs:
 
       - name: Publish public light perf summary
         id: publish-light-perf
-        if: always() && steps.runtime.outcome == 'success' && inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && inputs.light_perf
         env:
           RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
@@ -631,6 +656,10 @@ jobs:
           path: ${{ steps.runtime.outputs.public }}/summary.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Enforce model sanity verdict
+        if: always() && steps.publish.outcome == 'success' && steps.publish.outputs.status != 'pass'
+        run: exit 1
 
       - name: Enforce light perf verdict
         if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != 'pass'

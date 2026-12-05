@@ -336,6 +336,50 @@ fi
         assert json.loads((output / path).read_bytes()) == {}
 
 
+def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
+    script = tmp_path / "entrypoint.sh"
+    # Relocate the fixed infrastructure roots for the offline fixture, without
+    # offering a workflow input or runtime env override for physical host paths.
+    dataset = tmp_path / "datasets"
+    script.write_text(
+        re.sub(
+            r"(?m)^dataset_root=.+$",
+            f"dataset_root='{dataset}'",
+            ENTRYPOINT.read_text(),
+            count=1,
+        )
+    )
+    out = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "PR_CANDIDATE": "true",
+        "MODEL_ID": "example/model",
+        "GITHUB_OUTPUT": str(out),
+    }
+    missing = subprocess.run(
+        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, text=True
+    )
+    assert (
+        missing.returncode != 0
+        and not out.exists()
+        and str(tmp_path) not in missing.stderr
+    )
+    model = dataset / "hf_cache/hub/models--example--model"
+    (model / "refs").mkdir(parents=True)
+    (model / "refs/main").write_text("a" * 40)
+    (model / "snapshots").mkdir()
+    snapshot = dataset / "checkpoints/one-model"
+    snapshot.mkdir(parents=True)
+    (model / "snapshots" / ("a" * 40)).symlink_to(snapshot)
+    (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    subprocess.run(
+        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, check=True
+    )
+    mounts = out.read_text().strip().removeprefix("volumes=").split(",")
+    assert len(mounts) == 4 and f"{dataset}:{dataset}:ro" not in mounts
+    assert f"{snapshot}:{snapshot}:ro" in mounts
+
+
 def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
     staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
     src = staged / ".ppu-test-source-100-1"

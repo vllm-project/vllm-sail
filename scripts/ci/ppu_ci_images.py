@@ -169,7 +169,7 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
 
 
 def select_recipe_image(config: dict, environ=None) -> dict:
-    """Select a usable reference; only tag overrides require a registry lookup.
+    """Select a digest, resolving mutable tags against the trusted repository.
 
     Runner overrides retain the main / v0.34.0 split, but cannot expand the
     exact repository allowlist derived from the trusted configuration.
@@ -196,8 +196,26 @@ def select_recipe_image(config: dict, environ=None) -> dict:
     if digest and not _DIGEST_RE.fullmatch(digest):
         raise ValueError("Invalid runtime image digest")
     if not tag and not digest:
-        pinned = "@" + image.split("@", 1)[1] if "@" in image else ""
-        return {"image": image, "digest": pinned}
+        if "@" in image:
+            digest = image.split("@", 1)[1]
+        else:
+            tag = image.rsplit(":", 1)[1]
+            # The default is already verified by the Nightly scheduler and its
+            # run receipt. A changed reference cannot reuse this offline lock.
+            lock = json.loads(
+                Path(__file__)
+                .with_name("ppu_recipe_default_image.lock.json")
+                .read_text()
+            )
+            if (
+                image == trusted_image
+                and tag == lock["tag"]
+                and hashlib.sha256(image.encode()).hexdigest()
+                == lock["reference_sha256"]
+            ):
+                digest = lock["digest"]
+                if not _DIGEST_RE.fullmatch(digest):
+                    raise ValueError("Invalid default image lock")
     if not digest:
         digest = resolve_manifest_digest(override_repo or repo, tag)
     return {"image": f"{override_repo or repo}@{digest}", "digest": "@" + digest}
