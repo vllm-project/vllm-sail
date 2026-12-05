@@ -1354,14 +1354,15 @@ def test_runner_fast_sanity_uses_policy_variant_and_null_layer_override(
 
 
 @pytest.mark.parametrize(
-    ("score", "failed_file", "counts", "failed_phase"),
+    ("score", "failed_file", "counts", "failed_phase", "bootstrap"),
     [
-        (0.9689, None, {}, None),
-        (0.9, None, {}, None),
-        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure"),
-        (0.9689, "bench_c16.json", {"completed": 32}, "measure"),
-        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup"),
+        (0.9689, None, {}, None, False),
+        (0.9689, None, {}, None, True),
+        (0.9, None, {}, None, False),
+        (0.9689, "bench_c16.json", {"completed": 0, "failed": 32}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 31, "failed": 1}, "measure", False),
+        (0.9689, "bench_c16.json", {"completed": 32}, "measure", False),
+        (0.9689, "warmup_c16.json", {"completed": 7, "failed": 1}, "warmup", False),
     ],
 )
 def test_runner_model_sanity_end_to_end_with_checked_in_policy(
@@ -1371,6 +1372,7 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
     failed_file: str | None,
     counts: dict[str, int],
     failed_phase: str | None,
+    bootstrap: bool,
 ) -> None:
     """Exercise run_model_sanity against checked-in GLM-5.3 recipe/policy and golden."""
     fake_proc = type("FakeProc", (), {"pid": 999999})()
@@ -1456,6 +1458,17 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
 
     monkeypatch.setattr(ppu_recipe_runner, "_run_vllm_bench", fake_bench)
 
+    if bootstrap:
+        monkeypatch.setattr(ppu_recipe_runner, "REPO_ROOT", tmp_path)
+        shutil.copytree(POLICY_DIR / "datasets", tmp_path / "tests/ppu/policy/datasets")
+        monkeypatch.setattr(
+            ppu_recipe_runner,
+            "_extract_per_question_evalscope",
+            lambda *a, **kw: {"status": "baseline_established", "count": 1319},
+        )
+        monkeypatch.setattr(
+            ppu_recipe_runner.importlib.metadata, "version", lambda _: "1.14.1"
+        )
     out_dir = tmp_path / "ms_out"
     res = ppu_recipe_runner.run_model_sanity(
         recipe_path=RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
@@ -1465,6 +1478,25 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
         queue_s=1.5,
         post_ready_sleep=0,
     )
+    if bootstrap:
+        from scripts.ci.ppu_recipe_candidate import validate
+
+        candidate = json.loads((out_dir / "gsm8k.pending-review.json").read_bytes())
+        assert res["status"] == "fail" and res["accuracy"]["golden_score"] is None
+        validate(candidate, res["golden_model_key"], res["hf_model_id"], "zhenwu_m890")
+        for corrupt in (
+            {"trace": "private-marker"},
+            {"serving": {"path": "private-marker"}},
+            {"chip": "810e"},
+        ):
+            with pytest.raises(ValueError):
+                validate(
+                    {**candidate, **corrupt},
+                    res["golden_model_key"],
+                    res["hf_model_id"],
+                    "zhenwu_m890",
+                )
+        return
     acc_ok = score == 0.9689
     assert res["status"] == ("pass" if acc_ok and not failed_phase else "fail")
     assert res["accuracy"]["score"] == score
@@ -8473,7 +8505,7 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
         "accuracy_gate": {"method": "golden_band"},
         "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
     }
-    resolved = {"golden_model_key": "sample"}
+    resolved = {"golden_model_key": "sample", "hardware": "zhenwu_m890"}
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
     golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
@@ -8483,5 +8515,8 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
 
     (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
     assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(
+        policy, {**resolved, "hardware": "zhenwu_810e"}
+    )
     policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
