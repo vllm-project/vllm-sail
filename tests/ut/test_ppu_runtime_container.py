@@ -455,6 +455,40 @@ def test_runtime_container_prebuilt_mode_guards_and_relaxed_wheels():
     assert '--env PPU_CI_RUNTIME_IMAGE_ID="${image_id}"' in text
 
 
+@pytest.mark.parametrize("numpy_version", ["1.26.4", "2.2.6"])
+def test_accuracy_evalscope_constraints_preserve_runtime_numpy(tmp_path, numpy_version):
+    script = (ROOT / "scripts/ci/ppu_e2e_accuracy.sh").read_text()
+    start = script.index("export PIP_CONSTRAINT=")
+    start = script.index("\nfi\n", start) + len("\nfi\n")
+    end = script.index('python - "${RAW_IMAGE_STACK}"', start)
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("torch===2.13.0\n")
+    python = tmp_path / "python"
+    python.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[1] == '-c' and 'version(\"numpy\")' in sys.argv[2]\n"
+        f"print({numpy_version!r})\n"
+    )
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-euc", script[start:end]],
+        env={
+            **os.environ,
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "PIP_CONSTRAINT": str(constraints),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert constraints.read_text().splitlines() == [
+        "torch===2.13.0",
+        f"numpy==={numpy_version}",
+        "pyarrow<26",
+    ]
+
+
 def test_accuracy_script_redacts_raw_image_stack_in_stdout_and_artifacts(tmp_path):
     ci_dir = tmp_path / "trusted-ci"
     ci_dir.mkdir()
@@ -533,6 +567,9 @@ def test_accuracy_script_redacts_raw_image_stack_in_stdout_and_artifacts(tmp_pat
     (stubs / "evalscope/__init__.py").write_text(
         "TaskConfig = object\ndef run_task(*a, **k): pass\n", encoding="utf-8"
     )
+    numpy_metadata = stubs / "numpy-1.26.4.dist-info"
+    numpy_metadata.mkdir()
+    (numpy_metadata / "METADATA").write_text("Name: numpy\nVersion: 1.26.4\n")
     (stubs / "huggingface_hub/__init__.py").write_text(
         f'def snapshot_download(**k): return "{tmp_path / "snapshot"}"\n',
         encoding="utf-8",

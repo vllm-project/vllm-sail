@@ -141,6 +141,8 @@ if ! python "${CI_SCRIPT_DIR}/ppu_image_stack.py" capture \
     echo "ERROR: SAIL PyTorch image stack capture failed" >&2
     exit 1
 fi
+numpy_version="$(python -c 'from importlib.metadata import version; print(version("numpy"))')"
+printf 'numpy===%s\npyarrow<26\n' "${numpy_version}" >> "${PIP_CONSTRAINT}"
 python - "${RAW_IMAGE_STACK}" "${RESULTS_DIR}/image-stack.json" <<'PY'
 import json
 import re
