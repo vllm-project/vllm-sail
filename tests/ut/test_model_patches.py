@@ -55,9 +55,7 @@ EXPECTED_MODULES = {
     "deepseek_v41_indexer",
     "deepseek_v41_int8",
     "deepseek_v41_mega_mhc",
-    "glm5_next",
     "glm5_next_indexer",
-    "glm5_next_mtp",
     "kimi_k25_processor",
     "kimi_k3",
     "kimi_k3_dsa_indexer",
@@ -737,8 +735,8 @@ def test_kimi_k3_low_latency_linear_patch_reaches_by_name_importers(
     patched name from the provider.
     """
     import torch
-
     from vllm.models.kimi_k3.nvidia import dsa, low_latency_gemm, mla
+
     from vllm_sail.patch.utils import PATCH_MARKER, PATCH_REGISTRY, original_of
 
     # Load the patch module in isolation, like the fixture does for models/:
@@ -1484,8 +1482,9 @@ def _marlin_boundary(modules, root, preloaded):
 
     platform._enum = "cuda"
     platform.get_device_capability = lambda: Capability(divmod(platform.capability, 10))
-    platform.has_device_capability = lambda value: platform.capability >= (
-        value[0] * 10 + value[1] if isinstance(value, tuple) else value
+    platform.has_device_capability = lambda value: (
+        platform.capability
+        >= (value[0] * 10 + value[1] if isinstance(value, tuple) else value)
     )
     modules("vllm.platforms", current_platform=platform)
     envs = modules("vllm_sail.envs", VLLM_SAIL_ENABLE_MOE_MARLIN=False)
@@ -2101,8 +2100,8 @@ def _nvfp4_selection_boundary(state, modules, root, backend, has_humming):
         "_first_usable_kernel",
         linear.__dict__,
     )
-    linear._check_activation_fallback = (
-        lambda cls, key: None
+    linear._check_activation_fallback = lambda cls, key: (
+        None
     )  # Activation policy is outside the hardware-admission test.
     linear.kNvfp4Dynamic = object()
     linear.NvFp4LinearLayerConfig = NS
@@ -2627,16 +2626,12 @@ def test_real_nvfp4_w4a4_preserves_emulation_fallback_but_never_uses_it_for_a16(
         linear.init_nvfp4_linear_kernel(use_a16=True)
 
 
-def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
+def _glm_mtp_quant_boundary(modules, root, torch):
     """Real MTP/MRO/mapper source; module imports, config construction, and predictor allocation are boundaries."""
+    import re
     from dataclasses import dataclass, field, replace
     from typing import Protocol
 
-    modules(
-        "vllm_sail.patch.utils",
-        PATCH_REGISTRY=patch_utils_module.PATCH_REGISTRY,
-        PatchRecord=patch_utils_module.PatchRecord,
-    )
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: True))
     logger = NS(warning=lambda *a: None, warning_once=lambda *a: None)
     modules("vllm.logger", init_logger=lambda name: logger)
@@ -2694,18 +2689,21 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
             )
             self.layers = {}
 
-    mtp_module = modules(
-        "vllm.models.glm5next.common.mtp",
-        nn=torch.nn,
-        DeepseekV2MixtureOfExperts=deepseek,
-        NATIVE_MEGA_MOE_BACKENDS={"deep_gemm_mega_moe"},
-        Glm5NextMultiTokenPredictor=Predictor,
-        Glm5NextMoE=type("Glm5NextMoE", (torch.nn.Module,), {}),
-        maybe_prefix=lambda prefix, name: f"{prefix}.{name}" if prefix else name,
-        get_fused_shared_expert_layers=lambda *a, **kw: set(),
-    )
     mtp = function(
-        root / "vllm/models/glm5next/common/mtp.py", "Glm5NextMTP", mtp_module.__dict__
+        "vllm_sail/models/glm5_next/mtp.py",
+        "Glm5NextMTP",
+        {
+            "re": re,
+            "nn": torch.nn,
+            "DeepseekV2MixtureOfExperts": deepseek,
+            "SupportsQuant": supports,
+            "WeightsMapper": mapper,
+            "NATIVE_MEGA_MOE_BACKENDS": {"deep_gemm_mega_moe"},
+            "Glm5NextMultiTokenPredictor": Predictor,
+            "Glm5NextMoE": type("Glm5NextMoE", (torch.nn.Module,), {}),
+            "maybe_prefix": lambda prefix, name: f"{prefix}.{name}" if prefix else name,
+            "get_fused_shared_expert_layers": lambda *a, **kw: set(),
+        },
     )
     apply_mapper = function(
         "vllm_sail/patch/enhancement/mxfp4.py",
@@ -2722,7 +2720,6 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
             self.packed_modules_mapping = {"existing": ["left", "right"]}
 
     return NS(
-        module=mtp_module,
         model=mtp,
         supports=supports,
         config=Config,
@@ -2733,46 +2730,22 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
 
 @pytest.mark.upstream_source
 @pytest.mark.requires_runtime
-@pytest.mark.parametrize("preloaded", [False, True])
 @pytest.mark.parametrize(
     "prefix",
     ["model.language_model", "language_model.model", "language_model", "model"],
 )
 def test_glm_mtp_real_mro_applies_rename_only_mapping_before_predictor(
     modules,
-    patch_utils_module,
     upstream_source_root,
-    preloaded,
     prefix,
 ):
     """Real Torch Module, Protocol, and __new__; not full model import or numerical weight evidence."""
     from types import MappingProxyType
 
     torch = pytest.importorskip("torch")
-    state = _glm_mtp_quant_boundary(
-        modules, patch_utils_module, upstream_source_root, torch
-    )
-    captured = state.model if preloaded else None
-    bases = state.model.__bases__
-    assert not issubclass(state.model, state.supports)
-    patch_module = load_patch("vllm_sail/patch/enhancement/models/glm5_next_mtp.py")
-    assert state.model.__bases__ == (*bases, state.supports)
-    if not preloaded:
-        namespace = {}
-        exec("from vllm.models.glm5next.common.mtp import Glm5NextMTP", namespace)
-        captured = namespace["Glm5NextMTP"]
-    assert captured is state.model
-    records = list(patch_utils_module.PATCH_REGISTRY)
-    assert len(records) == 3
-    patch_module._enable_supports_quant()
-    patch_module._enable_packed_modules_mapping()
-    assert patch_utils_module.PATCH_REGISTRY == records
-    assert all(r.reason and r.remove_when for r in records)
-    mapper = captured.hf_to_vllm_mapper
-    assert not hasattr(mapper, "__dict__")
-    assert f"{state.module.__name__}.Glm5NextMTP.hf_to_vllm_mapper" in getattr(
-        mapper, patch_utils_module.PATCH_MARKER
-    )
+    state = _glm_mtp_quant_boundary(modules, upstream_source_root, torch)
+    assert issubclass(state.model, state.supports)
+    mapper = state.model.hf_to_vllm_mapper
     # Load-only drops, stacks, and transforms must stay out of quantized layer lists.
     mapper.orig_to_new_substr = {"load_only": None}
     mapper.orig_to_new_stacked = {"gate_proj": ("wrong_fused", 0)}
@@ -2794,8 +2767,8 @@ def test_glm_mtp_real_mro_applies_rename_only_mapping_before_predictor(
         model_config=NS(hf_text_config=NS(num_nextn_predict_layers=1, n_group=1)),
         parallel_config=NS(enable_eplb=False),
     )
-    first = captured(vllm_config=config)
-    second = captured(vllm_config=config)
+    first = state.model(vllm_config=config)
+    second = state.model(vllm_config=config)
     assert first.quant_config is second.quant_config is quant
     assert quant.fp8_channelwise_layers == expected and target_snapshot == names
     packed = {"existing": ["left", "right"], "gate_up_proj": ["gate_proj", "up_proj"]}
@@ -2824,16 +2797,14 @@ def test_glm_mtp_real_mro_applies_rename_only_mapping_before_predictor(
             match_mode="substring",
         )
     config.quant_config = None
-    unquantized = captured(vllm_config=config)
+    unquantized = state.model(vllm_config=config)
     assert unquantized.quant_config is None and state.observations[-1] is None
 
 
-@pytest.mark.upstream_source
 @pytest.mark.requires_runtime
 @pytest.mark.parametrize("is_mtp", [False, True])
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
-    upstream_source_root,
     is_mtp,
     sequence_parallel,
 ):
@@ -2870,18 +2841,14 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
         return False
 
     decoder = function(
-        upstream_source_root / "vllm/models/glm5next/common/model.py",
+        "vllm_sail/models/glm5_next/model.py",
         "Glm5NextDecoderLayer",
         {
             "nn": torch.nn,
             "torch": torch,
             "_is_moe": lambda config: False,
             "_is_kda_layer": is_kda,
-            "_mla_dequantized_at_load": function(
-                upstream_source_root / "vllm/models/glm5next/common/model.py",
-                "_mla_dequantized_at_load",
-                {},
-            ),
+            "_mla_dequantized_at_load": lambda quant_config: False,
             "Glm5NextMLAAttention": Attention,
             "Glm5NextMLP": MLP,
             "Glm5NextMoE": type("MoE", (), {}),

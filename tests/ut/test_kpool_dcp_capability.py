@@ -56,7 +56,7 @@ def kpool(modules):
         )
         for name in (
             "vllm.models.glm5next.sparse_indexer",
-            "vllm.models.glm5next.common.attention",
+            "vllm_sail.models.glm5_next.attention",
         ):
             modules(name, SparseAttnIndexerKpool=Indexer)
         patch = load_patch(
@@ -286,7 +286,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
     )
     for name in (
         "vllm.models.glm5next.sparse_indexer",
-        "vllm.models.glm5next.common.attention",
+        "vllm_sail.models.glm5_next.attention",
     ):
         modules(name, SparseAttnIndexerKpool=cls)
     installed = load_patch(

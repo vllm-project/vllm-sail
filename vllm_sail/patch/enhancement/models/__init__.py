@@ -20,13 +20,8 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``deepseek_v41_mega_mhc`` — routes the V4.1 Mega mHC kernel to the PPU
   DeepGEMM build, which supports Zhenwu 810E and Zhenwu M890 instead of the
   upstream SM 10.x family.
-* ``glm5_next_mtp`` — quantization support for the GLM-5.3-Flash MTP draft:
-  ``SupportsQuant`` in ``Glm5NextMTP``'s bases, a ``hf_to_vllm_mapper`` that
-  strips the checkpoint's tower prefix (``model.language_model.layers.N.`` ->
-  ``model.layers.N.``) and the ``packed_modules_mapping`` the fused
-  shared-expert projection needs, so the channelwise dense layers survive the
-  draft's layer naming. The pinned upstream passes the quantization config
-  directly to the MLA projections.
+* ``glm5_next_indexer`` — advertises the 810E kernel block size on the shared
+  GLM-5.3 indexer backend used by SAIL's model.
 * ``kimi_k3`` — quantized routed up-projection support for the latent-MoE
   tail's fused tiers.
 * ``llama4`` — torch.compile on the custom router (+1).
@@ -71,9 +66,7 @@ from vllm_sail.patch.enhancement.models import (
     deepseek_v41_engram,  # noqa: F401
     deepseek_v41_indexer,  # noqa: F401
     deepseek_v41_mega_mhc,  # noqa: F401
-    glm5_next,  # noqa: F401
     glm5_next_indexer,  # noqa: F401
-    glm5_next_mtp,  # noqa: F401
     kimi_k25_processor,  # noqa: F401
     kimi_k3,  # noqa: F401
     kimi_k3_dsa_indexer,  # noqa: F401

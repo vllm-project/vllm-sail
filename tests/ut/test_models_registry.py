@@ -66,6 +66,9 @@ EXPECTED_ARCHITECTURES = {
     "DeepseekV32ForCausalLM",
     "GlmMoeDsaForCausalLM",
     "DeepseekV32MTPModel",
+    "Glm5NextForCausalLM",
+    "Glm5NextForConditionalGeneration",
+    "Glm5NextMTPModel",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
 }
@@ -118,6 +121,29 @@ def test_glm_and_mtp_replace_fp8_fused_models(
     models_pkg.register_model()
 
     assert fake_vllm.models[arch] == ppu_target
+
+
+@pytest.mark.parametrize(
+    "arch,module,class_name",
+    [
+        ("Glm5NextForCausalLM", "model", "Glm5NextForCausalLM"),
+        (
+            "Glm5NextForConditionalGeneration",
+            "model",
+            "Glm5NextForConditionalGeneration",
+        ),
+        ("Glm5NextMTPModel", "mtp", "Glm5NextMTP"),
+    ],
+)
+def test_glm5_next_replaces_upstream_architectures(
+    fresh_models_package, fake_vllm, arch, module, class_name
+):
+    fake_vllm.models[arch] = f"vllm.models.glm5next:{class_name}"
+
+    models_pkg.register_model()
+
+    expected_module = f"vllm_sail.models.glm5_next.{module}"
+    assert fake_vllm.models[arch] == f"{expected_module}:{class_name}"
 
 
 def test_deepseek_v32_replaces_fp8_fused_attention(
@@ -331,6 +357,7 @@ def test_one_broken_model_does_not_break_the_hook(
         "DeepseekV32ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "DeepseekV32MTPModel",
+        "Glm5NextMTPModel",
     ],
 )
 def test_required_registration_failure_is_transactional(
@@ -378,6 +405,8 @@ def test_registration_lands_in_real_registry(real_registry) -> None:
             registered = real_registry.models[arch]
             assert registered.module_name == module_name, arch
             assert registered.class_name == class_name, arch
+            if arch.startswith("Glm5Next"):
+                assert registered.load_model_cls().__module__ == module_name
     finally:
         for arch, old_model in previous.items():
             if old_model is None:

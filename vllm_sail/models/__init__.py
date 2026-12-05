@@ -22,6 +22,8 @@ Registered architectures (cross-checked against the PPU fork):
   directly, bypassing the SAIL indexer adaptations.
 * ``GlmMoeDsaForCausalLM`` / ``DeepseekV32MTPModel`` -> legacy upstream models
   retaining the PPU INT8 indexer with upstream checkpoint loading.
+* ``Glm5NextForCausalLM``, ``Glm5NextForConditionalGeneration`` and
+  ``Glm5NextMTPModel`` -> SAIL's GLM-5.3 text, multimodal and draft models.
 * ``MiniMaxM3SparseForCausalLM`` / ``MiniMaxM3SparseForConditionalGeneration``
   -> ``vllm_sail.models.minimax_m3`` — upstream classes plus the
   ``SupportsQuant`` interface the fork adds (its only minimax_m3 change).
@@ -33,7 +35,7 @@ Deliberately **not** registered:
   fork does not replace; its changes there are the runtime patches in
   ``vllm_sail/patch/enhancement/models/``.
 
-All imports are deferred into :func:`register_model`. Required DeepSeek
+All imports are deferred into :func:`register_model`. Required model
 overrides register transactionally and fail closed; optional model failures
 are logged without taking down the plugin hook. Registration is idempotent —
 ``vllm.general_plugins`` can call the hook more than once per process.
@@ -65,6 +67,11 @@ _REQUIRED_PPU_MODELS: dict[str, str] = {
         "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM"
     ),
     "DeepseekV32MTPModel": "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
+    "Glm5NextForCausalLM": ("vllm_sail.models.glm5_next.model:Glm5NextForCausalLM"),
+    "Glm5NextForConditionalGeneration": (
+        "vllm_sail.models.glm5_next.model:Glm5NextForConditionalGeneration"
+    ),
+    "Glm5NextMTPModel": "vllm_sail.models.glm5_next.mtp:Glm5NextMTP",
 }
 
 #: Optional overrides may fail independently without disabling DeepSeek V4.
