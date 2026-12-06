@@ -310,6 +310,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          update-environment: false
 
       - name: Set the CI runtime image
         id: runtime-image
@@ -616,6 +617,7 @@ jobs:
         id: candidate
         if: always() && !inputs.light_perf && steps.collect.outcome == 'success' && steps.publish.outcome == 'success'
         env:
+          PYTHON_BIN: ${{ steps.tools.outputs.python-path }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
@@ -624,8 +626,13 @@ jobs:
           HARDWARE: ${{ inputs.hardware }}
         run: |
           if [[ -f "$PRIVATE_DIR/results/gsm8k.pending-review.json" ]]; then
-            python3 -I -m pip install --no-cache-dir PyYAML==6.0.3
-            python3 -I "$TRUSTED_DIR/scripts/ci/ppu_recipe_candidate.py"
+            py="${PYTHON_BIN:-python3}"
+            py_env=()
+            if [[ -n "${PYTHON_BIN:-}" ]]; then
+              py_env=(env "LD_LIBRARY_PATH=$(dirname "$(dirname "$PYTHON_BIN")")/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+            fi
+            "${py_env[@]}" "$py" -I -m pip install --no-cache-dir PyYAML==6.0.3
+            "${py_env[@]}" "$py" -I "$TRUSTED_DIR/scripts/ci/ppu_recipe_candidate.py"
           fi
 
       - name: Upload golden candidate for review

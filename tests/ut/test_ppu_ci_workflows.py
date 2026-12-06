@@ -6239,9 +6239,11 @@ def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
 
 def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path):
     sanity_steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    tools = next(s for s in sanity_steps if s.get("id") == "tools")
     runtime_image = next(s for s in sanity_steps if s.get("id") == "runtime-image")
     retain = next(s for s in sanity_steps if s.get("id") == "retain")
     publish = next(s for s in sanity_steps if s.get("id") == "publish")
+    candidate = next(s for s in sanity_steps if s.get("id") == "candidate")
     enforce = next(
         s for s in sanity_steps if s.get("name") == "Enforce model sanity verdict"
     )
@@ -6250,6 +6252,9 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
         for s in workflow("ppu-accuracy-nightly.yaml")["jobs"]["resolve-image"]["steps"]
         if s.get("id") == "resolve"
     )
+
+    assert tools["with"]["update-environment"] is False
+    assert candidate["env"]["PYTHON_BIN"] == "${{ steps.tools.outputs.python-path }}"
 
     for step in (runtime_image, resolve_step):
         assert step["env"]["PPU_CI_RUNTIME_IMAGE_REPO"] == ""

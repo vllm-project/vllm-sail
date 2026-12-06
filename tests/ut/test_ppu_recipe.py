@@ -1689,6 +1689,75 @@ def test_recipe_evalscope_install_preserves_runtime_numpy(
     assert result.stdout.splitlines() == expected_output
 
 
+def test_recipe_proxy_preserved_for_pip_and_cleared_before_platform_check(
+    tmp_path: Path,
+) -> None:
+    script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text(encoding="utf-8")
+    verify_idx = script.index('ppu_image_stack.py" verify')
+    platform_idx = script.index("record_phase platform_check")
+    unset_marker = (
+        "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY"
+    )
+    unset_idx = script.index(unset_marker)
+    assert verify_idx < unset_idx < platform_idx
+    assert (
+        "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY" not in script[:verify_idx]
+    )
+
+    deps_script = CI_DIR / "ppu_ci_deps.sh"
+    log_file = tmp_path / "pip-calls.log"
+    python_bin = tmp_path / "python"
+    python_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "proxy = os.environ.get('https_proxy', '')\n"
+        f"with Path({str(log_file)!r}).open('a', encoding='utf-8') as f:\n"
+        "    f.write(f'{proxy}|{\" \".join(sys.argv[1:])}\\n')\n"
+        "if os.environ.get('FAIL_PROXIED') == '1' and proxy:\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    python_bin.chmod(0o755)
+
+    # First succeeds directly via proxy without retrying unproxied.
+    subprocess.run(
+        [
+            "bash",
+            "-euc",
+            f'source "{deps_script}" && ppu_ci_pip_install_online evalscope==1.14.1',
+        ],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "https_proxy": "http://proxy.invalid:8080",
+        },
+        check=True,
+    )
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "http://proxy.invalid:8080|-m pip install evalscope==1.14.1"
+    ]
+
+    # When proxied pip fails, it retries once with proxy env vars unset.
+    log_file.unlink()
+    subprocess.run(
+        [
+            "bash",
+            "-euc",
+            f'source "{deps_script}" && ppu_ci_pip_install_online evalscope==1.14.1',
+        ],
+        env={
+            "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+            "https_proxy": "http://proxy.invalid:8080",
+            "FAIL_PROXIED": "1",
+        },
+        check=True,
+    )
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        "http://proxy.invalid:8080|-m pip install evalscope==1.14.1",
+        "|-m pip install evalscope==1.14.1",
+    ]
+
+
 def test_prediction_only_file_cannot_supply_baseline(tmp_path: Path) -> None:
     (tmp_path / "predictions.jsonl").write_text(
         json.dumps({"id": "q0", "prediction": "text must not be published"}) + "\n",
