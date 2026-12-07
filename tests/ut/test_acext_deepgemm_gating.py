@@ -203,6 +203,8 @@ def _should_use_bf16_linear(
     n: int = 64,
     k: int = 16,
     misaligned: bool = False,
+    x_cuda: bool = True,
+    weight_cuda: bool = True,
 ) -> bool:
     if bf16_env:
         monkeypatch.setenv("VLLM_SAIL_DENSE_BF16_DEEPGEMM", "1")
@@ -214,11 +216,13 @@ def _should_use_bf16_linear(
     weight_ptr = 0x2008 if misaligned else 0x2000
     x = types.SimpleNamespace(
         dtype="bf16",
+        is_cuda=x_cuda,
         is_contiguous=lambda: True,
         data_ptr=lambda: x_ptr,
     )
     weight = types.SimpleNamespace(
         dtype="bf16",
+        is_cuda=weight_cuda,
         dim=lambda: 2,
         shape=(n, k),
         is_contiguous=lambda: True,
@@ -234,7 +238,30 @@ def _should_use_bf16_linear(
             "_BF16_DENSE_ANY_N": platform.has_device_capability((8, 9)),
         },
     )
-    return bool(fn(x, weight, object() if bias else None))
+    return fn(x, weight, object() if bias else None)
+
+
+@pytest.mark.parametrize(
+    ("x_cuda", "weight_cuda", "expected"),
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, False),
+        (True, True, True),
+    ],
+)
+def test_bf16_dense_requires_cuda_operands(monkeypatch, x_cuda, weight_cuda, expected):
+    assert (
+        _should_use_bf16_linear(
+            monkeypatch,
+            "890p",
+            bf16_env=True,
+            bias=False,
+            x_cuda=x_cuda,
+            weight_cuda=weight_cuda,
+        )
+        is expected
+    )
 
 
 def _host_deepgemm_hw_default() -> bool:

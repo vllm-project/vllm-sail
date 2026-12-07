@@ -4,11 +4,13 @@
 Applies to MRV2 revisions that skip the V4 query path for eager short contexts.
 """
 
+import torch
 from vllm.config import CUDAGraphMode
 from vllm.platforms import current_platform
 
 from vllm_sail.models.deepseek_v4.indexer import graph_warmup
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.registry.simulated_router import uniform_simulation_enabled
 
 _MANAGER_MODULE = "vllm.v1.worker.gpu.cudagraph_utils"
 _CAPTURE = "CudaGraphManager.capture"
@@ -22,17 +24,31 @@ _SPECULATOR_CAPTURE = "DFlashSpeculator.capture"
     reason=(
         "The V4 MTP and DSpark draft capture managers do not pass target model "
         "dummy inputs. Warmup must initialize the short-context query kernels "
-        "on the draft's own inputs before recording the graph."
+        "on the draft's own inputs before recording the graph, and the uniform "
+        "routing simulation must register its RNG on every captured graph."
     ),
     remove_when=(
         "Draft CUDA graph managers expose an eager warmup hook, or upstream "
-        "warmup exercises the V4 draft indexer query path."
+        "warmup exercises the V4 draft indexer query path and exposes a "
+        "pre-capture RNG registration callback."
     ),
 )
 def capture(self, create_forward_fn, *args, **kwargs):
     original = getattr(capture, PATCH_MARKER)[f"{_MANAGER_MODULE}.{_CAPTURE}"]
     if not current_platform.is_ppu():
         return original(self, create_forward_fn, *args, **kwargs)
+
+    run_capture = original
+    if uniform_simulation_enabled():
+        # The upstream body is re-bound so each new graph also registers the
+        # simulation RNG; upstream's own inference-mode decorator is restored.
+        from vllm.v1.worker.gpu import cudagraph_utils
+
+        from vllm_sail.patch._upstream import simulated_router_graphs
+        from vllm_sail.patch.bodies import bind_body
+
+        body = bind_body(simulated_router_graphs.capture.__wrapped__, cudagraph_utils)
+        run_capture = torch.inference_mode()(body)
 
     speculative_config = self.vllm_config.speculative_config
     draft = (
@@ -43,7 +59,7 @@ def capture(self, create_forward_fn, *args, **kwargs):
     if draft is None or not {"DeepSeekV4MTPModel", "DSparkDraftModel"}.intersection(
         draft.architectures
     ):
-        return original(self, create_forward_fn, *args, **kwargs)
+        return run_capture(self, create_forward_fn, *args, **kwargs)
 
     from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
         SpeculatorCudaGraphManager,
@@ -51,7 +67,7 @@ def capture(self, create_forward_fn, *args, **kwargs):
     from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 
     if not isinstance(self, SpeculatorCudaGraphManager | DFlashCudaGraphManager):
-        return original(self, create_forward_fn, *args, **kwargs)
+        return run_capture(self, create_forward_fn, *args, **kwargs)
 
     def create_warmup_forward_fn(*factory_args, **factory_kwargs):
         # vLLM #70190 removed the factory's warmup keyword. Both forms pass
@@ -66,7 +82,7 @@ def capture(self, create_forward_fn, *args, **kwargs):
 
         return warmup_forward
 
-    return original(self, create_warmup_forward_fn, *args, **kwargs)
+    return run_capture(self, create_warmup_forward_fn, *args, **kwargs)
 
 
 @patch(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Short-context eager warmup must initialize the captured indexer path."""
 
+from functools import wraps
 from types import SimpleNamespace as NS
 
 import pytest
@@ -92,6 +93,10 @@ def harness(modules):
     )
     modules("vllm.config", VllmConfig=object, CUDAGraphMode=graph_mode)
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: state.ppu))
+    modules(
+        "vllm.envs",
+        VLLM_MOE_ROUTING_SIMULATION_STRATEGY="",
+    )
     modules(
         "vllm.forward_context",
         get_forward_context=lambda: NS(
@@ -275,7 +280,9 @@ def draft_capture(modules, harness):
         "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
         DFlashSpeculator=DFlashSpeculator,
     )
+    native_capture = CudaGraphManager.capture
     load_patch("vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py")
+    state.native_capture = staticmethod(native_capture)
     state.speculator_cls = DFlashSpeculator
     managers = {
         "target": CudaGraphManager,
@@ -322,6 +329,53 @@ def test_draft_graph_warms_only_eager_capture_forward(
         factory_uses_warmup_flag=factory_uses_warmup_flag,
     )
     assert state.calls == (3 if stream_capturing else 1)
+
+
+@pytest.mark.parametrize("uniform", [False, True], ids=["routing", "uniform"])
+def test_uniform_simulation_captures_in_inference_mode(
+    draft_capture, modules, harness, uniform
+):
+    """Uniform routing re-binds upstream's capture so each new graph gets its RNG."""
+    state, capture = draft_capture
+
+    def inference_mode():
+        def decorate(fn):
+            @wraps(fn)
+            def wrapped(*args, **kwargs):
+                state.inference = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    state.inference = False
+
+            return wrapped
+
+        return decorate
+
+    def uniform_capture(self, create_forward_fn, *args, **kwargs):
+        # Stands in for the borrowed upstream body: the patch restores its
+        # inference-mode decorator and must hand over the warmed-up factory.
+        assert state.inference
+        state.uniform_calls += 1
+        return state.native_capture(self, create_forward_fn, stream_capturing=True)
+
+    state.uniform_calls = 0
+    state.inference = False
+    modules("torch", inference_mode=inference_mode)
+    modules(
+        "vllm.envs",
+        VLLM_MOE_ROUTING_SIMULATION_STRATEGY="fused_uniform_random" if uniform else "",
+    )
+    modules(
+        "vllm_sail.patch._upstream.simulated_router_graphs",
+        capture=inference_mode()(uniform_capture),
+    )
+
+    capture("mtp", "DeepSeekV4MTPModel", stream_capturing=True)
+
+    assert state.calls == 3
+    assert state.uniform_calls == int(uniform)
+    assert not state.inference
 
 
 @pytest.mark.parametrize(
