@@ -114,7 +114,7 @@ jobs:
       (inputs.pr_mode && needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
       (inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}') != '{"include":[]}' }}
     runs-on: sail-cluster
-    timeout-minutes: 60
+    timeout-minutes: 120
     container:
       image: ghcr.io/actions/actions-runner:latest
     strategy:

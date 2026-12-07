@@ -2164,18 +2164,23 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         assert expression(upload["if"], context)
         assert expression(gate["if"], context) == (status == "fail")
     step = next(s for s in steps if s.get("id") == "recipe")
-    for hardware, key, expected in (
-        ("zhenwu_m890", "deepseek-v4.1-flash", (210, 120, "110")),
-        ("zhenwu_810e", "qwen3.8-27b-810e", (210, 120, "110")),
-        ("zhenwu_810e", "minimax-m3-810e", (240, 210, "195")),
-        ("zhenwu_810e", "minimax-m3.1-flash-810e", (240, 210, "195")),
+    for hardware, key, light_perf, expected in (
+        ("zhenwu_m890", "deepseek-v4.1-flash", False, (210, 120, "110")),
+        ("zhenwu_m890", "deepseek-v4.1-flash", True, (210, 120, "")),
+        ("zhenwu_810e", "qwen3.8-27b-810e", False, (210, 120, "110")),
+        ("zhenwu_810e", "minimax-m3-810e", False, (120, 210, "195")),
+        ("zhenwu_810e", "minimax-m3.1-flash-810e", False, (120, 210, "195")),
     ):
-        ctx = {"inputs.hardware": hardware, "matrix.model.key": key}
-        assert (
-            expression(step["with"]["timeout_minutes"], ctx),
-            expression(step["with"]["execution_timeout_minutes"], ctx),
-            expression(step["env"]["SAIL_K8S_RECIPE_TIMEOUT_MINUTES"], ctx),
-        ) == expected
+        ctx = {
+            "inputs.hardware": hardware,
+            "inputs.light_perf": light_perf,
+            "matrix.model.key": key,
+        }
+        queue_m = expression(step["with"]["timeout_minutes"], ctx)
+        exec_m = expression(step["with"]["execution_timeout_minutes"], ctx)
+        inner_m = expression(step["env"]["SAIL_K8S_RECIPE_TIMEOUT_MINUTES"], ctx)
+        assert (queue_m, exec_m, inner_m) == expected
+        assert queue_m + exec_m < job["timeout-minutes"]
     assert job["timeout-minutes"] == 350
 
 
@@ -4636,7 +4641,12 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
     assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
     assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
-    assert sanity["timeout-minutes"] == 60
+    assert sanity["timeout-minutes"] == 120
+    assert (
+        int(worker["with"]["timeout_minutes"])
+        + int(worker["with"]["execution_timeout_minutes"])
+        < sanity["timeout-minutes"]
+    )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board, pr_mode, limit in (
         ("zhenwu_m890", "ZW-M890P", True, 4),

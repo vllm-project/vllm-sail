@@ -775,12 +775,18 @@ def _attempt_fast_sanity_once(
     with _sigterm_cleanup_guard() as sig_state:
         try:
             _record_phase("server_startup")
-            proc = _launch_resolved_server(
-                resolved,
-                log_path=log_path,
-                model_dir=model_dir,
-                max_devices=max_devices,
-            )
+            sig_state["cleaning_up"] = True
+            try:
+                proc = _launch_resolved_server(
+                    resolved,
+                    log_path=log_path,
+                    model_dir=model_dir,
+                    max_devices=max_devices,
+                )
+            finally:
+                sig_state["cleaning_up"] = False
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
             cold_start_s = _wait_server_ready(
                 proc,
                 log_path,
@@ -1160,9 +1166,15 @@ def run_model_sanity(
     prev_sigterm = _install_sigterm_guard(sig_state)
     try:
         _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved, log_path=log_path, max_devices=max_devices
-        )
+        sig_state["cleaning_up"] = True
+        try:
+            proc = _launch_resolved_server(
+                resolved, log_path=log_path, max_devices=max_devices
+            )
+        finally:
+            sig_state["cleaning_up"] = False
+        if sig_state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
         ready_budget = max(
             ready_timeout,
             int(

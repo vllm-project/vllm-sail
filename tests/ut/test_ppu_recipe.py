@@ -8751,11 +8751,11 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
 
 
 @pytest.mark.parametrize("policy_slug", ["minimax-m3", "minimax-m3-810e"])
-@pytest.mark.parametrize("sigterm_phase", ["readiness", "cleanup"])
+@pytest.mark.parametrize("sigterm_phase", ["launch_return", "readiness", "cleanup"])
 def test_runner_sigterm_stops_start_new_session_server_process_group(
     tmp_path: Path, policy_slug: str, sigterm_phase: str
 ) -> None:
-    """First SIGTERM during readiness or cleanup must kill and reap detached servers."""
+    """First SIGTERM during launch return, readiness, or cleanup must kill and reap detached servers."""
     pids_file = tmp_path / "server_pids.json"
     ready_file = tmp_path / "server_pids.ready"
     cleanup_file = tmp_path / "server_pids.cleanup"
@@ -8810,6 +8810,13 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
                     [sys.executable, "-c", server_code, str(pids_file)],
                     start_new_session=True,
                 )
+                if sigterm_phase == "launch_return":
+                    deadline = time.monotonic() + 10
+                    while not pids_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    assert pids_file.exists(), "server did not start"
+                    ready_file.write_text("launch_return")
+                    os.kill(os.getpid(), signal.SIGTERM)
                 return server_proc
 
             def fake_wait(*_args, **_kwargs):
@@ -8904,7 +8911,8 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
                 # Let the observed wait enter its blocking call before the FIRST SIGTERM.
                 time.sleep(0.2)
             t0 = time.monotonic()
-            proc.send_signal(signal.SIGTERM)
+            if sigterm_phase != "launch_return":
+                proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=14)
             elapsed = time.monotonic() - t0
             assert rc == 143, (
