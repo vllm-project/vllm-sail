@@ -130,6 +130,19 @@ hardware_overrides:
     extra_args: []
     extra_env: {}
 presets:
+  tp8:
+    hardware: zhenwu_m890
+    variants:
+    - bf16
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    args:
+    - --tensor-parallel-size
+    - '8'
+    - --max-model-len
+    - auto
   prefill:
     args: []
   decode:
@@ -164,6 +177,20 @@ presets:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  prefill_long:
+    args:
+    - --max-model-len
+    - '131072'
+    hardware: zhenwu_m890
+    variants:
+    - mxfp4_fp8
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants:
+    - mxfp4_fp8
+    args:
+    - --max-model-len
+    - '131072'
 notes: >-
   Default serving configuration aligns with the P0 single-node 8-card Zhenwu M890
   performance baseline (TP8, FP8 KV cache, block size 128, and MiniMax M3

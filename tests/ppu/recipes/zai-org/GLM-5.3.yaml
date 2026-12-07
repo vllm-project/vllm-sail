@@ -183,6 +183,23 @@ presets:
       MC_NUM_QP_PER_EP: "4"
       MOONCAKE_PROTOCOL: rdma
       VLLM_HOST_IP: "{kv_ip}"
+  prefill_long:
+    select:
+      features:
+        spec_decoding: false
+    args:
+    - --max-model-len
+    - '131072'
+    hardware: zhenwu_m890
+    variants:
+    - default
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants:
+    - default
+    args:
+    - --max-model-len
+    - '131072'
 notes: >-
   Reference #0 full-scenario serving recipe for zai-org/GLM-5.3 on Zhenwu M890
   (default mxfp4 requires a provisioned local checkpoint asset or authenticated

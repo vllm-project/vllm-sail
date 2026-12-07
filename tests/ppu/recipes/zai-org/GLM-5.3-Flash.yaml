@@ -135,6 +135,23 @@ presets:
     env:
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
       VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
+  prefill_long:
+    select:
+      features:
+        spec_decoding: false
+    args:
+    - --max-model-len
+    - '131072'
+    hardware: zhenwu_m890
+    variants:
+    - default
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants:
+    - default
+    args:
+    - --max-model-len
+    - '131072'
 notes: >-
   Default baseline preserves the 2-card Zhenwu M890 MXFP4 TP2 policy. Static
   catalog entries add M890 FP8 (TP4), Zhenwu 810E w8a8_int8 (TP16), standard

@@ -117,6 +117,23 @@ presets:
   dp_ep_low_latency:
     <<: *single_node_decode
     hardware: zhenwu_m890
+  prefill_long:
+    select:
+      features:
+        spec_decoding: false
+    args:
+    - --max-model-len
+    - '131072'
+    hardware: zhenwu_m890
+    variants:
+    - default
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants:
+    - default
+    args:
+    - --max-model-len
+    - '131072'
 notes: >-
   The M890 MXFP4 baseline and dp_ep_low_latency preset back the existing TP8
   and single-node DP8+EP policies. The prefill and decode slots expose the TP8

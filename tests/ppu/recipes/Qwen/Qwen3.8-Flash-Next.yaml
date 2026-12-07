@@ -141,6 +141,19 @@ hardware_overrides:
     extra_args: []
     extra_env: {}
 presets:
+  tp8:
+    hardware: zhenwu_m890
+    variants:
+    - bf16
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 8
+    args:
+    - --tensor-parallel-size
+    - '8'
+    - --max-model-len
+    - auto
   prefill:
     select:
       features:
@@ -174,6 +187,23 @@ presets:
       VLLM_PLE_CPU_OFFLOAD: "1"
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+  prefill_long:
+    select:
+      features:
+        spec_decoding: false
+    args:
+    - --max-model-len
+    - '131072'
+    hardware: zhenwu_m890
+    variants:
+    - default
+  eval_longctx:
+    hardware: zhenwu_m890
+    variants:
+    - default
+    args:
+    - --max-model-len
+    - '131072'
 notes: >-
   Default baseline matches the qwen3.8-flash-next-tp4 catalog entry (TP4 on 4
   Zhenwu M890 cards with qwen3_xml tool-call and qwen3 reasoning parsers, MTP
