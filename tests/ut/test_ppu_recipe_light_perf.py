@@ -530,7 +530,8 @@ def test_nightly_selection(
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert (values.get("run_light_perf") == "true") is light_perf
     if models.startswith("light_perf:"):
-        assert not values.get("matrix") and not values.get("run_recipe")
+        assert not values.get("matrix") and values.get("run_recipe") != "true"
+        assert values.get("run_recipe_810e") != "true"
         assert values["full_run"] == "false"
     elif models.startswith("recipe:"):
         assert "matrix" not in values

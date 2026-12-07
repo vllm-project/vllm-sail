@@ -131,7 +131,7 @@ def _recipe_golden_contracts() -> dict[str, dict[str, object]]:
 
     select = _load_select()
     contracts: dict[str, dict[str, object]] = {}
-    for entry, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, resolved in select._recipe_entries("", "model_sanity", hardware=None):
         policy = yaml.safe_load((ROOT / entry["policy_path"]).read_text())
         stages = policy["tiers"]["model_sanity"]["stages"]
         eval_stage = next(st for st in stages if st["kind"] == "evalscope")
@@ -217,8 +217,8 @@ def test_describe_serving_accepts_the_equals_form_and_records_an_unset_window() 
 
 
 def test_committed_goldens_report_the_recipe_that_produced_them() -> None:
-    """``serving`` has to stay a real layout, not a copy of the defaults."""
-    required = {
+    """``serving`` has to stay a real layout or recipe identity, not defaults."""
+    evaluator_required = {
         "ppu_count",
         "tensor_parallel_size",
         "data_parallel_size",
@@ -227,12 +227,24 @@ def test_committed_goldens_report_the_recipe_that_produced_them() -> None:
         "max_model_len",
         "seed",
     }
+    recipe_required = {
+        "ppu_count",
+        "config_digest",
+        "preset",
+        "variant",
+    }
     for path in sorted(GOLDEN.glob("accuracy_*.json")):
         serving = json.loads(path.read_text())["serving"]
-        assert set(serving) == required, path.name
-        # Cards asked for can never be fewer than the parallelism they host.
-        assert serving["ppu_count"] >= serving["tensor_parallel_size"], path.name
-        assert serving["ppu_count"] >= serving["data_parallel_size"], path.name
+        keys = set(serving)
+        if keys == evaluator_required:
+            # Cards asked for can never be fewer than the parallelism they host.
+            assert serving["ppu_count"] >= serving["tensor_parallel_size"], path.name
+            assert serving["ppu_count"] >= serving["data_parallel_size"], path.name
+        else:
+            assert keys == recipe_required, path.name
+            assert serving["ppu_count"] >= 1, path.name
+            assert len(serving["config_digest"]) == 64, path.name
+            assert serving["variant"], path.name
 
 
 def test_committed_goldens_carry_the_weight_sampling_contract() -> None:
