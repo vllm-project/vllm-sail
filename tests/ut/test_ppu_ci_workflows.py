@@ -2645,9 +2645,9 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     # across caller and leaf workflows ('' is falsy, so `true && '' || x` would break).
     rec_leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     rec_run = next(s for s in rec_leaf if s.get("id") == "recipe")
-    for skip, exp_run_id, exp_sha, exp_wheels in (
-        (True, "", "", ""),
-        (False, "12345", "a" * 40, "/tmp/wheels"),
+    for skip, exp_run_id, exp_sha in (
+        (True, "", ""),
+        (False, "12345", "a" * 40),
     ):
         expr_ctx = {
             "inputs.skip_wheel_build": skip,
@@ -2656,7 +2656,6 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
             "github.run_id": "12345",
             "github.sha": "b" * 40,
             "needs.select.outputs.target_sha": "a" * 40,
-            "steps.runtime.outputs.wheels": "/tmp/wheels",
         }
         assert (
             expression(jobs["recipe-model-sanity"]["with"]["build_run_id"], expr_ctx)
