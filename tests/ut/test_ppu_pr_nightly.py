@@ -88,6 +88,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
         json.dumps([{**case, "key": "new-pr-case"}])
     )
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
     shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-policy.yaml")
     assert resolve_cases(tmp_path, "new-pr-case", True) == ([], None, ["new-pr-case"])
@@ -407,7 +408,7 @@ def test_trusted_runtime_container_never_executes_candidate_runtime_image_on_hos
             "PPU_CI_DG_CACHE_DIR": str(dg_cache),
             "GSM8K_DATASET_PATH": str(gsm8k),
             "MODEL_ID": "test/model",
-            "RECIPE_PATH": "tests/ppu/recipes/test.yaml",
+            "RECIPE_PATH": "recipes/models/test.yaml",
             "POLICY_PATH": "tests/ppu/policy/models/test.yaml",
             "TIER": "model_sanity",
             "PRESET": "",

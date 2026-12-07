@@ -1,4 +1,10 @@
 schema_version: ppu-serving/v1
+meta:
+  title: Kimi-K3
+  provider: Kimi
+  architecture: moe
+  tasks:
+    - text
 ppu:
   framework: vllm
   visibility: public
@@ -52,6 +58,9 @@ features:
       - kimi_k3
 variants:
   default:
+    label: MXFP4-FP8
+    sources:
+      modelscope: moonshotai/Kimi-K3
     precision: mxfp4
     hardware: zhenwu_m890
     assets:
@@ -67,6 +76,9 @@ variants:
       VLLM_ENGINE_READY_TIMEOUT_S: "60000"
       VLLM_USE_V2_MODEL_RUNNER: "0"
   w4a8_int8:
+    label: W4A8-INT8
+    # The matching T-HEAD checkpoint is not available for anonymous download.
+    doc_tier: ci_only
     precision: w4a8_int8
     hardware: zhenwu_810e
     topology:

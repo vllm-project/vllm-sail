@@ -8679,8 +8679,9 @@ exec {sys.executable} "$@"
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "tests/ppu").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(
@@ -8999,8 +9000,9 @@ def test_ppu_probe_smoke_outer_cancellation_reclaims_only_owned_containers(
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "tests/ppu").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(
@@ -9455,8 +9457,9 @@ def test_ppu_probe_signal_exit_ownership_and_finalizer_failure_propagation(
         p = sail_stub / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+    (sail_stub / "recipes/models/Qwen").mkdir(parents=True)
+    (sail_stub / "tests/ppu").mkdir(parents=True)
+    (sail_stub / "recipes/models/Qwen/Qwen3.8-27B.yaml").write_text(
         "schema_version: ppu-serving/v1\n", encoding="utf-8"
     )
     shutil.copy2(

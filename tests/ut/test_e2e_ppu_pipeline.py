@@ -140,6 +140,7 @@ def test_scheduled_recipe_rejects_invalid_policy_claims(
 ) -> None:
     select = _load_select()
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     monkeypatch.setattr(select, "REPO_ROOT", tmp_path)
     monkeypatch.syspath_prepend(str(SELECT.parent))
     import ppu_recipe
@@ -187,6 +188,7 @@ def test_scheduled_recipe_restores_kimi_tp8_when_the_policy_is_removed(
     """Disabling the recipe must fall back to the full legacy schedule."""
     select = _load_select()
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     (tmp_path / "tests/ppu/policy/models/kimi-k2.6.yaml").unlink()
     monkeypatch.setattr(select, "REPO_ROOT", tmp_path)
     monkeypatch.syspath_prepend(str(SELECT.parent))
@@ -224,6 +226,7 @@ def test_scheduled_recipe_dp_ep_removes_only_its_legacy_case(
     remaining = select.scheduled_legacy_accuracy_cases(selected)
 
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
     (policy_dir / "deepseek-v4-flash-dp-ep.yaml").unlink()
     monkeypatch.setattr(select, "REPO_ROOT", tmp_path)
@@ -261,6 +264,7 @@ def test_scheduled_recipe_replaces_only_the_glm53_flash_legacy_case(
     selected = select.build_accuracy_matrix(_catalog(), "")["include"]
     remaining = select.scheduled_legacy_accuracy_cases(selected)
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     (tmp_path / "tests/ppu/policy/models/glm-5.3-flash.yaml").unlink()
     monkeypatch.setattr(select, "REPO_ROOT", tmp_path)
     import ppu_recipe
@@ -297,6 +301,7 @@ def test_scheduled_recipe_replaces_qwen38_flash_next_legacy_cases(
     ]
 
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     (tmp_path / "tests/ppu/policy/models" / policy_file).unlink()
     monkeypatch.setattr(select, "REPO_ROOT", tmp_path)
     import ppu_recipe
@@ -1281,7 +1286,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["glm-5.3-decode"],
         ),
         (
-            ["tests/ppu/recipes/zai-org/GLM-5.3.yaml"],
+            ["recipes/models/zai-org/GLM-5.3.yaml"],
             ["glm-5.3-decode", "glm-5.3"],
         ),
         (
@@ -1293,7 +1298,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             ["qwen3.8-27b"],
         ),
         (
-            ["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"],
+            ["recipes/models/moonshotai/Kimi-K3.1.yaml"],
             [],
         ),
     ],

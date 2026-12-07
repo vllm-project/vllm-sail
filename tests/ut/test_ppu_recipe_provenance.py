@@ -14,7 +14,7 @@ from tests.ut.test_ppu_wheel_manifest import make_wheels, manifest
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = "scripts/ci/ppu_e2e_recipe_sanity.sh"
-RECIPES = "tests/ppu/recipes"
+RECIPES = "recipes/models"
 RECIPE = f"{RECIPES}/zai-org/GLM-5.3.yaml"
 POLICY = "tests/ppu/policy/models/glm-5.3.yaml"
 CHECKOUT_SHA = "a" * 40
@@ -30,6 +30,7 @@ def run_recipe(tmp_path):
     verified_wheels = manifest.wheel_records(wheels)
     source = tmp_path / "source checkout"
     shutil.copytree(ROOT / "tests/ppu", source / "tests/ppu")
+    shutil.copytree(ROOT / "recipes", source / "recipes")
     scripts = source / "scripts/ci"
     scripts.mkdir(parents=True)
     for name in (
