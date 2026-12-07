@@ -130,11 +130,16 @@ def _probe_ready(port: int, expected_served_name: str) -> bool:
 
 
 def _stop_server(
-    proc: subprocess.Popen[bytes] | None, *, grace_s: float = 30.0
+    proc: subprocess.Popen[bytes] | None,
+    *,
+    grace_s: float = 30.0,
+    sig_state: dict[str, bool] | None = None,
 ) -> None:
     """Stop vLLM server and all surviving workers in its process group."""
     if proc is None:
         return
+    started = time.monotonic()
+    deadline = started + grace_s
     # start_new_session=True sets pgid == proc.pid; workers may outlive the leader.
     pgid = proc.pid
     try:
@@ -142,10 +147,22 @@ def _stop_server(
     except (OSError, ProcessLookupError):
         pass
 
-    try:
-        proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        pass
+    while True:
+        # SIGTERM may arrive after the normal 30s grace wait has already begun.
+        # Cap total grace at 5s, rather than letting timeout's kill-after=15s
+        # kill the runner before it can SIGKILL the detached server group.
+        if sig_state is not None and sig_state["terminated"]:
+            deadline = min(deadline, started + 5.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.wait(
+                timeout=min(remaining, 0.1) if sig_state is not None else remaining
+            )
+            break
+        except subprocess.TimeoutExpired:
+            pass
 
     # Unconditionally SIGKILL the process group even if leader already exited.
     try:
@@ -168,7 +185,8 @@ def _install_sigterm_guard(state: dict[str, bool]) -> Any:
         if state["terminated"]:
             return
         state["terminated"] = True
-        raise SystemExit(128 + signum)
+        if not state.get("cleaning_up", False):
+            raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
     return previous
@@ -181,13 +199,15 @@ def _restore_sigterm_guard(previous: Any) -> None:
 
 @contextlib.contextmanager
 def _sigterm_cleanup_guard() -> Iterator[dict[str, bool]]:
-    """Convert SIGTERM into SystemExit(143) once so finally blocks stop the server."""
+    """Exit on SIGTERM, deferring exit during server cleanup until handler restoration."""
     state = {"terminated": False}
     previous = _install_sigterm_guard(state)
     try:
         yield state
     finally:
         _restore_sigterm_guard(previous)
+        if state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def _record_phase(phase: str) -> None:
@@ -811,7 +831,8 @@ def _attempt_fast_sanity_once(
                 "error": _sanitize_error_text(str(exc)),
             }
         finally:
-            _stop_server(proc, grace_s=5.0 if sig_state["terminated"] else 30.0)
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
 
 
 def run_fast_sanity(
@@ -1389,9 +1410,12 @@ def run_model_sanity(
         return summary
     finally:
         try:
-            _stop_server(proc, grace_s=5.0 if sig_state["terminated"] else 30.0)
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
         finally:
             _restore_sigterm_guard(prev_sigterm)
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
 
 
 def main(argv: list[str] | None = None) -> int:

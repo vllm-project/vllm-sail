@@ -8750,11 +8750,15 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
 
+@pytest.mark.parametrize("policy_slug", ["minimax-m3", "minimax-m3-810e"])
+@pytest.mark.parametrize("sigterm_phase", ["readiness", "cleanup"])
 def test_runner_sigterm_stops_start_new_session_server_process_group(
-    tmp_path: Path,
+    tmp_path: Path, policy_slug: str, sigterm_phase: str
 ) -> None:
-    """Counterexample for timeout SIGTERM: server in its own session must be stopped."""
+    """First SIGTERM during readiness or cleanup must kill and reap detached servers."""
     pids_file = tmp_path / "server_pids.json"
+    ready_file = tmp_path / "server_pids.ready"
+    cleanup_file = tmp_path / "server_pids.cleanup"
     results_dir = tmp_path / "results"
     gsm8k_dir = tmp_path / "gsm8k"
     gsm8k_dir.mkdir()
@@ -8777,9 +8781,13 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
 
             pids_file = Path(sys.argv[2])
             results_dir = Path(sys.argv[3])
-            mode = sys.argv[4]
-            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
-            policy = Path(sys.argv[1]) / "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
+            mode, sigterm_phase, policy_slug = sys.argv[4:7]
+            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/MiniMaxAI/MiniMax-M3.yaml"
+            policy = Path(sys.argv[1]) / "tests/ppu/policy/models" / (policy_slug + ".yaml")
+            ready_file = pids_file.with_suffix(".ready")
+            cleanup_file = pids_file.with_suffix(".cleanup")
+            server_proc = None
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
 
             # Launch a real start_new_session=True leader + worker that ignores SIGTERM
             # so cleanup must reach os.killpg(pgid, SIGKILL) well within timeout grace.
@@ -8787,51 +8795,86 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
                 "import json, os, signal, subprocess, sys, time; "
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                 "child = subprocess.Popen([sys.executable, '-c', "
-                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
+                "'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "print(os.getpid(), flush=True); time.sleep(60)'], stdout=subprocess.PIPE, text=True); "
+                "assert int(child.stdout.readline()) == child.pid; "
                 "open(sys.argv[1], 'w').write(json.dumps({'leader': os.getpid(), 'child': child.pid})); "
                 "time.sleep(60)"
             )
 
-            def fake_launch(*_args, **_kwargs):
-                return subprocess.Popen(
+            def fake_launch(resolved, **_kwargs):
+                global server_proc
+                expected_hardware = "zhenwu_810e" if policy_slug.endswith("810e") else "zhenwu_m890"
+                assert resolved["hardware"] == expected_hardware
+                server_proc = subprocess.Popen(
                     [sys.executable, "-c", server_code, str(pids_file)],
                     start_new_session=True,
                 )
+                return server_proc
 
             def fake_wait(*_args, **_kwargs):
                 deadline = time.monotonic() + 10
                 while not pids_file.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
-                time.sleep(60)
+                assert pids_file.exists(), "server did not start"
+                ready_file.write_text("ready")
+                if sigterm_phase == "readiness":
+                    time.sleep(60)
+                elif mode == "model_sanity":
+                    raise RuntimeError("synthetic readiness failure")
+                # Fast sanity takes its successful return into the same finally.
                 return 0.1
 
+            real_stop = runner._stop_server
+
+            def observe_stop(proc, *, grace_s=30.0, **kwargs):
+                real_wait = proc.wait
+
+                def observe_wait(*args, **kw):
+                    if not cleanup_file.exists():
+                        cleanup_file.write_text(str(grace_s))
+                    return real_wait(*args, **kw)
+
+                # Observe the real cleanup wait, never replace or shorten it.
+                with patch.object(proc, "wait", side_effect=observe_wait):
+                    return real_stop(proc, grace_s=grace_s, **kwargs)
+
             os.environ["GSM8K_DATASET_PATH"] = str(Path(sys.argv[3]).parent / "gsm8k")
-            with (
-                patch.object(runner, "_launch_resolved_server", side_effect=fake_launch),
-                patch.object(runner, "_wait_server_ready", side_effect=fake_wait),
-            ):
-                if mode == "model_sanity":
-                    runner.run_model_sanity(
-                        recipe_path=recipe,
-                        policy_path=policy,
-                        results_dir=results_dir,
-                        parser_mode="skip",
-                    )
-                else:
-                    runner.run_fast_sanity(
-                        recipe_path=recipe,
-                        policy_path=policy,
-                        results_dir=results_dir,
-                        parser_mode="skip",
-                    )
+            try:
+                with (
+                    patch.object(runner, "_launch_resolved_server", side_effect=fake_launch),
+                    patch.object(runner, "_wait_server_ready", side_effect=fake_wait),
+                    patch.object(runner, "_stop_server", side_effect=observe_stop),
+                    patch.object(runner, "_send_chat_probe", return_value={"status": "pass", "elapsed_s": 0.1}),
+                ):
+                    if mode == "model_sanity":
+                        runner.run_model_sanity(
+                            recipe_path=recipe,
+                            policy_path=policy,
+                            results_dir=results_dir,
+                            parser_mode="skip",
+                        )
+                    else:
+                        runner.run_fast_sanity(
+                            recipe_path=recipe,
+                            policy_path=policy,
+                            results_dir=results_dir,
+                            parser_mode="skip",
+                            layer_mode="full",
+                        )
+            except SystemExit as exc:
+                assert exc.code == 143
+                assert signal.getsignal(signal.SIGTERM) is previous_sigterm
+                assert server_proc.returncode == -signal.SIGKILL, "leader not reaped"
+                raise
             """
         ),
         encoding="utf-8",
     )
 
     for mode in ("model_sanity", "fast_sanity"):
-        if pids_file.exists():
-            pids_file.unlink()
+        for marker in (pids_file, ready_file, cleanup_file):
+            marker.unlink(missing_ok=True)
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -8840,6 +8883,8 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
                 str(pids_file),
                 str(results_dir),
                 mode,
+                sigterm_phase,
+                policy_slug,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -8848,18 +8893,28 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
         pids: dict[str, int] | None = None
         try:
             deadline = time.monotonic() + 15
-            while not pids_file.exists() and time.monotonic() < deadline:
+            marker = cleanup_file if sigterm_phase == "cleanup" else ready_file
+            while not marker.exists() and time.monotonic() < deadline:
                 assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
                 time.sleep(0.05)
-            assert pids_file.exists(), f"{mode}: server did not start"
+            assert marker.exists(), f"{mode}: {sigterm_phase} did not start"
             pids = json.loads(pids_file.read_text(encoding="utf-8"))
+            if sigterm_phase == "cleanup":
+                assert float(cleanup_file.read_text()) == 30.0
+                # Let the observed wait enter its blocking call before the FIRST SIGTERM.
+                time.sleep(0.2)
             t0 = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=14)
             elapsed = time.monotonic() - t0
-            assert rc == 143, f"{mode}: expected exit 143, got {rc}"
+            assert rc == 143, (
+                f"{mode}: expected exit 143, got {rc}; {proc.communicate()[1]}"
+            )
             assert elapsed < 12.0, (
                 f"{mode}: cleanup exceeded timeout grace ({elapsed:.2f}s)"
+            )
+            assert elapsed < 6.5, (
+                f"{mode}: five-second cleanup cap missed ({elapsed:.2f}s)"
             )
             for role, pid in pids.items():
                 alive = True
@@ -8882,6 +8937,22 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
                         os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+
+
+@pytest.mark.parametrize("during_cleanup", [False, True])
+def test_sigterm_cleanup_guard_restores_previous_handler_on_signal(
+    during_cleanup,
+) -> None:
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as caught:
+        with ppu_recipe_runner._sigterm_cleanup_guard() as state:
+            state["cleaning_up"] = during_cleanup
+            os.kill(os.getpid(), signal.SIGTERM)
+            assert during_cleanup and state["terminated"]
+            # Repeated SIGTERM must also leave cleanup uninterrupted.
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert caught.value.code == 143
+    assert signal.getsignal(signal.SIGTERM) is previous
 
 
 def test_sigterm_cleanup_guard_restores_previous_handler_on_normal_exit() -> None:
