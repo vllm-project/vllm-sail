@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.metadata
 import json
@@ -17,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
@@ -155,6 +157,37 @@ def _stop_server(
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _install_sigterm_guard(state: dict[str, bool]) -> Any:
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        if state["terminated"]:
+            return
+        state["terminated"] = True
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return previous
+
+
+def _restore_sigterm_guard(previous: Any) -> None:
+    if previous is not None and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextlib.contextmanager
+def _sigterm_cleanup_guard() -> Iterator[dict[str, bool]]:
+    """Convert SIGTERM into SystemExit(143) once so finally blocks stop the server."""
+    state = {"terminated": False}
+    previous = _install_sigterm_guard(state)
+    try:
+        yield state
+    finally:
+        _restore_sigterm_guard(previous)
 
 
 def _record_phase(phase: str) -> None:
@@ -719,65 +752,66 @@ def _attempt_fast_sanity_once(
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
-    try:
-        _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved,
-            log_path=log_path,
-            model_dir=model_dir,
-            max_devices=max_devices,
-        )
-        cold_start_s = _wait_server_ready(
-            proc,
-            log_path,
-            port=port,
-            expected_served_name=base_name,
-            timeout=ready_timeout,
-        )
-        _record_phase("chat_probe")
-        t_eval0 = time.monotonic()
-        probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
-        attempt = {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "pass",
-            "cold_start_s": cold_start_s,
-            "eval_s": round(time.monotonic() - t_eval0, 3),
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "probe": probe_res,
-        }
-        if "stream" in probe:
-            _record_phase("stream_probe")
-            t_stream = time.monotonic()
-            try:
-                attempt["stream_probe"] = _send_stream_chat_probe(
-                    port=port, served_name=base_name, probe=probe
-                )
-            except _StreamProbeError as exc:
-                attempt["status"] = "fail"
-                attempt["error"] = exc.reason
-                attempt["stream_probe"] = {
-                    "status": "fail",
-                    "error": exc.reason,
-                    "elapsed_s": round(time.monotonic() - t_stream, 3),
-                }
-            attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
-        return attempt
-    except Exception as exc:
-        elapsed = round(time.monotonic() - t_start, 3)
-        return {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "fail",
-            "cold_start_s": elapsed,
-            "eval_s": 0.0,
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "error": _sanitize_error_text(str(exc)),
-        }
-    finally:
-        _stop_server(proc)
+    with _sigterm_cleanup_guard() as sig_state:
+        try:
+            _record_phase("server_startup")
+            proc = _launch_resolved_server(
+                resolved,
+                log_path=log_path,
+                model_dir=model_dir,
+                max_devices=max_devices,
+            )
+            cold_start_s = _wait_server_ready(
+                proc,
+                log_path,
+                port=port,
+                expected_served_name=base_name,
+                timeout=ready_timeout,
+            )
+            _record_phase("chat_probe")
+            t_eval0 = time.monotonic()
+            probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
+            attempt = {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "pass",
+                "cold_start_s": cold_start_s,
+                "eval_s": round(time.monotonic() - t_eval0, 3),
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "probe": probe_res,
+            }
+            if "stream" in probe:
+                _record_phase("stream_probe")
+                t_stream = time.monotonic()
+                try:
+                    attempt["stream_probe"] = _send_stream_chat_probe(
+                        port=port, served_name=base_name, probe=probe
+                    )
+                except _StreamProbeError as exc:
+                    attempt["status"] = "fail"
+                    attempt["error"] = exc.reason
+                    attempt["stream_probe"] = {
+                        "status": "fail",
+                        "error": exc.reason,
+                        "elapsed_s": round(time.monotonic() - t_stream, 3),
+                    }
+                attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
+            return attempt
+        except Exception as exc:
+            elapsed = round(time.monotonic() - t_start, 3)
+            return {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "fail",
+                "cold_start_s": elapsed,
+                "eval_s": 0.0,
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "error": _sanitize_error_text(str(exc)),
+            }
+        finally:
+            _stop_server(proc, grace_s=5.0 if sig_state["terminated"] else 30.0)
 
 
 def run_fast_sanity(
@@ -1101,6 +1135,8 @@ def run_model_sanity(
 
     log_path = results_dir / "vllm_serve_model_sanity.log"
     proc: subprocess.Popen[bytes] | None = None
+    sig_state = {"terminated": False}
+    prev_sigterm = _install_sigterm_guard(sig_state)
     try:
         _record_phase("server_startup")
         proc = _launch_resolved_server(
@@ -1352,7 +1388,10 @@ def run_model_sanity(
         )
         return summary
     finally:
-        _stop_server(proc)
+        try:
+            _stop_server(proc, grace_s=5.0 if sig_state["terminated"] else 30.0)
+        finally:
+            _restore_sigterm_guard(prev_sigterm)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -7,8 +7,10 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8746,3 +8748,151 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
     )
     policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+
+def test_runner_sigterm_stops_start_new_session_server_process_group(
+    tmp_path: Path,
+) -> None:
+    """Counterexample for timeout SIGTERM: server in its own session must be stopped."""
+    pids_file = tmp_path / "server_pids.json"
+    results_dir = tmp_path / "results"
+    gsm8k_dir = tmp_path / "gsm8k"
+    gsm8k_dir.mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import os
+            import signal
+            import subprocess
+            import sys
+            import time
+            from pathlib import Path
+            from unittest.mock import patch
+
+            sys.path.insert(0, str(Path(sys.argv[1]) / "scripts" / "ci"))
+            sys.path.insert(0, sys.argv[1])
+            import ppu_recipe_runner as runner
+
+            pids_file = Path(sys.argv[2])
+            results_dir = Path(sys.argv[3])
+            mode = sys.argv[4]
+            recipe = Path(sys.argv[1]) / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml"
+            policy = Path(sys.argv[1]) / "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
+
+            # Launch a real start_new_session=True leader + worker that ignores SIGTERM
+            # so cleanup must reach os.killpg(pgid, SIGKILL) well within timeout grace.
+            server_code = (
+                "import json, os, signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "child = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); "
+                "open(sys.argv[1], 'w').write(json.dumps({'leader': os.getpid(), 'child': child.pid})); "
+                "time.sleep(60)"
+            )
+
+            def fake_launch(*_args, **_kwargs):
+                return subprocess.Popen(
+                    [sys.executable, "-c", server_code, str(pids_file)],
+                    start_new_session=True,
+                )
+
+            def fake_wait(*_args, **_kwargs):
+                deadline = time.monotonic() + 10
+                while not pids_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(60)
+                return 0.1
+
+            os.environ["GSM8K_DATASET_PATH"] = str(Path(sys.argv[3]).parent / "gsm8k")
+            with (
+                patch.object(runner, "_launch_resolved_server", side_effect=fake_launch),
+                patch.object(runner, "_wait_server_ready", side_effect=fake_wait),
+            ):
+                if mode == "model_sanity":
+                    runner.run_model_sanity(
+                        recipe_path=recipe,
+                        policy_path=policy,
+                        results_dir=results_dir,
+                        parser_mode="skip",
+                    )
+                else:
+                    runner.run_fast_sanity(
+                        recipe_path=recipe,
+                        policy_path=policy,
+                        results_dir=results_dir,
+                        parser_mode="skip",
+                    )
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    for mode in ("model_sanity", "fast_sanity"):
+        if pids_file.exists():
+            pids_file.unlink()
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(driver),
+                str(ROOT),
+                str(pids_file),
+                str(results_dir),
+                mode,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        pids: dict[str, int] | None = None
+        try:
+            deadline = time.monotonic() + 15
+            while not pids_file.exists() and time.monotonic() < deadline:
+                assert proc.poll() is None, proc.stderr.read() if proc.stderr else ""
+                time.sleep(0.05)
+            assert pids_file.exists(), f"{mode}: server did not start"
+            pids = json.loads(pids_file.read_text(encoding="utf-8"))
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=14)
+            elapsed = time.monotonic() - t0
+            assert rc == 143, f"{mode}: expected exit 143, got {rc}"
+            assert elapsed < 12.0, (
+                f"{mode}: cleanup exceeded timeout grace ({elapsed:.2f}s)"
+            )
+            for role, pid in pids.items():
+                alive = True
+                check_deadline = time.monotonic() + 2.0
+                while time.monotonic() < check_deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                assert not alive, f"{mode}: {role} pid {pid} survived SIGTERM cleanup"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if pids is not None:
+                for pid in pids.values():
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
+def test_sigterm_cleanup_guard_restores_previous_handler_on_normal_exit() -> None:
+    """Normal control: handler is restored after normal completion and exceptions."""
+    prev = signal.getsignal(signal.SIGTERM)
+    with ppu_recipe_runner._sigterm_cleanup_guard() as state:
+        assert state["terminated"] is False
+        assert signal.getsignal(signal.SIGTERM) is not prev
+    assert signal.getsignal(signal.SIGTERM) is prev
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with ppu_recipe_runner._sigterm_cleanup_guard():
+            raise RuntimeError("boom")
+    assert signal.getsignal(signal.SIGTERM) is prev
