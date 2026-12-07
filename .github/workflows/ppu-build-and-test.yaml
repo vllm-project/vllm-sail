@@ -211,8 +211,17 @@ jobs:
           import sys
 
           source = sys.argv[1]
+          git_base = ["git", "-c", f"safe.directory={source}", "-C", source]
+          has_parent = subprocess.run(
+              [*git_base, "rev-parse", "--verify", "--quiet", "HEAD^1"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          )
+          if has_parent.returncode != 0:
+              print("run_all=true")
+              sys.exit(0)
           raw_paths = subprocess.check_output([
-              "git", "-c", f"safe.directory={source}", "-C", source,
+              *git_base,
               "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--",
           ])
           try:

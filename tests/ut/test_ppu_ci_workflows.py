@@ -4475,7 +4475,10 @@ def test_preview_extracts_changed_paths_from_tested_merge(
     git.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
-        "assert sys.argv[1:] == ['-c', 'safe.directory=' + os.path.realpath(os.environ['SOURCE_DIR']), '-C', os.path.realpath(os.environ['SOURCE_DIR']), 'diff', '--name-only', '--no-renames', '-z', 'HEAD^1', 'HEAD', '--']\n"
+        "prefix = ['-c', 'safe.directory=' + os.path.realpath(os.environ['SOURCE_DIR']), '-C', os.path.realpath(os.environ['SOURCE_DIR'])]\n"
+        "if sys.argv[1:] == [*prefix, 'rev-parse', '--verify', '--quiet', 'HEAD^1']:\n"
+        "    sys.exit(0)\n"
+        "assert sys.argv[1:] == [*prefix, 'diff', '--name-only', '--no-renames', '-z', 'HEAD^1', 'HEAD', '--']\n"
         f"sys.stdout.buffer.write({diff_bytes!r})\n"
     )
     git.chmod(0o755)
@@ -4500,6 +4503,56 @@ def test_preview_extracts_changed_paths_from_tested_merge(
     if "changed_files" in values:
         values["changed_files"] = json.loads(values["changed_files"])
     assert values == expected
+
+
+def test_preview_falls_back_to_run_all_without_first_parent(build_jobs, tmp_path):
+    preview = next(
+        step
+        for step in build_jobs["runtime-image"]["steps"]
+        if step.get("id") == "preview_files"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Tester"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "tester@example.com"],
+        check=True,
+    )
+    (repo / "README.md").write_text("init\n")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "initial commit",
+        ],
+        check=True,
+    )
+    output = tmp_path / "output"
+    subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            preview["run"].replace("python3 -I", f'"{sys.executable}" -I', 1),
+        ],
+        env={
+            **os.environ,
+            "SOURCE_DIR": str(repo),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert values == {"run_all": "true"}
 
 
 def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
