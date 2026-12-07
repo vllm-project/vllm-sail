@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,6 +182,7 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speculative-config")
     parser.add_argument("--attention-config")
     parser.add_argument("--compilation-config")
+    parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--no-enable-prefix-caching", action="store_true")
@@ -1024,9 +1026,9 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
         assert other + "-only" not in expected
         assert [
             entry["key"]
-            for entry in ppu_e2e_select.build_recipe_matrix("", tier, include_all=True)[
-                "include"
-            ]
+            for entry in ppu_e2e_select.build_recipe_matrix(
+                "", tier, hardware=None, include_all=True
+            )["include"]
         ] == expected
         if tier == "fast_sanity":
             expected_default = [
@@ -1041,11 +1043,155 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
             assert [
                 entry["key"]
                 for entry in ppu_e2e_select.build_recipe_matrix(
-                    "", tier, pr_default=True
+                    "", tier, hardware=None, pr_default=True
                 )["include"]
             ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
             ppu_e2e_select.build_recipe_matrix(f"{other}-only", tier)
+
+
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, field):
+    payload = {
+        "choices": [
+            {
+                "message": {"content": None, field: "6 * 7 is 42."},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"completion_tokens": 128},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *_args, **_kwargs: BytesIO(json.dumps(payload).encode()),
+    )
+    probe = {"prompt": "Compute 6 * 7.", "expected_substring": "42"}
+    result = ppu_recipe_runner._send_chat_probe(
+        port=9985, served_name="example", probe=probe
+    )
+    assert result["status"] == "pass"
+    probe["expected_substring"] = "41"
+    with pytest.raises(RuntimeError, match="missing expected substring"):
+        ppu_recipe_runner._send_chat_probe(
+            port=9985, served_name="example", probe=probe
+        )
+
+
+def test_810e_recipe_admission_and_golden_identity() -> None:
+    from tests.e2e.models._accuracy_gate import read_golden
+
+    fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity", hardware=None)[
+        "include"
+    ]
+    pr_810e = {row["key"] for row in fast if row["hardware"] == "zhenwu_810e"}
+    pr_core = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", hardware="zhenwu_810e", pr_default=True
+    )["include"]
+    core_keys = {row["key"] for row in pr_core}
+    assert core_keys == {
+        "deepseek-v4-flash-810e",
+        "deepseek-v4.1-flash-810e",
+        "minimax-m3-810e",
+        "qwen3.8-27b-810e",
+    }
+    assert len(pr_810e - core_keys) == 5
+    nightly = ppu_e2e_select.build_recipe_matrix(
+        "", "model_sanity", hardware="zhenwu_810e"
+    )["include"]
+    assert {row["key"] for row in nightly} == pr_810e - {"deepseek-v4.1-flash-810e"}
+    assert len(nightly) == 8
+    for row in nightly:
+        golden_path = (
+            ROOT
+            / "tests/e2e/models/_golden"
+            / f"accuracy_{row['golden_model_key']}_810e.json"
+        )
+        golden = read_golden(golden_path)
+        assert golden["chip"] == "810e"
+        assert golden["dataset"]["num_expected"] == 1319
+        assert golden["serving"]["config_digest"] == row["config_digest"]
+        ppu_recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
+
+    changed = ppu_e2e_select.build_recipe_matrix(
+        "",
+        "fast_sanity",
+        hardware=None,
+        changed_files=["tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml"],
+    )["include"]
+    assert {row["key"] for row in changed} == {"kimi-k2.6", "kimi-k2.6-810e"}
+
+
+@pytest.mark.parametrize(
+    "hardware,tier,cache_hit,expected_map",
+    [
+        ("zhenwu_810e", "fast_sanity", False, True),
+        ("zhenwu_810e", "model_sanity", False, True),
+        ("zhenwu_810e", "model_sanity", True, False),
+        ("zhenwu_m890", "fast_sanity", False, False),
+        ("zhenwu_810e", "light_perf", False, False),
+    ],
+)
+def test_810e_offline_assets_map(
+    tmp_path, monkeypatch, hardware, tier, cache_hit, expected_map
+):
+    class LocalEntryNotFoundError(Exception):
+        pass
+
+    def snapshot_download(*, repo_id, local_files_only):
+        assert repo_id == model and local_files_only
+        if not cache_hit:
+            raise LocalEntryNotFoundError
+
+    catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
+    model = "Qwen/Qwen3.8-Flash-Next"
+    entry = json.loads(catalog.read_text())[model]
+    checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    output = tmp_path / "assets.json"
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=snapshot_download),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError),
+    )
+    monkeypatch.setattr(sys, "argv", ["-", model, tier, str(catalog), str(output)])
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_cache"))
+    monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
+    script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()
+    cache_phase = script.split("record_phase model_cache_check", 1)[1]
+    code = cache_phase.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    if cache_hit or expected_map:
+        exec(code, {})
+    else:
+        with pytest.raises(LocalEntryNotFoundError):
+            exec(code, {})
+    if expected_map:
+        assert json.loads(output.read_text()) == {
+            entry["asset"]: str(checkpoint.resolve())
+        }
+    else:
+        assert not output.exists()
+
+
+def test_dual_board_selector_applies_per_board_device_budget(monkeypatch):
+    monkeypatch.setitem(
+        ppu_e2e_select.SINGLE_NODE_MAX_DEVICES_BY_HARDWARE, "zhenwu_810e", 1
+    )
+    rows = ppu_e2e_select.build_recipe_matrix("", "fast_sanity", hardware=None)[
+        "include"
+    ]
+    assert {row["key"] for row in rows if row["hardware"] == "zhenwu_810e"} == {
+        "qwen3.8-27b-810e"
+    }
+    assert any(
+        row["hardware"] == "zhenwu_m890" and row["ppu_count"] == 8 for row in rows
+    )
 
 
 def test_qwen_fast_sanity_is_selected_at_tp2() -> None:
@@ -3564,7 +3710,7 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 
     # Positive control: selecting with hardware='zhenwu_810e' returns the 810E policy
     selected_810e = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", hardware="zhenwu_810e"
+        "glm-5.3-810e", "fast_sanity", hardware="zhenwu_810e"
     )["include"]
     assert [item["key"] for item in selected_810e] == ["glm-5.3-810e"]
     assert selected_810e[0]["ppu_count"] == 16
@@ -3595,6 +3741,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("default", "prefill", "zhenwu_810e"),
         ("tp1", None, "zhenwu_m890"),
     ]
     no_override_bf16 = copy.deepcopy(qwen_doc)
@@ -3715,6 +3862,7 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
         )
 
     pinned_only = copy.deepcopy(qwen_doc)
+    pinned_only.pop("presets")
     pinned_only["variants"]["default"]["hardware"] = "zhenwu_m890"
     pinned_path = tmp_path / "tests/ppu/recipes/Qwen/Qwen3-8B-Pinned.yaml"
     pinned_path.write_text(yaml.safe_dump(pinned_only), encoding="utf-8")
@@ -8493,7 +8641,7 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
             yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
         )
         report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
-        assert report["checked_combinations"] == 2
+        assert report["checked_combinations"] == 3
 
 
 def test_diff_reports_historical_base_noop_long_context_deletions(
