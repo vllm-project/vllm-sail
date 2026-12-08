@@ -11530,6 +11530,59 @@ def test_run_sdk_cpu_fast_check_companion_shim_handles_absent_torchvision_and_pr
         }
 
 
+@pytest.mark.parametrize("triton_importable", [False, True])
+def test_run_sdk_cpu_fast_check_triton_shim_enables_has_triton_only_when_triton_importable(
+    tmp_path: Path, triton_importable: bool
+) -> None:
+    """Triton shim keeps HAS_TRITON enabled on CPU SDK pods only when Triton imports."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    triton_utils_dir = fake_site / "vllm" / "triton_utils"
+    triton_utils_dir.mkdir(parents=True)
+    (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+    (triton_utils_dir / "__init__.py").write_text("", encoding="utf-8")
+    (triton_utils_dir / "importing.py").write_text(
+        "HAS_TRITON = False\n", encoding="utf-8"
+    )
+    if triton_importable:
+        for rel, content in (
+            ("triton/__init__.py", ""),
+            ("triton/language/__init__.py", ""),
+            ("triton/language/core.py", "_aggregate = object()\n"),
+            ("triton/language/extra/__init__.py", ""),
+            ("triton/language/extra/libdevice.py", ""),
+            ("triton/experimental/__init__.py", ""),
+            ("triton/experimental/gluon/__init__.py", ""),
+            ("triton/experimental/gluon/language.py", ""),
+        ):
+            target = fake_site / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+    check_code = (
+        "import json\n"
+        "from vllm.triton_utils import importing\n"
+        "print(json.dumps({'has_triton': importing.HAS_TRITON}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(proc.stdout) == {"has_triton": triton_importable}
+
+
 def _install_fake_dist(site, name, version, module, source=""):
     normalized = name.replace("-", "_")
     for old in site.glob(f"{normalized}-*.dist-info"):

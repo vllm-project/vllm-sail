@@ -6413,6 +6413,7 @@ from enum import Enum
 from types import SimpleNamespace
 
 _TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml"})
+_TRITON_IMPORTING_TARGET = "vllm.triton_utils.importing"
 _COMPANION_TOP_LEVEL = frozenset({"torchvision", "torchaudio"})
 _TORCHVISION_TRANSFORMS_MODULES = frozenset({
     "torchvision.transforms",
@@ -6482,12 +6483,38 @@ class _NvmlStubLoader(importlib.abc.Loader):
                 pass
 
 
+class _TritonImportingStubLoader(importlib.abc.Loader):
+    def __init__(self, orig_loader):
+        self._orig_loader = orig_loader
+
+    def create_module(self, spec):
+        create = getattr(self._orig_loader, "create_module", None)
+        return create(spec) if create is not None else None
+
+    def exec_module(self, module):
+        self._orig_loader.exec_module(module)
+        if not getattr(module, "HAS_TRITON", False):
+            try:
+                import triton  # noqa: F401
+                import triton.language  # noqa: F401
+                import triton.language.extra.libdevice  # noqa: F401
+                from triton.experimental import gluon  # noqa: F401
+                from triton.experimental.gluon import language as _gl  # noqa: F401
+                from triton.language.core import _aggregate  # noqa: F401
+            except Exception:
+                pass
+            else:
+                module.HAS_TRITON = True
+
+
 class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
     def __init__(self):
         self._active = set()
 
     def find_spec(self, fullname, path, target=None):
-        if fullname not in _TARGETS or fullname in self._active:
+        if fullname in self._active or (
+            fullname not in _TARGETS and fullname != _TRITON_IMPORTING_TARGET
+        ):
             return None
         self._active.add(fullname)
         try:
@@ -6499,7 +6526,12 @@ class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
                     continue
                 spec = find_spec(fullname, path, target)
                 if spec is not None and spec.loader is not None:
-                    spec.loader = _NvmlStubLoader(spec.loader)
+                    loader_cls = (
+                        _TritonImportingStubLoader
+                        if fullname == _TRITON_IMPORTING_TARGET
+                        else _NvmlStubLoader
+                    )
+                    spec.loader = loader_cls(spec.loader)
                     return spec
             return None
         finally:
