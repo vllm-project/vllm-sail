@@ -88,9 +88,6 @@ def test_ppu_jobs_use_hosted_build_and_self_hosted_runtime_runners():
         workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"]
         == "ubuntu-latest"
     )
-    assert (
-        workflow("_ppu-ops-tests.yaml")["jobs"]["ops-tests"]["runs-on"] == "8-ppu-m890p"
-    )
     for filename, job_id in (
         ("_ppu-pin-ut.yaml", "pin-unit-tests"),
         ("_ppu-model-tests.yaml", "e2e"),
@@ -253,12 +250,8 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "_ppu-build.yaml",
         "_ppu-pin-ut.yaml",
         "_ppu-model-tests.yaml",
-        "_ppu-kernel-perf.yaml",
         "_ppu-upstream-reuse.yaml",
-        "ppu-ops-tests.yaml",
         "ppu-debug.yaml",
-        "kernel-perf-label.yaml",
-        "perf-regression.yaml",
     ],
 )
 def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name):
@@ -278,7 +271,6 @@ def test_untrusted_workflows_have_no_write_permissions_or_inherited_secrets(name
         ("_ppu-build.yaml", ["build"]),
         ("_ppu-pin-ut.yaml", ["pin-unit-tests"]),
         ("_ppu-model-tests.yaml", ["prepare", "e2e"]),
-        ("_ppu-kernel-perf.yaml", ["kernel-perf"]),
         ("_ppu-upstream-reuse.yaml", ["upstream-reuse"]),
     ],
 )
@@ -329,7 +321,6 @@ def test_every_pr_checkout_verifies_the_requested_sha_before_execution(name, job
         ("_ppu-pin-ut.yaml", "pin-unit-tests"),
         ("_ppu-model-tests.yaml", "prepare"),
         ("_ppu-model-tests.yaml", "e2e"),
-        ("_ppu-kernel-perf.yaml", "kernel-perf"),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
     ],
 )
@@ -511,7 +502,6 @@ def test_pr_pipeline_structure():
                 }
             )
         assert job["with"] == expected_with
-    # kernel-perf is no longer in the gate; it lives in kernel-perf-label.yaml
     assert "kernel-perf" not in jobs
 
 
@@ -637,64 +627,6 @@ def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
     assert result.returncode == returncode, result.stderr
 
 
-def test_ops_manual_entry_structure():
-    config = workflow("ppu-ops-tests.yaml")
-    assert config["name"] == "PPU ops tests (manual)"
-    assert set(config[True]) == {"workflow_dispatch"}
-    assert config[True]["workflow_dispatch"]["inputs"] == {
-        "build_image": {
-            "description": "Digest-pinned SDK image; CI installs the checksum-pinned SAIL Torch",
-            "required": False,
-            "default": BUILD_IMAGE,
-            "type": "string",
-        },
-        "ops_image": {
-            "description": "Digest-pinned operator runtime image (required; value is not stored in the repository)",
-            "required": True,
-            "type": "string",
-        },
-        "ops_test_scope": {
-            "description": "Initial manual runs always use full; auto remains disabled until qualification",
-            "default": "full",
-            "type": "choice",
-            "options": ["auto", "full"],
-        },
-        "vllm_ref": {
-            "description": "vLLM ref (blank uses .github/vllm-main-verified.commit)",
-            "required": False,
-            "default": "",
-            "type": "string",
-        },
-        "pytorch_sail_arch": {
-            "description": "Semicolon-separated HG architectures",
-            "required": True,
-            "default": "ppu_15;ppu_10",
-            "type": "string",
-        },
-    }
-    assert config["concurrency"] == {
-        "group": "ppu-ops-tests-${{ github.ref }}",
-        "cancel-in-progress": True,
-    }
-    jobs = config["jobs"]
-    assert set(jobs) == {
-        "detect-ops-changes",
-        "ops-build",
-        "select-ops-tests",
-        "ops-tests",
-    }
-    assert "if" not in jobs["detect-ops-changes"]
-    assert jobs["ops-build"]["needs"] == "detect-ops-changes"
-    assert "if" not in jobs["ops-build"]
-    assert jobs["select-ops-tests"]["needs"] == ["detect-ops-changes", "ops-build"]
-    assert "if" not in jobs["select-ops-tests"]
-    assert jobs["ops-tests"]["needs"] == ["detect-ops-changes", "select-ops-tests"]
-    assert (
-        jobs["ops-tests"]["if"] == "needs.select-ops-tests.outputs.has_tests == 'true'"
-    )
-    assert jobs["ops-tests"]["uses"] == "./.github/workflows/_ppu-ops-tests.yaml"
-
-
 @pytest.mark.parametrize(
     "filename", ["ppu-accuracy-nightly.yaml", "ppu-pr-nightly.yaml", "ppu-debug.yaml"]
 )
@@ -725,7 +657,6 @@ def test_debug_structure():
         "both",
         "pin-ut",
         "model-tests",
-        "kernel-perf",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
@@ -742,11 +673,6 @@ def test_debug_structure():
             "inputs.target == 'both' || inputs.target == 'model-tests'",
             "_ppu-model-tests.yaml",
             {"models": "${{ inputs.models }}"},
-        ),
-        "kernel-perf": (
-            "inputs.target == 'both' || inputs.target == 'kernel-perf'",
-            "_ppu-kernel-perf.yaml",
-            {},
         ),
     }
     assert set(jobs) == set(expected_jobs)
@@ -895,8 +821,6 @@ def test_pr_pipeline_is_the_only_ppu_pull_request_route():
         triggers = workflow(path.name)[True]
         if path.name == "ppu-build-and-test.yaml":
             assert set(triggers) == {"workflow_call", "pull_request"}
-        elif path.name == "kernel-perf-label.yaml":
-            assert set(triggers) == {"pull_request"}
         elif path.name.startswith(("_ppu-", "ppu-")):
             assert "pull_request" not in triggers, path.name
 
@@ -1137,10 +1061,9 @@ def test_preview_jobs_skip_without_an_active_ci_preview_label(labels, draft):
 @pytest.mark.parametrize(
     "target,expected",
     [
-        ("both", (True, True, True)),
-        ("pin-ut", (True, False, False)),
-        ("model-tests", (False, True, False)),
-        ("kernel-perf", (False, False, True)),
+        ("both", (True, True)),
+        ("pin-ut", (True, False)),
+        ("model-tests", (False, True)),
     ],
 )
 def test_debug_targets_select_requested_consumers(target, expected):
@@ -1149,7 +1072,7 @@ def test_debug_targets_select_requested_consumers(target, expected):
     assert (
         tuple(
             bool(expression(jobs[job_id]["if"], context))
-            for job_id in ("pin-unit-tests", "model-tests", "kernel-perf")
+            for job_id in ("pin-unit-tests", "model-tests")
         )
         == expected
     )
@@ -1195,19 +1118,13 @@ def test_pr_wheel_verification_runs_inside_the_runtime_container():
 
 
 def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
-    for name, job_id in (
-        ("_ppu-build.yaml", "build"),
-        ("ppu-ops-tests.yaml", "ops-build"),
-    ):
-        uploads = {
-            step["with"]["name"]: step["with"]
-            for step in workflow(name)["jobs"][job_id]["steps"]
-            if step.get("uses") == "actions/upload-artifact@v4"
-        }
-        assert uploads["ppu-wheels-${{ github.run_id }}"]["overwrite"] is True
-        assert (
-            uploads["ppu-build-diagnostics-${{ github.run_id }}"]["overwrite"] is True
-        )
+    uploads = {
+        step["with"]["name"]: step["with"]
+        for step in workflow("_ppu-build.yaml")["jobs"]["build"]["steps"]
+        if step.get("uses") == "actions/upload-artifact@v4"
+    }
+    assert uploads["ppu-wheels-${{ github.run_id }}"]["overwrite"] is True
+    assert uploads["ppu-build-diagnostics-${{ github.run_id }}"]["overwrite"] is True
     pin = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
     upload = next(
         step
@@ -1281,36 +1198,6 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
     assert coverage["with"]["override_branch"] == (
         "${{ inputs.pr_head_ref || github.ref_name }}"
     )
-
-
-def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attempt():
-    build = workflow("ppu-ops-tests.yaml")["jobs"]
-    producer = next(
-        step["with"]["name"]
-        for step in build["ops-build"]["steps"]
-        if step.get("uses") == "actions/upload-artifact@v4"
-        and step["with"]["name"].startswith("ppu-build-diagnostics-")
-    )
-    uploaded = producer.replace("${{ github.run_id }}", "100").replace(
-        "${{ github.run_attempt }}", "1"
-    )
-    consumers = [
-        build["select-ops-tests"],
-        *workflow("_ppu-ops-tests.yaml")["jobs"].values(),
-    ]
-    for job in consumers:
-        name = next(
-            step["with"]["name"]
-            for step in job["steps"]
-            if step.get("uses") == "actions/download-artifact@v4"
-            and step["with"].get("name", "").startswith("ppu-build-diagnostics-")
-        )
-        downloaded = (
-            name.replace("${{ github.run_id }}", "100")
-            .replace("${{ inputs.build_run_id }}", "100")
-            .replace("${{ github.run_attempt }}", "2")
-        )
-        assert downloaded == uploaded
 
 
 @pytest.mark.parametrize(
@@ -3643,7 +3530,7 @@ def test_nightly_public_summary_drops_missing_and_unsafe_metrics(
     )
 
 
-def test_runtime_workflows_use_the_checked_in_docker_wrapper():
+def test_runtime_workflows_use_the_checked_in_k8s_entrypoint():
     pin = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
     model = workflow("_ppu-model-tests.yaml")["jobs"]["e2e"]
     pin_step = next(
@@ -3675,28 +3562,6 @@ def test_runtime_workflows_use_the_checked_in_docker_wrapper():
     assert "ppu-scheduler-action" not in (WORKFLOWS / "_ppu-pin-ut.yaml").read_text()
     assert (
         "ppu-scheduler-action" not in (WORKFLOWS / "_ppu-model-tests.yaml").read_text()
-    )
-    kperf = workflow("_ppu-kernel-perf.yaml")["jobs"]["kernel-perf"]
-    kperf_step = next(
-        step
-        for step in kperf["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
-    )
-    assert (
-        kperf_step["run"]
-        == 'bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" kernel-perf'
-    )
-    assert kperf_step["env"]["PPU_CI_DEVICE_COUNT"] == "8"
-    assert kperf_step["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-    assert kperf_step["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == (
-        "${{ inputs.wheel_source_sha }}"
-    )
-    assert kperf_step["env"]["SUITE"] == "kernel"
-    assert (
-        kperf_step["env"]["PPU_CI_SOURCE_DIR"] == "${{ steps.runtime.outputs.source }}"
-    )
-    assert (
-        "ppu-scheduler-action" not in (WORKFLOWS / "_ppu-kernel-perf.yaml").read_text()
     )
 
 
@@ -4063,282 +3928,10 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         assert identity["810e"] == "skipped: runner unavailable"
 
 
-# --- kernel-perf label workflow ------------------------------------------------
-
-
-def test_kernel_perf_label_workflow_triggers_only_on_correct_label():
-    config = workflow("kernel-perf-label.yaml")
-    assert config["name"] == "Kernel Perf Gate"
-    assert set(config[True]) == {"pull_request"}
-    pr = config[True]["pull_request"]
-    assert set(pr["types"]) == {"labeled", "synchronize", "reopened"}
-    assert pr["branches"] == ["main"]
-
-    # Top-level permissions include actions:read for artifact access
-    assert config["permissions"] == {"contents": "read", "actions": "read"}
-    assert config["cache-mode"] == "none"
-
-    # The build job carries the label / draft / action guard
-    assert set(config["jobs"]) == {"build", "kernel-perf"}
-    build = config["jobs"]["build"]
-    guard = build["if"]
-
-    # Build calls the reusable _ppu-build.yaml with the PR head SHA
-    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
-    assert build["with"] == {
-        "pr_head_sha": "${{ github.event.pull_request.head.sha }}",
-    }
-
-    # kernel-perf calls _ppu-kernel-perf.yaml with run_id (same workflow)
-    kp = config["jobs"]["kernel-perf"]
-    assert kp["needs"] == "build"
-    assert kp["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
-    assert kp["with"] == {
-        "pr_mode": True,
-        "pr_head_sha": "${{ github.event.pull_request.head.sha }}",
-        "build_run_id": "${{ github.run_id }}",
-        "wheel_source_sha": "${{ github.event.pull_request.head.sha }}",
-    }
-
-    # labeled event for a *different* label must NOT trigger
-    ctx_other_label = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf", "ready"],
-        "github.event.action": "labeled",
-        "github.event.label.name": "ready",
-    }
-    assert not expression(guard, ctx_other_label)
-
-    # labeled event for kernel-perf label triggers
-    ctx_kp_label = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "labeled",
-        "github.event.label.name": "kernel-perf",
-    }
-    assert expression(guard, ctx_kp_label)
-
-    # synchronize with label present triggers
-    ctx_sync = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "synchronize",
-        "github.event.label.name": None,
-    }
-    assert expression(guard, ctx_sync)
-
-    # reopened with label present triggers
-    ctx_reopen = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "reopened",
-        "github.event.label.name": None,
-    }
-    assert expression(guard, ctx_reopen)
-
-    # draft PRs do NOT trigger
-    ctx_draft = {
-        "github.event.pull_request.draft": True,
-        "github.event.pull_request.labels.*.name": ["kernel-perf"],
-        "github.event.action": "labeled",
-        "github.event.label.name": "kernel-perf",
-    }
-    assert not expression(guard, ctx_draft)
-
-    # synchronize without label does NOT trigger
-    ctx_no_label = {
-        "github.event.pull_request.draft": False,
-        "github.event.pull_request.labels.*.name": [],
-        "github.event.action": "synchronize",
-        "github.event.label.name": None,
-    }
-    assert not expression(guard, ctx_no_label)
-
-
-def test_kernel_perf_label_is_independent_of_ci_gate():
-    """kernel-perf-label.yaml is not referenced by ppu-build-and-test gate."""
-    gate = workflow("ppu-build-and-test.yaml")
-    assert "kernel-perf" not in gate["jobs"]
-    gate_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text()
-    assert "kernel-perf-label" not in gate_text
-    assert "_ppu-kernel-perf.yaml" not in gate_text
-
-
-# --- perf-regression schedule --------------------------------------------------
-
-
-def test_perf_regression_is_weekly_and_has_no_update_baseline():
-    config = workflow("perf-regression.yaml")
-    assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
-    assert "workflow_dispatch" in config[True]
-    dispatch_inputs = (config[True]["workflow_dispatch"] or {}).get("inputs") or {}
-    assert "update_baseline" not in dispatch_inputs
-    assert config["concurrency"] == {
-        "group": "perf-regression-${{ github.ref }}",
-        "cancel-in-progress": True,
-    }
-    perf_text = (WORKFLOWS / "perf-regression.yaml").read_text()
-    assert "UPDATE_BASELINE" not in perf_text
-    assert "update-baseline" not in perf_text.lower().replace("update_baseline", "")
-    for legacy_token in (
-        "k8s-runner-group-cpu-thead",
-        "ppu-scheduler-action",
-    ):
-        assert legacy_token not in perf_text, legacy_token
-    assert set(config["jobs"]["perf"]) == {
-        "name",
-        "needs",
-        "uses",
-        "permissions",
-        "with",
-    }
-
-
 def test_perf_regression_script_has_no_update_baseline():
     text = (ROOT / "scripts" / "ci" / "perf_regression.sh").read_text()
     assert "UPDATE_BASELINE" not in text
     assert "--update-baseline" not in text
-
-
-def test_kernel_perf_workflow_reclaims_owned_containers_on_cancel_or_timeout(tmp_path):
-    kp = workflow("_ppu-kernel-perf.yaml")["jobs"]["kernel-perf"]
-    runtime_step = next(s for s in kp["steps"] if s.get("id") == "runtime")
-    reclaim_step = next(s for s in kp["steps"] if s.get("id") == "reclaim")
-    assert reclaim_step["if"] == "always() && steps.runtime.outcome == 'success'"
-    upload_idx = next(
-        i
-        for i, s in enumerate(kp["steps"])
-        if s.get("uses", "").startswith("actions/upload-artifact")
-    )
-    assert kp["steps"].index(reclaim_step) < upload_idx
-
-    ws = tmp_path / "ws"
-    runner_temp = tmp_path / "runner_temp"
-    bin_dir = tmp_path / "bin"
-    for d in (ws, runner_temp, bin_dir):
-        d.mkdir()
-    gha_out = tmp_path / "gha_out"
-    gha_env = tmp_path / "gha_env"
-    gha_out.write_text("", encoding="utf-8")
-    gha_env.write_text("", encoding="utf-8")
-
-    base_env = {
-        **os.environ,
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "RUNNER_TEMP": str(runner_temp),
-        "GITHUB_WORKSPACE": str(ws),
-        "GITHUB_OUTPUT": str(gha_out),
-        "GITHUB_ENV": str(gha_env),
-        "GITHUB_RUN_ID": "555",
-        "GITHUB_RUN_ATTEMPT": "2",
-    }
-    subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", runtime_step["run"]],
-        env=base_env,
-        check=True,
-    )
-    outputs = dict(
-        line.split("=", 1)
-        for line in gha_out.read_text(encoding="utf-8").splitlines()
-        if "=" in line
-    )
-    env_exports = dict(
-        line.split("=", 1)
-        for line in gha_env.read_text(encoding="utf-8").splitlines()
-        if "=" in line
-    )
-    assert env_exports["PPU_CI_OWNED_CONTAINERS_FILE"] == outputs["owned_containers"]
-
-    # Simulate container created before step was killed without running subshell EXIT trap,
-    # alongside a sibling job container in the same ppu-debug run (555, attempt 2, mode=pin-ut)
-    # and a foreign run container (999, attempt 1).
-    owned_cid = "deadbeef1234" * 5 + "abcd"
-    sibling_cid = "112233445566" * 5 + "7788"
-    foreign_cid = "cafebabe5678" * 5 + "ef01"
-    Path(outputs["owned_containers"]).write_text(
-        f"vllm-sail-555-2-kernel-perf\n{owned_cid}\nvllm-sail-555-2-pin-ut\n{sibling_cid}\nvllm-sail-999-1-kernel-perf\n",
-        encoding="utf-8",
-    )
-    (Path(outputs["artifacts"]) / "container-id.txt").write_text(
-        f"{owned_cid}\n", encoding="utf-8"
-    )
-    docker_log = tmp_path / "docker.log"
-    fake_docker = bin_dir / "docker"
-    fake_docker.write_text(
-        f"""#!/usr/bin/env bash
-printf '%s\\n' "$*" >> "{docker_log}"
-case "$1" in
-  ps)
-    if [[ "$*" == *"io.vllm-sail.run-id=555"* && "$*" == *"io.vllm-sail.mode=kernel-perf"* ]]; then
-      echo "{owned_cid}"
-    elif [[ "$*" == *"io.vllm-sail.run-id=555"* ]]; then
-      printf '%s\\n%s\\n' "{owned_cid}" "{sibling_cid}"
-    elif [[ "$*" == *"name=^/vllm-sail-555-2-kernel-perf$"* ]]; then
-      echo "vllm-sail-555-2-kernel-perf"
-    elif [[ "$*" == *"name=^/vllm-sail-555-2-"* ]]; then
-      printf '%s\\n%s\\n' "vllm-sail-555-2-kernel-perf" "vllm-sail-555-2-pin-ut"
-    fi
-    exit 0
-    ;;
-  stop)
-    exit 0
-    ;;
-  rm)
-    if [[ "${{FAIL_RM:-0}}" == "1" ]]; then
-      echo "Error: cannot remove" >&2
-      exit 1
-    fi
-    exit 0
-    ;;
-  inspect)
-    target="${{@: -1}}"
-    if [[ "$target" == "{foreign_cid}" ]]; then
-      echo "999:1:kernel-perf:/vllm-sail-999-1-kernel-perf"
-      exit 0
-    fi
-    if [[ "$target" == "{sibling_cid}" ]]; then
-      echo "555:2:pin-ut:/vllm-sail-555-2-pin-ut"
-      exit 0
-    fi
-    echo "555:2:kernel-perf:/vllm-sail-555-2-kernel-perf"
-    exit 0
-    ;;
-esac
-exit 0
-""",
-        encoding="utf-8",
-    )
-    fake_docker.chmod(0o755)
-
-    reclaim_env = {
-        **base_env,
-        "ARTIFACT_DIR": outputs["artifacts"],
-        "OWNED_CONTAINERS_FILE": outputs["owned_containers"],
-    }
-    subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", reclaim_step["run"]],
-        env=reclaim_env,
-        check=True,
-    )
-    calls = docker_log.read_text(encoding="utf-8")
-    assert f"stop --time=2 {owned_cid}" in calls
-    assert f"rm --force {owned_cid}" in calls
-    assert "rm --force vllm-sail-555-2-kernel-perf" in calls
-    assert "555-2-pin-ut" not in calls
-    assert f"stop --time=2 {sibling_cid}" not in calls
-    assert f"rm --force {sibling_cid}" not in calls
-    assert "999-1" not in calls
-    assert not Path(outputs["owned_containers"]).exists()
-
-    # If an owned container still exists after rm fails, reclaim must fail closed.
-    Path(outputs["owned_containers"]).write_text(f"{owned_cid}\n", encoding="utf-8")
-    failed = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", reclaim_step["run"]],
-        env={**reclaim_env, "FAIL_RM": "1"},
-        capture_output=True,
-        text=True,
-    )
-    assert failed.returncode == 1
 
 
 def test_perf_regression_avoids_source_shadowing():
@@ -4370,20 +3963,6 @@ def test_perf_regression_avoids_source_shadowing():
     # TEST_PATH is relative (no ROOT_DIR prefix) since CWD is the run dir.
     assert '"${ROOT_DIR}/${TEST_PATH}"' not in text
     assert '"${TEST_PATH}"' in text
-
-
-# --- debug workflow still includes kernel-perf ---------------------------------
-
-
-def test_debug_workflow_retains_kernel_perf_target():
-    config = workflow("ppu-debug.yaml")
-    assert "kernel-perf" in config["jobs"]
-    kp = config["jobs"]["kernel-perf"]
-    assert kp["uses"] == "./.github/workflows/_ppu-kernel-perf.yaml"
-    assert (
-        "kernel-perf"
-        in config[True]["workflow_dispatch"]["inputs"]["target"]["options"]
-    )
 
 
 @pytest.mark.parametrize(
@@ -4913,7 +4492,6 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
                 )
 
     expected = {
-        ("_ppu-kernel-perf.yaml", "kernel-perf"): ("runtime", ("source_rel",)),
         ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel", "trusted_rel")),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
             "runtime",
@@ -4941,7 +4519,10 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
     }
     custom_cleanup = {
-        ("upstream-canary.yaml", "ppu-probe-smoke"): ("runtime", ("source_rel",)),
+        ("upstream-canary.yaml", "ppu-probe-smoke"): (
+            "runtime",
+            ("source_rel", "trusted_rel"),
+        ),
     }
     assert discovered == {**expected, **custom_cleanup}
 
@@ -4961,12 +4542,11 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
     canary_cleanup = canary_job["steps"][-1]
     assert canary_cleanup["name"] == "Remove temporary runner directories"
     assert canary_cleanup["if"] == "always()"
-    assert (
-        canary_cleanup.get("env", {}).get("SOURCE_DIR")
-        == "${{ steps.runtime.outputs.source }}"
-    )
-    assert '"${SOURCE_DIR:-}"' in canary_cleanup["run"]
-    assert 'rm -rf "${cleanup_dirs[@]}"' in canary_cleanup["run"]
+    for rel in ("source", "trusted", "wheels", "upstream", "cursor"):
+        assert (
+            canary_cleanup["env"][f"{rel.upper()}_REL"]
+            == f"${{{{ steps.runtime.outputs.{rel}_rel }}}}"
+        )
 
 
 def test_isolated_checkout_cleanup_step_removes_only_owned_ppu_dirs(tmp_path):
@@ -5685,21 +5265,26 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             )
             assert "PPU_CI_SOURCE_DIR" not in publish_step["env"]
 
-    non_pr_device_jobs = [
-        ("_ppu-kernel-perf.yaml", "kernel-perf"),
-        ("_ppu-ops-tests.yaml", "ops-tests"),
-    ]
-    for filename, job_id in non_pr_device_jobs:
-        assert workflow(filename)["jobs"][job_id]["runs-on"] == "8-ppu-m890p"
+
+def test_no_bare_metal_workflow_or_scheduler_remains():
+    for path in WORKFLOWS.glob("*.y*ml"):
+        text = path.read_text()
+        assert "8-ppu-m890p" not in text, path.name
+        assert "ppu-scheduler-action" not in text, path.name
+    labels = yaml.safe_load((WORKFLOWS.parent / "actionlint.yaml").read_text())[
+        "self-hosted-runner"
+    ]["labels"]
+    assert "sail-cluster" in labels
+    assert "8-ppu-m890p" not in labels
 
 
 @pytest.mark.parametrize(
-    "wf_file,job_id,cluster_id,valid_files,missing_req_files",
+    "wf_file,job_id,collect_id,valid_files,missing_req_files",
     [
         (
             "_ppu-upstream-reuse.yaml",
             "upstream-reuse",
-            "cluster",
+            "Collect and validate K8s pod artifacts",
             {
                 "reuse/runtime-identity.json": b"{}\n",
                 "reuse/pytest.log": b"1 passed\n",
@@ -5712,7 +5297,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         (
             "_ppu-pin-ut.yaml",
             "pin-unit-tests",
-            "cluster",
+            "collect",
             {
                 "pin-ut.xml": b"<testsuite/>\n",
                 "pin-ut.log": b"1 passed\n",
@@ -5725,27 +5310,37 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         (
             "_ppu-model-tests.yaml",
             "e2e",
-            "cluster",
+            "Collect and validate K8s pod artifacts",
             {
                 "serve.log": b"E2E SMOKE PASS\n",
             },
             {},
         ),
+        (
+            "upstream-canary.yaml",
+            "ppu-probe-smoke",
+            "collect",
+            {"results/summary.json": b"{}\n", "provenance.json": b"{}\n"},
+            {"results/summary.json": b"{}\n"},
+        ),
+        (
+            "upstream-canary.yaml",
+            "ppu-probe-smoke",
+            "collect-bisect",
+            {"bisect-result.json": b'{"bisect_status":"converged"}\n'},
+            {},
+        ),
     ],
 )
 def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outputs(
-    tmp_path, wf_file, job_id, cluster_id, valid_files, missing_req_files
+    tmp_path, wf_file, job_id, collect_id, valid_files, missing_req_files
 ):
     import base64
     import io
     import tarfile
 
     job = workflow(wf_file)["jobs"][job_id]
-    collect = next(
-        s
-        for s in job["steps"]
-        if s.get("name") == "Collect and validate K8s pod artifacts"
-    )
+    collect = next(s for s in job["steps"] if s.get("id", s["name"]) == collect_id)
     nonce = "fedcba9876543210fedcba9876543210"
 
     def _encode_tar(
@@ -5802,7 +5397,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         return res, art_dir
 
     # 1. Valid bundle restores 0600 regular files.
-    _, valid_lines = _encode_tar(valid_files)
+    raw, valid_lines = _encode_tar(valid_files)
     res_ok, art_ok = _run_case("valid", ["[worker-0] hello", *valid_lines])
     assert res_ok.returncode == 0, res_ok.stderr
     for rel_name, content in valid_files.items():
@@ -5810,6 +5405,8 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         assert p.is_file() and not p.is_symlink()
         assert p.read_bytes() == content
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    if collect_id == "collect-bisect":
+        assert list(art_ok.iterdir()) == [art_ok / "bisect-result.json"]
 
     # 2. Missing bundle fails closed on success, allowed on worker failure.
     res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")
@@ -5817,7 +5414,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     assert list(art_missing.iterdir()) == []
 
     res_fail_worker, _ = _run_case("missing_fail", ["[worker-0] boom"], "failure")
-    assert res_fail_worker.returncode == 0
+    assert (res_fail_worker.returncode == 0) == (collect_id != "collect-bisect")
 
     # 3. Truncated bundle (missing END line) fails even if worker outcome is failure.
     _, valid_for_trunc = _encode_tar(valid_files)
@@ -5877,6 +5474,11 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
 
     # 9. Chunk framing tamper / error marker fails closed with zero extracted artifacts.
     tamper_cases = {
+        "wrong_sha": [
+            valid_lines[0].replace(hashlib.sha256(raw).hexdigest(), "0" * 64),
+            *valid_lines[1:],
+        ],
+        "unexpected_member": _encode_tar({**valid_files, "private.json": b"{}"})[1],
         "wrong_seq": [
             inter_lines[0],
             inter_lines[1].replace(f" {nonce} 0 ", f" {nonce} 1 ", 1),

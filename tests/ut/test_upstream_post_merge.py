@@ -42,7 +42,7 @@ RELEASE_TAG = (REPO_ROOT / ".github" / "vllm-release-tag.commit").read_text().st
 
 
 @pytest.fixture
-def compat_mod(monkeypatch: pytest.MonkeyPatch):
+def compat_mod(monkeypatch: pytest.MonkeyPatch, caplog):
     if "vllm" not in sys.modules:
         vllm_pkg = types.ModuleType("vllm")
         vllm_pkg.__path__ = []
@@ -53,8 +53,21 @@ def compat_mod(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, "vllm.logger", logger_mod)
     monkeypatch.delitem(sys.modules, "vllm_sail.compat", raising=False)
     mod = importlib.import_module("vllm_sail.compat")
-    yield mod
-    sys.modules.pop("vllm_sail.compat", None)
+    # SAIL delegates to vLLM instead of propagating to the root logger.
+    mod.logger.addHandler(caplog.handler)
+    try:
+        yield mod
+    finally:
+        mod.logger.removeHandler(caplog.handler)
+        sys.modules.pop("vllm_sail.compat", None)
+
+
+def _shell_test_env(tmp_path):
+    # A versioned Python (e.g. Homebrew) need not install a `python` alias.
+    bindir = tmp_path / "python-bin"
+    bindir.mkdir()
+    (bindir / "python").symlink_to(sys.executable)
+    return {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
 
 
 def _load_script_module(name: str, rel_path: str):
@@ -272,8 +285,7 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
         'printf "NATIVE_REUSE=%s\\nSAIL_NATIVE_REUSE=%s\\nPREBUILT_EXT_DIR=%s\\n" "$NATIVE_REUSE" "$SAIL_NATIVE_REUSE" "$PREBUILT_EXT_DIR"\n',
         encoding="utf-8",
     )
-    reuse_env = dict(os.environ)
-    reuse_env["PATH"] = f"{Path(sys.executable).parent}:{reuse_env.get('PATH', '')}"
+    reuse_env = _shell_test_env(tmp_path)
     proc = subprocess.run(
         ["bash", str(harness)],
         env=reuse_env,
@@ -323,8 +335,7 @@ def test_gate3_anti_false_green_wheel_mismatch_fails_closed(
     _write_donor_wheels(wheels_dir, vllm_commit=VERIFIED_PIN)
     mismatched_expected = "c" * 40
 
-    base_env = dict(os.environ)
-    base_env["PATH"] = f"{Path(sys.executable).parent}:{base_env.get('PATH', '')}"
+    base_env = _shell_test_env(tmp_path)
     base_env.update(
         {
             "WHEELS_DIR": str(wheels_dir),
@@ -361,7 +372,8 @@ def test_gate3_anti_false_green_wheel_mismatch_fails_closed(
 def test_gate3_pin_ut_all_skipped_junit_fails_closed(tmp_path):
     """Verify the JUnit zero-executed-tests guard in ppu_pin_ut.sh exits non-zero."""
     pin_script = (REPO_ROOT / "scripts/ci/ppu_pin_ut.sh").read_text(encoding="utf-8")
-    snippet = pin_script[pin_script.index('python - "${UT_RESULTS_DIR}/pin-ut.xml"') :]
+    guard = pin_script[pin_script.index('python - "${UT_RESULTS_DIR}/pin-ut.xml"') :]
+    snippet = guard.split("\nPY\n", 1)[0] + "\nPY\n"
     xml_path = tmp_path / "pin-ut.xml"
     xml_path.write_text(
         '<?xml version="1.0" encoding="utf-8"?>'
@@ -375,10 +387,11 @@ def test_gate3_pin_ut_all_skipped_junit_fails_closed(tmp_path):
         f"{snippet}\n",
         encoding="utf-8",
     )
-    env = dict(os.environ)
-    env["PATH"] = f"{Path(sys.executable).parent}:{env.get('PATH', '')}"
     res = subprocess.run(
-        ["bash", str(guard_sh)], env=env, capture_output=True, text=True
+        ["bash", str(guard_sh)],
+        env=_shell_test_env(tmp_path),
+        capture_output=True,
+        text=True,
     )
     assert res.returncode != 0
     assert "PPU PIN UT UNVERIFIED: zero executed tests" in res.stderr
@@ -1149,7 +1162,50 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         assert "statuses" not in job.get("permissions", {})
 
     assert "pytorch@sha256:" in jobs["cpu-fast-check"]["container"]["image"]
-    assert jobs["ppu-probe-smoke"]["runs-on"] == "8-ppu-m890p"
+    job = jobs["ppu-probe-smoke"]
+    assert job["runs-on"] == "sail-cluster"
+    assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert job["timeout-minutes"] == 120
+    steps = {step["id"]: step for step in job["steps"] if "id" in step}
+    for key, mode, log, nonce in (
+        ("smoke", "recipe-sanity", "log_dir", "art_nonce"),
+        ("bisect", "ppu-probe-bisect", "bisect_log_dir", "bisect_art_nonce"),
+    ):
+        step = steps[key]
+        assert (
+            step["uses"]
+            == "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
+        )
+        assert (
+            step["with"]["command"].strip()
+            == f'bash "${{SOURCE_DIR}}/${{SAIL_K8S_TRUSTED_REL}}/scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}'
+        )
+        assert step["with"]["node_selector"] == "board-type=ZW-M890P"
+        assert step["with"]["nproc_per_node"] == 1
+        assert step["with"]["default_nas_mounts"] == "none"
+        assert step["with"]["image"] == "${{ steps.runtime-image.outputs.image }}"
+        assert step["with"]["log_dir"] == f"${{{{ steps.runtime.outputs.{log} }}}}"
+        assert (
+            step["env"]["SAIL_K8S_ART_NONCE"]
+            == f"${{{{ steps.runtime.outputs.{nonce} }}}}"
+        )
+    assert "steps.smoke.outcome == 'failure'" in steps["prepare-bisect"]["if"]
+    assert (
+        "steps.upstream.outputs.can_bisect == 'true'" in steps["prepare-bisect"]["if"]
+    )
+    assert (
+        steps["bisect"]["if"] == "always() && steps.prepare-bisect.outcome == 'success'"
+    )
+    assert all(
+        s not in wf_raw
+        for s in (
+            "rc-ops-select",
+            "rc-ops-tests",
+            "_ppu-ops-tests.yaml",
+            "ops_image",
+            "8-ppu-m890p",
+        )
+    )
     assert "!cancelled()" in jobs["ppu-probe-smoke"]["if"]
     assert jobs["ppu-probe-smoke"]["concurrency"] == {
         "group": "upstream-post-merge-ppu-slot",
@@ -1163,7 +1219,7 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
     assert jobs["build"]["with"]["diagnostics_mode"] == "public"
     assert jobs["build"]["with"]["resolve_native_donors"] is True
     assert "ppu-build-and-test.yaml" not in wf_raw
-    for rc_job in ("rc-pin-ut", "rc-fast-sanity", "rc-model-sanity", "rc-ops-tests"):
+    for rc_job in ("rc-pin-ut", "rc-fast-sanity", "rc-model-sanity"):
         assert "rc_qualify" in jobs[rc_job]["if"]
     route_run = next(s["run"] for s in jobs["route"]["steps"] if s.get("id") == "route")
     assert (
@@ -1184,47 +1240,46 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
     if shutil.which("dash"):
         shells.append("dash")
 
-    for wf_name in ("_ppu-build.yaml", "ppu-ops-tests.yaml"):
-        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / wf_name).read_text())[
-            "jobs"
-        ]
-        job = next(
-            j
-            for j in jobs.values()
-            if any(
-                "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
-                for s in j.get("steps", [])
-            )
+    jobs = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/_ppu-build.yaml").read_text()
+    )["jobs"]
+    job = next(
+        j
+        for j in jobs.values()
+        if any(
+            "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+            for s in j.get("steps", [])
         )
-        step = next(
-            s
-            for s in job["steps"]
-            if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+    )
+    step = next(
+        s
+        for s in job["steps"]
+        if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+    )
+    assert step.get("shell") == "bash"
+    snippet = step["run"].replace(
+        "bash scripts/ci/build_ppu_wheels.sh",
+        'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
+    )
+    for sh in shells:
+        proc = subprocess.run(
+            [sh, "-e", "-c", snippet],
+            cwd=REPO_ROOT,
+            env={**os.environ, "VLLM_REF": candidate},
+            text=True,
+            capture_output=True,
+            check=True,
         )
-        assert step.get("shell") == "bash"
-        snippet = step["run"].replace(
-            "bash scripts/ci/build_ppu_wheels.sh",
-            'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
+        assert proc.stdout == candidate
+        pin_proc = subprocess.run(
+            [sh, "-e", "-c", snippet],
+            cwd=REPO_ROOT,
+            env={**os.environ, "VLLM_REF": VERIFIED_PIN},
+            text=True,
+            capture_output=True,
+            check=True,
         )
-        for sh in shells:
-            proc = subprocess.run(
-                [sh, "-e", "-c", snippet],
-                cwd=REPO_ROOT,
-                env={**os.environ, "VLLM_REF": candidate},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            assert proc.stdout == candidate
-            pin_proc = subprocess.run(
-                [sh, "-e", "-c", snippet],
-                cwd=REPO_ROOT,
-                env={**os.environ, "VLLM_REF": VERIFIED_PIN},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            assert pin_proc.stdout == "unset"
+        assert pin_proc.stdout == "unset"
 
 
 def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_diff(
@@ -1972,7 +2027,7 @@ def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
     assert upload_public_diag["with"]["path"].strip() == "artifacts/build-manifest.txt"
 
     # 3. Counterexample 3: Both raw and sanitized build-manifest.txt are accepted by
-    #    ppu_ops_select.build_fingerprint (used by both rc-ops-select and ppu_ops_runner)!
+    #    ppu_ops_select.build_fingerprint (also used by ppu_ops_runner)!
     sail_sha = _sha(810)
     vllm_sha = _sha(811)
     img_digest = "7" * 64
@@ -5978,11 +6033,6 @@ def test_review_6057527910_partial_rerun_cursor_exact_sha_rc_ancestry_and_infra_
     assert "cpu_artifact_name" in wf["cpu-fast-check"]["outputs"]
     assert "has_ppu_artifact" in wf["ppu-probe-smoke"]["outputs"]
     assert "ppu_artifact_name" in wf["ppu-probe-smoke"]["outputs"]
-    assert "selection_artifact" in wf["rc-ops-select"]["outputs"]
-    assert (
-        wf["rc-ops-tests"]["with"]["selection_artifact"]
-        == "${{ needs.rc-ops-select.outputs.selection_artifact }}"
-    )
 
     pub_downloads = [
         s
@@ -8647,11 +8697,9 @@ exec {sys.executable} "$@"
     monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
     assert post_merge.DEFAULT_PPU_SMOKE_TIMEOUT_SEC >= 3900
 
-    ppu_step = next(
-        s["run"] for s in wf_jobs["ppu-probe-smoke"]["steps"] if s.get("id") == "smoke"
-    )
-    assert "--tags" in ppu_step
-    assert "ppu-bisect-probe" in ppu_step
+    ppu_steps = {s.get("id"): s for s in wf_jobs["ppu-probe-smoke"]["steps"]}
+    assert "--tags" in ppu_steps["prepare-bisect"]["run"]
+    assert "ppu-probe-bisect" in ppu_steps["bisect"]["with"]["command"]
 
     sail_stub = tmp_path / "sail-stub"
     (sail_stub / "scripts" / "ci").mkdir(parents=True)
@@ -8923,485 +8971,307 @@ with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") a
     assert not list(bisect_work.glob("art.*"))
 
 
-def test_ppu_probe_smoke_outer_cancellation_reclaims_only_owned_containers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Outer job cancellation reclaims run/attempt-owned containers without touching foreign ones."""
+@pytest.fixture(scope="module")
+def fetched_bisect_repo(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("upstream")
+    candidate = _make_mock_vllm_git_repo(repo)["good"]
+    # The pod receives a fetched git database, not a checked-out worktree.
+    for path in repo.iterdir():
+        if path.name != ".git":
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+    return repo, candidate
+
+
+@pytest.mark.parametrize(
+    "case,rc,status,stage",
+    [
+        ("pass", 0, "pass", "ppu_probe_smoke"),
+        ("smoke-fail", 1, "fail", "ppu_probe_smoke"),
+        ("build-fail", 1, "fail", "wheel_build"),
+        ("build-timeout", 2, "infra_error", "wheel_build"),
+        ("smoke-timeout", 2, "infra_error", "ppu_probe_smoke"),
+        ("smoke-sigterm", 143, "infra_error", "ppu_probe_smoke"),
+    ],
+)
+def test_ppu_bisect_probe_in_container(
+    tmp_path, monkeypatch, fetched_bisect_repo, case, rc, status, stage
+):
     import signal
-    import time
-    import zipfile
 
-    wf = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
-            encoding="utf-8"
+    from tests.ut.test_ppu_wheel_manifest import make_native_source, make_wheels
+
+    repo, candidate = fetched_bisect_repo
+    sail = make_native_source(
+        tmp_path / "staged-sail"
+    )  # no .git: use runner-verified SHA
+    ci = sail / "scripts/ci"
+    (sail / "tests/ppu/recipes").mkdir(parents=True)
+    (sail / "tests/ppu/recipes/probe.yaml").write_text("schema: 1\n")
+    shutil.copy2(REPO_ROOT / "scripts/ci/ppu_recipe.py", ci)
+    shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
+    donor = tmp_path / "donor"
+    donor.mkdir()
+    built = make_wheels(donor)
+    work = tmp_path / "bisect"
+    work.mkdir()
+    output = tmp_path / "probe-result.json"
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    # Refuse online/container tools. Stand in only for pip/venv and the GPU
+    # workload; run the actual checkout, manifest, process groups and finalizer.
+    for tool in ("docker", "curl", "rustup"):
+        exe = shim / tool
+        exe.write_text('#!/bin/sh\ntouch "$FORBIDDEN"\nexit 90\n')
+        exe.chmod(0o755)
+    (shim / "python3").write_text("""#!/bin/bash
+set -eu
+case "$1 $2" in
+  '-m venv') mkdir -p "$VIRTUAL_ENV/bin" ;;
+  '-m pip')
+    test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+    test "$PWD" = "$BUILD_WORK/src"
+    if [[ "$3" == wheel ]]; then
+      case "$CASE" in
+        build-timeout) wait-for-signal ;;
+        build-fail) exit 1 ;;
+      esac
+      cp "$BUILT" "$OUT_DIR/"
+    fi ;;
+  *) exit 91 ;;
+esac
+""")
+    (shim / "python3").chmod(0o755)
+    (ci / "ppu_e2e_recipe_sanity.sh").write_text("""set -eu
+test "$PPU_CI_SOURCE_ROOT" = "$SAIL"
+test "$EXPECTED_SAIL_COMMIT" = "$PPU_RECIPE_SOURCE_SHA"
+test "$EXPECTED_VLLM_COMMIT" = "$VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"
+test "$EXPECTED_SAIL_COMMIT" = "$PPU_CI_SOURCE_SHA"
+test "$REQUIRE_PR_ARTIFACT:$PPU_CI_DEVICE_COUNT:$PPU_CI_RECIPE_HARDWARE" = false:1:zhenwu_m890
+test "$MODEL_ID:$TIER" = Qwen/Qwen3.8-27B:fast_sanity
+test "$RECIPE_PATH" = tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+test "$POLICY_PATH" = tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
+test "$CUDA_VISIBLE_DEVICES:$NVIDIA_VISIBLE_DEVICES" = 3:void
+test "$HF_HOME:$DG_JIT_CACHE_DIR:$DG_CACHE_DIR" = hf:dg:dg
+test -d "$RESULTS_DIR"
+cp "$WHEELS_DIR/wheel-manifest.json" "$MANIFEST_COPY"
+case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit 1 ;; esac
+""")
+    (shim / "wait-for-signal").write_text(
+        f'#!{sys.executable}\nimport signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint("ready", flush=True)\ntime.sleep(20)\n'
+    )
+    (shim / "wait-for-signal").chmod(0o755)
+    for key, value in {
+        "CASE": case,
+        "BUILT": str(built),
+        "SAIL": str(sail),
+        "MANIFEST_COPY": str(tmp_path / "manifest"),
+        "PATH": f"{shim}:{os.environ['PATH']}",
+        "FORBIDDEN": str(tmp_path / "forbidden-tool"),
+        "PPU_CI_SOURCE_SHA": _sha(42),
+        "CUDA_VISIBLE_DEVICES": "3",
+        "HF_HOME": "hf",
+        "DG_JIT_CACHE_DIR": "dg",
+        "DG_CACHE_DIR": "dg",
+        "GIT_CEILING_DIRECTORIES": str(tmp_path),
+    }.items():
+        monkeypatch.setenv(key, value)
+    interrupted = "timeout" in case or "sigterm" in case
+    real_popen, real_killpg = subprocess.Popen, os.killpg
+    killed = []
+
+    def popen(args, *a, **kw):
+        proc = real_popen(args, *a, **kw)
+        if args[0] != "bash":
+            return proc
+        assert kw["start_new_session"] is True
+        build = args[1] == "-ceu"
+        if interrupted and build == case.startswith("build-"):
+            # Do not race a wall clock: first wait until a TERM-resistant group
+            # member is alive, then trigger the real timeout/cancellation path.
+            original = proc.communicate
+
+            def interrupt(*args, **kwargs):
+                proc.communicate = original
+                assert proc.stdout.readline() == "ready\n"
+                if case.endswith("sigterm"):
+                    signal.raise_signal(signal.SIGTERM)
+                return original(timeout=0)
+
+            proc.communicate = interrupt
+        return proc
+
+    def killpg(pid, sig):
+        if sig:
+            killed.append((pid, sig))
+        real_killpg(pid, sig)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    args = dict(
+        vllm_repo=repo,
+        sail_root=sail,
+        sail_wheels_dir=donor / "vllm_sail",
+        bisect_dir=work,
+        candidate_sha=candidate,
+        verified_pin=VERIFIED_PIN,
+        output_json=output,
+    )
+    with pytest.raises(ValueError, match="--build-image"):
+        post_merge.run_ppu_bisect_probe(**args)
+    assert (
+        post_merge.run_ppu_bisect_probe(
+            **args, in_container=True, terminate_grace_sec=0.1
         )
+        == rc
     )
-    ppu_job = wf["jobs"]["ppu-probe-smoke"]
-    runtime_step = next(s for s in ppu_job["steps"] if s.get("id") == "runtime")
-    cleanup_step = next(
-        s
-        for s in ppu_job["steps"]
-        if s.get("name") == "Remove temporary runner directories"
-    )
-    cleanup_script = cleanup_step["run"]
-    assert runtime_step.get("id") == "runtime"
+    assert json.loads(output.read_text()) == {
+        "status": status,
+        "stage": stage,
+        "is_public_plugin_interface": stage == "wheel_build",
+        "target_signature": "VLLM_TARGET_DEVICE=empty"
+        if stage == "wheel_build"
+        else "Qwen/Qwen3.8-27B",
+    }
+    if stage != "wheel_build":
+        assert json.loads((tmp_path / "manifest").read_text())["commits"] == {
+            "vllm": candidate,
+            "vllm-sail": _sha(42),
+        }
+    if interrupted:
+        assert [sig for _, sig in killed] == [signal.SIGTERM, signal.SIGKILL]
+        assert killed[0][0] == killed[1][0]
+    assert list(work.iterdir()) == [work / "build-cache"]
+    assert not (tmp_path / "forbidden-tool").exists()
 
-    # Build minimal upstream git repo & stub SAIL repo for real ppu-bisect-probe launch.
-    git_env = {
+
+def _canary_runtime(tmp_path, steps, run_id="100"):
+    workspace = tmp_path / "workspace"
+    runner_temp = tmp_path / "runner-temp"
+    workspace.mkdir()
+    runner_temp.mkdir()
+    output = tmp_path / "runtime.out"
+    env = {
         **os.environ,
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.org",
-        "GIT_COMMITTER_EMAIL": "test@example.org",
-        "GIT_CONFIG_NOSYSTEM": "1",
+        "GITHUB_RUN_ID": run_id,
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(workspace),
     }
-    cpu_repo = tmp_path / "cpu-vllm"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(cpu_repo)], check=True)
-    (cpu_repo / "requirements" / "build").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "tools").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "requirements" / "common.txt").write_text("wheel\n", encoding="utf-8")
-    (cpu_repo / "requirements" / "build" / "cuda.txt").write_text(
-        "ninja\n", encoding="utf-8"
-    )
-    (cpu_repo / "tools" / "use_existing_torch.py").write_text(
-        "pass\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "-C", str(cpu_repo), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(cpu_repo), "commit", "-qm", "pin"], check=True, env=git_env
-    )
-    pin_sha = subprocess.check_output(
-        ["git", "-C", str(cpu_repo), "rev-parse", "HEAD"], text=True
-    ).strip()
-
-    sail_stub = tmp_path / "sail-stub"
-    (sail_stub / "scripts" / "ci").mkdir(parents=True)
-    (sail_stub / ".github").mkdir(parents=True)
-    (sail_stub / "requirements").mkdir(parents=True)
-    (sail_stub / "requirements" / "build.txt").write_text("wheel\n", encoding="utf-8")
-    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
-        pin_sha + "\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py",
-        sail_stub / "scripts/ci/ppu_wheel_manifest.py",
-    )
-    for rel in (
-        ".github/workflows/_ppu-build.yaml",
-        "CMakeLists.txt",
-        "pyproject.toml",
-        "scripts/ci/build_ppu_wheels.sh",
-        "scripts/ci/ppu_image_stack.py",
-        "scripts/ci/ppu_native_fingerprint_compat.json",
-        "setup.py",
-        "vllm_sail/native/manifest.py",
-        "vllm_sail/native/plugin_manifest.py",
-        "vllm_sail/native/resources.py",
-        "vllm_sail/native/toolchain.py",
-        "cmake/stub.cmake",
-        "csrc/stub.cpp",
-    ):
-        p = sail_stub / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
-        "schema_version: ppu-serving/v1\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_recipe.py",
-        sail_stub / "scripts/ci/ppu_recipe.py",
-    )
-    (sail_stub / "scripts/ci/ppu_runtime_container.sh").write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-run_id_tag="${GITHUB_RUN_ID:-local}"
-run_attempt_tag="${GITHUB_RUN_ATTEMPT:-1}"
-container="vllm-sail-${run_id_tag}-${run_attempt_tag}-$1"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker create --name "${container}" \\
-  --label "io.vllm-sail.managed=true" \\
-  --label "io.vllm-sail.run-id=${run_id_tag}" \\
-  --label "io.vllm-sail.run-attempt=${run_attempt_tag}" \\
-  --label "io.vllm-sail.mode=$1" \\
-  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
-  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker start --attach "${container}"
-""",
-        encoding="utf-8",
-    )
-    (sail_stub / "scripts/ci/ppu_runtime_container.sh").chmod(0o755)
-    subprocess.run(["git", "init", "-q", str(sail_stub)], check=True)
-    subprocess.run(["git", "-C", str(sail_stub), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(sail_stub), "commit", "-qm", "sail"], check=True, env=git_env
-    )
-
-    sail_wheels_dir = tmp_path / "sail-wheels"
-    sail_wheels_dir.mkdir()
-    with zipfile.ZipFile(
-        sail_wheels_dir / "vllm_sail-0.1.0-cp312-cp312-linux_x86_64.whl", "w"
-    ) as zf:
-        zf.writestr(
-            "vllm_sail-0.1.0.dist-info/METADATA",
-            "Metadata-Version: 2.1\nName: vllm-sail\nVersion: 0.1.0\n",
-        )
-        for mod in wheel_manifest.NATIVE_MODULES:
-            zf.writestr(f"vllm_sail/{mod}.cpython-312-x86_64-linux-gnu.so", b"\x7fELF")
-
-    live_containers_dir = tmp_path / "live-containers"
-    live_containers_dir.mkdir()
-    docker_calls = tmp_path / "docker-calls.log"
-    fake_docker = tmp_path / "bin" / "docker"
-    fake_docker.parent.mkdir(parents=True)
-    fake_docker.write_text(
-        f"""#!/usr/bin/env python3
-import hashlib, json, os, re, signal, sys, time, zipfile
-from pathlib import Path
-
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_containers_dir}")
-with open("{docker_calls}", "a", encoding="utf-8") as f:
-    f.write(" ".join(args) + "\\n")
-
-def _load_all():
-    out = []
-    for p in sorted(live_dir.iterdir()):
-        if not p.is_file():
-            continue
-        raw = p.read_text(encoding="utf-8").strip()
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            doc = {{"name": p.name, "cid": raw, "labels": {{}}}}
-        out.append((p, doc))
-    return out
-
-def _find_by_target(target):
-    hits = []
-    for p, doc in _load_all():
-        if p.name == target or doc.get("name") == target or doc.get("cid") == target:
-            hits.append((p, doc))
-    return hits
-
-if sub in ("stop", "rm"):
-    target = args[-1]
-    for p, _ in _find_by_target(target):
-        p.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "ps":
-    if os.environ.get("TEST_DOCKER_NO_PS") == "1":
-        raise SystemExit(1)
-    filters = []
-    idx = 1
-    while idx < len(args):
-        if args[idx] == "--filter" and idx + 1 < len(args):
-            filters.append(args[idx + 1])
-            idx += 2
-        elif args[idx].startswith("--filter="):
-            filters.append(args[idx].split("=", 1)[1])
-            idx += 1
-        else:
-            idx += 1
-    for _, doc in _load_all():
-        ok = True
-        for flt in filters:
-            if flt.startswith("label="):
-                kv = flt[len("label="):]
-                k, _, v = kv.partition("=")
-                if doc.get("labels", {{}}).get(k) != v:
-                    ok = False
-                    break
-            elif flt.startswith("name="):
-                pat = flt[len("name="):]
-                if not re.search(pat, "/" + doc.get("name", "")):
-                    ok = False
-                    break
-        if ok:
-            print(doc["cid"])
-    raise SystemExit(0)
-
-if sub == "inspect":
-    if os.environ.get("TEST_DOCKER_NO_PS") == "1":
-        raise SystemExit(1)
-    target = args[-1]
-    hits = _find_by_target(target)
-    if not hits:
-        raise SystemExit(1)
-    _, doc = hits[0]
-    labels = doc.get("labels", {{}})
-    print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
-    raise SystemExit(0)
-
-if sub == "create":
-    idx = args.index("--name")
-    name = args[idx + 1]
-    labels = {{}}
-    i = 1
-    while i < len(args):
-        if args[i] == "--label" and i + 1 < len(args):
-            k, _, v = args[i + 1].partition("=")
-            labels[k] = v
-            i += 2
-        else:
-            i += 1
-    if os.environ.get("TEST_DOCKER_HEX_CID") == "1":
-        cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    else:
-        cid = f"cid-{{name}}"
-    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    hang_mode = os.environ.get("TEST_RUNTIME_HANG_MODE", "none")
-    if hang_mode == "sigterm":
-        time.sleep(30)
-    raise SystemExit(0)
-
-assert sub == "run", args
-script = args[-1]
-if "tools/build_rust.py" in script:
-    out_mount = next(a for a in args if a.endswith(":/out"))
-    out_dir = Path(out_mount[:-5])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") as zf:
-        zf.writestr("vllm-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: vllm\\nVersion: 0.1.0\\n")
-        zf.writestr("vllm/vllm-rs", b"rustbin")
-raise SystemExit(0)
-""",
-        encoding="utf-8",
-    )
-    fake_docker.chmod(0o755)
-
-    def _seed_container(name: str, cid: str, labels: dict[str, str]) -> None:
-        (live_containers_dir / name).write_text(
-            json.dumps({"name": name, "cid": cid, "labels": labels}), encoding="utf-8"
-        )
-
-    # Foreign / unrelated containers that MUST NOT be stopped or removed.
-    foreign_containers = {
-        "vllm-sail-otherrun-1-recipe-sanity": (
-            "1111" * 16,
-            {
-                "io.vllm-sail.managed": "true",
-                "io.vllm-sail.run-id": "otherrun",
-                "io.vllm-sail.run-attempt": "1",
-            },
-        ),
-        "vllm-sail-cancelcheck-2-recipe-sanity": (
-            "2222" * 16,
-            {
-                "io.vllm-sail.managed": "true",
-                "io.vllm-sail.run-id": "cancelcheck",
-                "io.vllm-sail.run-attempt": "2",
-            },
-        ),
-        "monitoring-agent": ("deadbeef" * 8, {}),
-    }
-    for fname, (fcid, flabels) in foreign_containers.items():
-        _seed_container(fname, fcid, flabels)
-
-    # Subcase A: outer-step SIGINT -> SIGTERM -> SIGKILL cancellation during smoke wait + bisect build ledger + tampered container-id.txt
-    job_tmp = tmp_path / "runner-job-a"
-    job_tmp.mkdir()
-    wheels_dir = job_tmp / "wheels"
-    art_dir = job_tmp / "artifacts"
-    bisect_dir = job_tmp / "bisect"
-    source_dir = job_tmp / "source"
-    git_cfg_temp = job_tmp / "git-config"
-    owned_file = job_tmp / "owned-containers.txt"
-    for d in (wheels_dir, art_dir, bisect_dir, source_dir):
-        d.mkdir()
-    git_cfg_temp.write_text("", encoding="utf-8")
-    owned_file.write_text("", encoding="utf-8")
-
-    # Seed surviving owned build container and tampered artifact container-id pointing to foreign CID.
-    owned_build_name = "vllm-sail-cancelcheck-1-bisect-build-99999-abcdef012345"
-    _seed_container(
-        owned_build_name,
-        "3333" * 16,
-        {
-            "io.vllm-sail.managed": "true",
-            "io.vllm-sail.run-id": "cancelcheck",
-            "io.vllm-sail.run-attempt": "1",
-        },
-    )
-    (bisect_dir / "owned-containers.txt").write_text(
-        owned_build_name + "\n", encoding="utf-8"
-    )
-    (art_dir / "container-id.txt").write_text("deadbeef" * 8 + "\n", encoding="utf-8")
-
-    probe_out = tmp_path / "cancel-probe.json"
-    step_env = {
-        **os.environ,
-        "PATH": f"{fake_docker.parent}:{os.environ['PATH']}",
-        "GITHUB_RUN_ID": "cancelcheck",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "TEST_RUNTIME_HANG_MODE": "sigterm",
-        "TEST_DOCKER_HEX_CID": "1",
-        "PPU_CI_OWNED_CONTAINERS_FILE": str(owned_file),
-    }
-    probe_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts/ci/ppu_upstream_post_merge.py"),
-        "ppu-bisect-probe",
-        "--vllm-repo",
-        str(cpu_repo),
-        "--sail-root",
-        str(sail_stub),
-        "--sail-wheels-dir",
-        str(sail_wheels_dir),
-        "--bisect-dir",
-        str(bisect_dir),
-        "--candidate-sha",
-        pin_sha,
-        "--build-image",
-        "download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
-        "--verified-pin-file",
-        str(sail_stub / ".github/vllm-main-verified.commit"),
-        "--output-json",
-        str(probe_out),
-    ]
-    outer_proc = subprocess.Popen(
-        ["bash", "-c", 'set -e; "$@"; exit $?', "workflow-step", *probe_cmd],
-        env=step_env,
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    def _descendants(root_pid: int) -> set[int]:
-        rows = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid="], text=True
-        ).splitlines()
-        pairs = [tuple(map(int, row.split())) for row in rows if len(row.split()) == 2]
-        found = {root_pid}
-        for _ in range(10):
-            found |= {pid for pid, ppid in pairs if ppid in found}
-        return found
-
-    owned_smoke_marker = live_containers_dir / "vllm-sail-cancelcheck-1-recipe-sanity"
-    owned_pids = {outer_proc.pid}
-    try:
-        for _ in range(200):
-            if owned_smoke_marker.is_file():
-                break
-            assert outer_proc.poll() is None, "probe exited before smoke start"
-            time.sleep(0.05)
-        assert owned_smoke_marker.is_file(), "mock smoke container did not start"
-        time.sleep(0.1)
-        owned_pids = _descendants(outer_proc.pid)
-        outer_proc.send_signal(signal.SIGINT)
-        try:
-            outer_proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            outer_proc.terminate()
-            try:
-                outer_proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        for pid in owned_pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        outer_proc.wait(timeout=5)
-    finally:
-        for pid in owned_pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    cleanup_env = {
-        **step_env,
-        "WHEELS_DIR": str(wheels_dir),
-        "ARTIFACT_DIR": str(art_dir),
-        "BISECT_DIR": str(bisect_dir),
-        "SOURCE_DIR": str(source_dir),
-        "GIT_CONFIG_TEMP": str(git_cfg_temp),
-        "OWNED_CONTAINERS_FILE": str(owned_file),
-    }
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env=cleanup_env,
+    result = subprocess.run(
+        ["bash", "-eu", "-c", steps["runtime"]["run"]],
+        env=env,
+        text=True,
+        capture_output=True,
         check=True,
-        timeout=20,
     )
-    assert not owned_smoke_marker.exists()
-    assert not (live_containers_dir / owned_build_name).exists()
-    for fname in foreign_containers:
-        assert (live_containers_dir / fname).is_file(), (
-            f"foreign container {fname} was wrongly removed"
-        )
-    for path in (wheels_dir, art_dir, bisect_dir, source_dir, git_cfg_temp, owned_file):
-        assert not path.exists()
-
-    # Subcase B: fresh empty directories + no `docker ps`/`inspect` fallback still reclaims owned container by run/attempt prefix.
-    _seed_container(
-        "vllm-sail-cancelcheck-1-recipe-sanity",
-        "cid-vllm-sail-cancelcheck-1-recipe-sanity",
-        {},
-    )
-    job_tmp_b = tmp_path / "runner-job-b"
-    job_tmp_b.mkdir()
-    b_paths = {
-        "WHEELS_DIR": str(job_tmp_b / "wheels"),
-        "ARTIFACT_DIR": str(job_tmp_b / "artifacts"),
-        "BISECT_DIR": str(job_tmp_b / "bisect"),
-        "SOURCE_DIR": str(job_tmp_b / "source"),
-        "GIT_CONFIG_TEMP": str(job_tmp_b / "git-config"),
+    paths = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert set(result.stdout.splitlines()) == {
+        f"::add-mask::{paths[k]}"
+        for k in ("art_nonce", "bisect_art_nonce", "log_dir", "bisect_log_dir")
     }
-    for k, p_str in b_paths.items():
-        if k == "GIT_CONFIG_TEMP":
-            Path(p_str).write_text("", encoding="utf-8")
-        else:
-            Path(p_str).mkdir()
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
+    assert (
+        paths["log_dir"] != paths["bisect_log_dir"]
+        and paths["art_nonce"] != paths["bisect_art_nonce"]
+    )
+    for k in ("log_dir", "bisect_log_dir"):
+        assert Path(paths[k]).stat().st_mode & 0o777 == 0o700
+    for k, expr in steps["cleanup"]["env"].items():
+        env[k] = paths[
+            expr.removeprefix("${{ steps.runtime.outputs.").removesuffix(" }}")
+        ]
+    return paths, env
+
+
+@pytest.mark.parametrize(
+    "invalid", ["", "SOURCE_REL", "ARTIFACT_DIR", "other-run", "rm"]
+)
+def test_ppu_probe_cleanup_is_scoped_and_fails_closed(tmp_path, invalid):
+    job = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text()
+    )["jobs"]["ppu-probe-smoke"]
+    steps = {s.get("id"): s for s in job["steps"]}
+    cleanup = steps["cleanup"]["run"]
+    assert "docker" not in cleanup
+    assert r"^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$" in cleanup
+    paths, env = _canary_runtime(tmp_path, steps)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "keep").touch()
+    for k in ("source", "trusted", "upstream"):
+        Path(paths[k]).mkdir(mode=0o500)
+    Path(paths["cursor"]).symlink_to(foreign, target_is_directory=True)
+    if invalid == "rm":
+        stub = tmp_path / "rm"
+        stub.write_text("#!/bin/sh\nexit 0\n")  # success without removing anything
+        stub.chmod(0o755)
+        env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    elif invalid == "other-run":
+        sibling = Path(env["GITHUB_WORKSPACE"]) / ".ppu-probe-wheels-101-1"
+        sibling.mkdir()
+        env["SOURCE_REL"] = sibling.name
+    elif invalid:
+        env[invalid] = "../foreign" if invalid == "SOURCE_REL" else str(foreign)
+    rc = subprocess.run(["bash", "-eu", "-c", cleanup], env=env).returncode
+    assert rc == (1 if invalid else 0)
+    assert (foreign / "keep").is_file()
+    if invalid == "other-run":
+        assert sibling.is_dir()
+    if not invalid:
+        assert list(Path(env["GITHUB_WORKSPACE"]).iterdir()) == []
+        assert list(Path(env["RUNNER_TEMP"]).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "target,last_green,fallback,can_bisect",
+    [
+        (VERIFIED_PIN, "", "", "false"),
+        (_sha(7), _sha(7), "", "false"),
+        (_sha(7), _sha(6), "", "true"),
+        (_sha(7), "", _sha(6), "true"),
+        ("not-a-sha", "", "", None),
+    ],
+)
+def test_canary_probe_resolves_immutable_targets(
+    tmp_path, target, last_green, fallback, can_bisect
+):
+    job = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text()
+    )["jobs"]["ppu-probe-smoke"]
+    command = next(s["run"] for s in job["steps"] if s.get("id") == "upstream")
+    out = tmp_path / "out"
+    proc = subprocess.run(
+        ["bash", "-eu", "-c", command],
         env={
             **os.environ,
-            "PATH": f"{fake_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "cancelcheck",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "TEST_DOCKER_NO_PS": "1",
-            **b_paths,
+            "SOURCE_DIR": str(REPO_ROOT),
+            "GITHUB_OUTPUT": str(out),
+            "TARGET_SHA": target,
+            "LAST_GREEN_SHA": last_green,
+            "FALLBACK_GREEN_SHAS": fallback,
         },
-        check=True,
-        timeout=20,
     )
-    assert not (live_containers_dir / "vllm-sail-cancelcheck-1-recipe-sanity").exists()
-    for fname in foreign_containers:
-        assert (live_containers_dir / fname).is_file()
-    for p_str in b_paths.values():
-        assert not Path(p_str).exists()
+    if can_bisect is None:
+        assert proc.returncode != 0 and not out.exists()
+        return
+    assert proc.returncode == 0
+    assert dict(line.split("=", 1) for line in out.read_text().splitlines()) == {
+        "expected": target,
+        "candidate": "" if target == VERIFIED_PIN else target,
+        "verified": VERIFIED_PIN,
+        "control_sha": last_green or VERIFIED_PIN,
+        "can_bisect": can_bisect,
+    }
 
 
-def test_ppu_probe_signal_exit_ownership_and_finalizer_failure_propagation(
+def test_host_ppu_probe_signal_exit_verifies_container_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify P1 #1 (Python signal-exit inspects CID ownership) and P1 #2 (fail-closed finalizer)."""
+    """Legacy host callers still reclaim only their own containers after a signal."""
     import zipfile
-
-    wf = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
-    cleanup_step = next(
-        s
-        for s in wf["jobs"]["ppu-probe-smoke"]["steps"]
-        if s.get("name") == "Remove temporary runner directories"
-    )
-    cleanup_script = cleanup_step["run"]
 
     git_env = {
         **os.environ,
@@ -9718,114 +9588,9 @@ with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") a
     assert any(line.startswith("rm --force ") and own_cid_2 in line for line in calls_2)
     assert not (live_containers_dir / "vllm-sail-374001-1-recipe-sanity").exists()
 
-    # Subcase 3: Daemon rejects stop/rm while owned container persists -> non-zero exit & ledger kept.
-    fail_bin = tmp_path / "fail-bin"
-    fail_bin.mkdir()
-    err_docker = fail_bin / "docker"
-    err_docker.write_text(
-        f"""#!/usr/bin/env bash
-case "${{1:-}}" in
-  stop|rm)
-    echo "daemon unavailable" >&2
-    exit 1
-    ;;
-esac
-exec "{real_docker}" "$@"
-""",
-        encoding="utf-8",
-    )
-    err_docker.chmod(0o755)
-    owned_name_3 = "vllm-sail-374002-1-recipe-sanity"
-    _seed(
-        owned_name_3,
-        hashlib.sha256(owned_name_3.encode("utf-8")).hexdigest(),
-        {"io.vllm-sail.run-id": "374002", "io.vllm-sail.run-attempt": "1"},
-    )
-    job_3 = tmp_path / "job-3"
-    job_3.mkdir()
-    paths_3 = {
-        "WHEELS_DIR": str(job_3 / "wheels"),
-        "ARTIFACT_DIR": str(job_3 / "artifacts"),
-        "BISECT_DIR": str(job_3 / "bisect"),
-        "SOURCE_DIR": str(job_3 / "source"),
-        "GIT_CONFIG_TEMP": str(job_3 / "git-config"),
-        "OWNED_CONTAINERS_FILE": str(job_3 / "owned-containers.txt"),
-    }
-    for k, p_str in paths_3.items():
-        if k in ("GIT_CONFIG_TEMP", "OWNED_CONTAINERS_FILE"):
-            Path(p_str).write_text(
-                owned_name_3 + "\n" if k == "OWNED_CONTAINERS_FILE" else "",
-                encoding="utf-8",
-            )
-        else:
-            Path(p_str).mkdir()
-    res_3 = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env={
-            **os.environ,
-            "PATH": f"{fail_bin}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "374002",
-            "GITHUB_RUN_ATTEMPT": "1",
-            **paths_3,
-        },
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    assert res_3.returncode != 0
-    assert (live_containers_dir / owned_name_3).is_file()
-    assert Path(paths_3["OWNED_CONTAINERS_FILE"]).is_file()
-    assert owned_name_3 in Path(paths_3["OWNED_CONTAINERS_FILE"]).read_text(
-        encoding="utf-8"
-    )
-    for k in (
-        "WHEELS_DIR",
-        "ARTIFACT_DIR",
-        "BISECT_DIR",
-        "SOURCE_DIR",
-        "GIT_CONFIG_TEMP",
-    ):
-        assert not Path(paths_3[k]).exists()
-
-    # Subcase 4: Already-absent container returning `No such container` exits 0 and removes ledger.
-    job_4 = tmp_path / "job-4"
-    job_4.mkdir()
-    paths_4 = {
-        "WHEELS_DIR": str(job_4 / "wheels"),
-        "ARTIFACT_DIR": str(job_4 / "artifacts"),
-        "BISECT_DIR": str(job_4 / "bisect"),
-        "SOURCE_DIR": str(job_4 / "source"),
-        "GIT_CONFIG_TEMP": str(job_4 / "git-config"),
-        "OWNED_CONTAINERS_FILE": str(job_4 / "owned-containers.txt"),
-    }
-    for k, p_str in paths_4.items():
-        if k in ("GIT_CONFIG_TEMP", "OWNED_CONTAINERS_FILE"):
-            Path(p_str).write_text(
-                "vllm-sail-374003-1-recipe-sanity\n"
-                if k == "OWNED_CONTAINERS_FILE"
-                else "",
-                encoding="utf-8",
-            )
-        else:
-            Path(p_str).mkdir()
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env={
-            **os.environ,
-            "PATH": f"{real_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "374003",
-            "GITHUB_RUN_ATTEMPT": "1",
-            **paths_4,
-        },
-        check=True,
-        timeout=20,
-    )
-    for p_str in paths_4.values():
-        assert not Path(p_str).exists()
-
 
 def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """Smoke and cleanup outcomes are attributed independently through resolve-outcome and publish."""
     from typing import Any
@@ -9878,203 +9643,32 @@ def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
     sail_sha = "c" * 40
     docs_sha = "d" * 40
 
-    sail_stub = tmp_path / "sail-stub"
-    (sail_stub / "scripts" / "ci").mkdir(parents=True)
-    (sail_stub / ".github").mkdir(parents=True)
-    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
-        real_pin + "\n", encoding="utf-8"
-    )
-    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-container="vllm-sail-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$1"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker create --name "${container}" \\
-  --label "io.vllm-sail.managed=true" \\
-  --label "io.vllm-sail.run-id=${GITHUB_RUN_ID:-local}" \\
-  --label "io.vllm-sail.run-attempt=${GITHUB_RUN_ATTEMPT:-1}" \\
-  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
-  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker start --attach "${container}"
-if [[ "${TEST_SMOKE_FAIL:-0}" == "1" ]]; then
-  exit 1
-fi
-""",
-        encoding="utf-8",
-    )
-    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").chmod(0o755)
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_upstream_post_merge.py",
-        sail_stub / "scripts/ci/ppu_upstream_post_merge.py",
-    )
-
-    live_dir = tmp_path / "live-containers"
-    live_dir.mkdir()
-    mock_docker = tmp_path / "bin" / "docker"
-    mock_docker.parent.mkdir(parents=True)
-    mock_docker.write_text(
-        f"""#!/usr/bin/env python3
-import hashlib, json, os, re, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_dir}")
-
-def _load_all():
-    out = []
-    for p in sorted(live_dir.iterdir()):
-        if p.is_file():
-            out.append((p, json.loads(p.read_text(encoding="utf-8"))))
-    return out
-
-if sub in ("stop", "rm"):
-    if os.environ.get("TEST_FAIL_CLEANUP") == "1":
-        raise SystemExit(1)
-    target = args[-1]
-    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
-    if not hits:
-        print(f"Error response from daemon: No such container: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    for p, _ in hits:
-        p.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "ps":
-    filters = []
-    idx = 1
-    while idx < len(args):
-        if args[idx] == "--filter" and idx + 1 < len(args):
-            filters.append(args[idx + 1])
-            idx += 2
-        else:
-            idx += 1
-    for _, doc in _load_all():
-        ok = True
-        for flt in filters:
-            if flt.startswith("label="):
-                k, _, v = flt[len("label="):].partition("=")
-                if doc.get("labels", {{}}).get(k) != v:
-                    ok = False
-                    break
-            elif flt.startswith("name="):
-                if not re.search(flt[len("name="):], "/" + doc.get("name", "")):
-                    ok = False
-                    break
-        if ok:
-            print(doc["cid"])
-    raise SystemExit(0)
-
-if sub == "inspect":
-    target = args[-1]
-    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
-    if not hits:
-        print(f"Error: No such object: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    _, doc = hits[0]
-    labels = doc.get("labels", {{}})
-    print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
-    raise SystemExit(0)
-
-if sub == "create":
-    name = args[args.index("--name") + 1]
-    labels = {{}}
-    i = 1
-    while i < len(args):
-        if args[i] == "--label" and i + 1 < len(args):
-            k, _, v = args[i + 1].partition("=")
-            labels[k] = v
-            i += 2
-        else:
-            i += 1
-    cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    raise SystemExit(0)
-raise SystemExit(0)
-""",
-        encoding="utf-8",
-    )
-    mock_docker.chmod(0o755)
-
     def _run_case(
         label: str, *, run_id: str, smoke_fail: bool, cleanup_fail: bool
     ) -> dict[str, Any]:
         case_dir = tmp_path / label
         case_dir.mkdir()
-        runner_temp = case_dir / "runner-temp"
-        runner_temp.mkdir()
-        job_ws = case_dir / "ws"
-        job_ws.mkdir()
-        rt_out = case_dir / "rt.out"
-        rt_env = case_dir / "rt.env"
-        rt_out.write_text("", encoding="utf-8")
-        rt_env.write_text("", encoding="utf-8")
-        base_env = {
-            **os.environ,
-            "PATH": f"{mock_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": run_id,
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_WORKSPACE": str(job_ws),
-            "RUNNER_TEMP": str(runner_temp),
-            "GITHUB_ENV": str(rt_env),
-            "GITHUB_OUTPUT": str(rt_out),
-            "TEST_SMOKE_FAIL": "1" if smoke_fail else "0",
-            "TEST_FAIL_CLEANUP": "1" if cleanup_fail else "0",
-        }
-        subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["runtime"]["run"]],
-            env=base_env,
-            check=True,
-            timeout=20,
+        paths, job_env = _canary_runtime(case_dir, ppu_steps, run_id)
+        # Simulate the worker's exit at the action boundary; run the actual
+        # workflow command, cleanup, resolver, publisher, and final gate.
+        entrypoint = Path(paths["trusted"]) / "scripts/ci/ppu_k8s_pod_entrypoint.sh"
+        entrypoint.parent.mkdir(parents=True)
+        entrypoint.write_text('test "$1" = recipe-sanity || exit 2\nexit "$SMOKE_RC"\n')
+        job_env.update(
+            SOURCE_DIR=job_env["GITHUB_WORKSPACE"],
+            SAIL_K8S_TRUSTED_REL=paths["trusted_rel"],
+            SMOKE_RC=str(int(smoke_fail)),
         )
-        rt_outputs = dict(
-            line.split("=", 1)
-            for line in rt_out.read_text(encoding="utf-8").splitlines()
-        )
-        rt_envs = dict(
-            line.split("=", 1)
-            for line in rt_env.read_text(encoding="utf-8").splitlines()
-        )
-        shutil.copytree(sail_stub, rt_outputs["source"])
-        job_env = {
-            **base_env,
-            **rt_envs,
-            "TARGET_SHA": target_sha,
-            "LAST_GREEN_SHA": "",
-            "FALLBACK_GREEN_SHAS": "",
-            "PPU_CI_SOURCE_DIR": rt_outputs["source"],
-            "PPU_CI_SOURCE_SHA": sail_sha,
-            "PPU_CI_WHEELS_DIR": rt_outputs["wheels"],
-            "PPU_CI_ARTIFACT_DIR": rt_outputs["artifacts"],
-            "BISECT_DIR": rt_outputs["bisect_dir"],
-            "WHEELS_DIR": rt_outputs["wheels"],
-            "ARTIFACT_DIR": rt_outputs["artifacts"],
-            "SOURCE_DIR": rt_outputs["source"],
-            "GIT_CONFIG_TEMP": rt_outputs["GIT_CONFIG_GLOBAL"],
-            "OWNED_CONTAINERS_FILE": rt_outputs["owned_containers"],
-        }
         smoke_proc = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["smoke"]["run"]],
-            env=job_env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+            ["bash", "-eu", "-c", ppu_steps["smoke"]["with"]["command"]], env=job_env
         )
+        if cleanup_fail:
+            stub = case_dir / "rm"
+            stub.write_text("#!/bin/sh\nexit 1\n")
+            stub.chmod(0o755)
+            job_env["PATH"] = f"{case_dir}:{job_env['PATH']}"
         cleanup_proc = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", cleanup_step["run"]],
-            env=job_env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+            ["bash", "-eu", "-c", cleanup_step["run"]], env=job_env
         )
 
         smoke_outcome = "success" if smoke_proc.returncode == 0 else "failure"
@@ -10113,7 +9707,6 @@ raise SystemExit(0)
             "PPU_SKIP_REASON": "none",
             "HAS_ROUTE_CURSOR": "false",
             "HAS_NEWER_EXTERNAL_CURSOR": "false",
-            "OPS_IMAGE": "",
             "BUILD_IMAGE": "",
             "ROUTE_RESULT": "success",
             "BUILD_RESULT": "success",
@@ -10124,8 +9717,6 @@ raise SystemExit(0)
             "RC_PIN_RESULT": "skipped",
             "RC_FAST_RESULT": "skipped",
             "RC_MODEL_RESULT": "skipped",
-            "RC_OPS_SELECT_RESULT": "skipped",
-            "RC_OPS_RESULT": "skipped",
             "BUMP_RESULT": "skipped",
             "RUN_URL": "https://github.com/vllm-project/vllm-sail/actions/runs/999",
             "GITHUB_TOKEN": "dummy",
@@ -10153,7 +9744,6 @@ raise SystemExit(0)
             "smoke_rc": smoke_proc.returncode,
             "cleanup_rc": cleanup_proc.returncode,
             "ppu_job_result": ppu_job_result,
-            "ledger_exists": Path(rt_outputs["owned_containers"]).is_file(),
             "final_gate_rc": final_proc.returncode,
             "final_status": pub_outputs["final_status"],
             "public_summary": json.loads(
@@ -10167,14 +9757,13 @@ raise SystemExit(0)
             ),
         }
 
-    # Case 1: Smoke passes, Docker cleanup fails -> job remains red, infra_error, no compat failure / no SAIL issue.
+    # Case 1: Smoke passes, runner cleanup fails -> job remains red, infra_error, no compat failure / no SAIL issue.
     c1 = _run_case(
         "smoke-pass-cleanup-fail", run_id="374501", smoke_fail=False, cleanup_fail=True
     )
     assert c1["smoke_rc"] == 0
     assert c1["cleanup_rc"] != 0
     assert c1["ppu_job_result"] == "failure"
-    assert c1["ledger_exists"] is True
     assert c1["final_gate_rc"] != 0
     assert c1["final_status"] == "infra_error"
     assert c1["public_summary"]["status"] == "infra_error"
@@ -10192,9 +9781,6 @@ raise SystemExit(0)
     assert c1["issue_payload"]["should_file_sail_issue"] is False
     assert c1["issue_payload"]["should_file_upstream_issue"] is False
     assert c1["issue_payload"]["title"] == ""
-
-    # Clean up intentionally leaked mock container from live_dir before Case 2.
-    (live_dir / "vllm-sail-374501-1-recipe-sanity").unlink(missing_ok=True)
 
     # Downstream consumers on Case 1 cursor: re-polling target_sha cannot skip as already_tested,
     # real code diff from last_ppu_green_sha (real_pin) runs PPU, and pin bump returns None.
@@ -10233,7 +9819,6 @@ raise SystemExit(0)
     )
     assert c2["smoke_rc"] == 0
     assert c2["cleanup_rc"] == 0
-    assert c2["ledger_exists"] is False
     assert c2["final_gate_rc"] == 0
     assert c2["final_status"] == "pass"
     assert c2["public_summary"]["status"] == "pass"
@@ -10282,7 +9867,6 @@ raise SystemExit(0)
     assert c3b["public_summary"]["checks"]["ppu_smoke"] == "fail"
     assert c3b["cursor"]["last_ppu_status"] == "fail"
     assert c3b["issue_payload"]["should_file_sail_issue"] is True
-    (live_dir / "vllm-sail-374504-1-recipe-sanity").unlink(missing_ok=True)
 
     # Edge cases: pre-smoke job failure & split-run deferred CPU preservation & forced green rerun infra_error.
     pre_smoke_fail = post_merge.evaluate_workflow_outcome(

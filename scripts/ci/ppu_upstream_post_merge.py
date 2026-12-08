@@ -11,8 +11,7 @@ or cross-repository write permissions:
      commit to ``.github/vllm-main-verified.commit`` via a normal SAIL PR;
   3. ``rc_qualify`` (on new ``vX.Y.0rc*`` tags and active-RC-window
      ``releases/vX.Y.0`` branch tips): runs the full PPU gate suite
-     (wheel build + CPU fast check + pin-UT + Fast Sanity + Model Sanity +
-     optional ops qualification).
+     (wheel build + CPU fast check + pin-UT + Fast Sanity + Model Sanity).
 
 This module uses only the Python 3.10+ standard library (with ``tomli`` fallback
 for Python 3.10) so CPU unit tests run without torch, vLLM, or PPU hardware.
@@ -8435,6 +8434,21 @@ def _force_remove_docker_container(
     return all_removed
 
 
+def _stop_pod_probe(proc: subprocess.Popen, grace: float) -> None:
+    """Stop the whole build/serve session, even if its leader exits first."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.communicate()
+
+
 def run_ppu_bisect_probe(
     *,
     vllm_repo: Path,
@@ -8442,7 +8456,8 @@ def run_ppu_bisect_probe(
     sail_wheels_dir: Path,
     bisect_dir: Path,
     candidate_sha: str,
-    build_image: str,
+    build_image: str = "",
+    in_container: bool = False,
     verified_pin: str,
     pip_index_url: str = "https://mirrors.aliyun.com/pypi/simple/",
     output_json: Path,
@@ -8454,6 +8469,8 @@ def run_ppu_bisect_probe(
     """Build candidate vLLM wheel (with Rust artifacts) in container and run 1-card smoke."""
     cand = _require_sha1(candidate_sha, "candidate_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
+    if not in_container and not build_image.strip():
+        raise ValueError("--build-image is required unless --in-container is set")
     eff_smoke_timeout = (
         float(smoke_timeout_sec)
         if smoke_timeout_sec is not None
@@ -8469,9 +8486,11 @@ def run_ppu_bisect_probe(
         f"vllm-sail-{run_id}-{run_attempt}-bisect-build-{os.getpid()}-{cand[:12]}"
     )
     smoke_container = f"vllm-sail-{run_id}-{run_attempt}-recipe-sanity"
-    owned_ledgers = _owned_container_ledgers(bisect_dir)
+    owned_ledgers = [] if in_container else _owned_container_ledgers(bisect_dir)
+    build_work: Path | None = None
     build_interrupted = False
     smoke_interrupted = False
+    probe_stage = "wheel_build"
     result_rc: int | None = None
     cleanup_failed = False
     prev_sigterm_handler: Any = None
@@ -8496,11 +8515,10 @@ def run_ppu_bisect_probe(
 
     inner_script = r"""
 set -euo pipefail
-trap 'chown -hR "${HOST_UID}:${HOST_GID}" /out /cache 2>/dev/null || true' EXIT
-export PIP_CACHE_DIR=/cache/pip
-export CARGO_HOME=/cache/cargo
-export RUSTUP_HOME=/cache/rustup
-export PATH="/cache/cargo/bin:${PATH}"
+export PIP_CACHE_DIR="${BUILD_CACHE}/pip"
+export CARGO_HOME="${BUILD_CACHE}/cargo"
+export RUSTUP_HOME="${BUILD_CACHE}/rustup"
+export PATH="${CARGO_HOME}/bin:${PATH}"
 export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
 export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -8517,19 +8535,19 @@ unset VLLM_USE_PRECOMPILED VLLM_USE_PRECOMPILED_RUST VLLM_PRECOMPILED_WHEEL_LOCA
 export PIP_INDEX_URL="${SAIL_PIP_INDEX_URL}"
 export PIP_EXTRA_INDEX_URL=""
 
-if [[ -d "${PPU_SDK:-/usr/local/PPU_SDK}" && -f /sail-ro/scripts/ci/ppu_image_stack.py ]]; then
-  export PIP_CONSTRAINT=/tmp/image-constraints.txt
-  python3 /sail-ro/scripts/ci/ppu_image_stack.py capture \
+if [[ -d "${PPU_SDK:-/usr/local/PPU_SDK}" && -f "${SAIL_ROOT}/scripts/ci/ppu_image_stack.py" ]]; then
+  export PIP_CONSTRAINT="${BUILD_WORK}/image-constraints.txt"
+  python3 "${SAIL_ROOT}/scripts/ci/ppu_image_stack.py" capture \
     --sdk "${PPU_SDK:-/usr/local/PPU_SDK}" \
-    --output /tmp/image-stack.json \
+    --output "${BUILD_WORK}/image-stack.json" \
     --constraints "${PIP_CONSTRAINT}" >/dev/null
 fi
 
-cp -r /vllm-ro /tmp/vllm-build
-git -c safe.directory=/tmp/vllm-build -C /tmp/vllm-build checkout --quiet --detach "${CANDIDATE_SHA}"
-cd /tmp/vllm-build
+cp -R "${VLLM_REPO}" "${BUILD_SRC}"
+cd "${BUILD_SRC}"
+git -c safe.directory="$PWD" checkout --quiet --detach "${CANDIDATE_SHA}"
 
-python3 -m pip install -q -r /sail-ro/requirements/build.txt
+python3 -m pip install -q -r "${SAIL_ROOT}/requirements/build.txt"
 
 if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -8583,7 +8601,7 @@ for mod in declared:
 PY
 fi
 
-python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
+python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir "${OUT_DIR}" .
 """.strip()
 
     try:
@@ -8602,9 +8620,66 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         for whl in sail_whls:
             shutil.copy2(whl, cand_wheels / "vllm-sail" / whl.name)
 
-        _record_owned_container(owned_ledgers, build_container)
-        docker_proc = subprocess.Popen(
-            [
+        build_env = None
+        sail_sha_args = []
+        if in_container:
+            build_work = Path(tempfile.mkdtemp(prefix="vllm-build.", dir=bisect_dir))
+            head = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"safe.directory={sail_root}",
+                    "-C",
+                    str(sail_root),
+                    "rev-parse",
+                    "HEAD",
+                ],
+                env={
+                    **os.environ,
+                    "GIT_CEILING_DIRECTORIES": str(sail_root.resolve().parent),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            sail_sha = (
+                head.stdout.strip()
+                if head.returncode == 0
+                else os.environ.get("PPU_CI_SOURCE_SHA", "")
+            )
+            if not SHA1_RE.fullmatch(sail_sha):
+                _write_probe_result(
+                    output_json,
+                    status="infra_error",
+                    stage=probe_stage,
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                    is_public_plugin_interface=True,
+                )
+                return 2
+            sail_sha_args = ["--sail-commit", sail_sha]
+            # Keep candidate dependencies and entry points separate across bisect steps,
+            # while retaining the image's SAIL PyTorch and SDK.
+            venv = str(build_work / "venv")
+            build_env = {
+                **os.environ,
+                "BUILD_WORK": str(build_work),
+                "BUILD_SRC": str(build_work / "src"),
+                "BUILD_CACHE": str(build_cache),
+                "SAIL_ROOT": str(sail_root),
+                "VLLM_REPO": str(vllm_repo),
+                "OUT_DIR": str(cand_wheels / "vllm"),
+                "CANDIDATE_SHA": cand,
+                "SAIL_PIP_INDEX_URL": pip_index_url,
+                "VIRTUAL_ENV": venv,
+            }
+            in_container_build_script = (
+                'set -eu\npython3 -m venv --system-site-packages "$VIRTUAL_ENV"\n'
+                'export PATH="$VIRTUAL_ENV/bin:$PATH"\n' + inner_script
+            )
+            build_cmd = ["bash", "-ceu", in_container_build_script]
+        else:
+            _record_owned_container(owned_ledgers, build_container)
+            build_cmd = [
                 "docker",
                 "run",
                 "--rm",
@@ -8640,37 +8715,45 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 build_image,
                 "bash",
                 "-ceu",
-                inner_script,
-            ],
+                "trap 'chown -hR \"${HOST_UID}:${HOST_GID}\" /out /cache 2>/dev/null || true' EXIT\n"
+                "BUILD_WORK=/tmp BUILD_SRC=/tmp/vllm-build BUILD_CACHE=/cache SAIL_ROOT=/sail-ro VLLM_REPO=/vllm-ro OUT_DIR=/out\n"
+                + inner_script,
+            ]
+        build_proc = subprocess.Popen(
+            build_cmd,
+            env=build_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
         )
         try:
-            docker_stdout, docker_stderr = docker_proc.communicate(timeout=timeout_sec)
+            build_stdout, build_stderr = build_proc.communicate(timeout=timeout_sec)
         except BaseException:
             build_interrupted = True
+            if in_container:
+                _stop_pod_probe(build_proc, terminate_grace_sec)
+                raise
             try:
-                os.killpg(docker_proc.pid, signal.SIGTERM)
+                os.killpg(build_proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
-                docker_proc.communicate(timeout=terminate_grace_sec)
+                build_proc.communicate(timeout=terminate_grace_sec)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(docker_proc.pid, signal.SIGKILL)
+                    os.killpg(build_proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                docker_proc.communicate()
+                build_proc.communicate()
             raise
-        if docker_proc.returncode < 0 or docker_proc.returncode >= 128:
+        if build_proc.returncode < 0 or build_proc.returncode >= 128:
             build_interrupted = True
-        elif docker_proc.returncode == 0:
+        elif build_proc.returncode == 0 and not in_container:
             _prune_owned_container(owned_ledgers, (build_container,))
-        if docker_proc.returncode != 0:
+        if build_proc.returncode != 0:
             is_infra = _is_infra_process_failure(
-                docker_proc.returncode, docker_stderr, docker_stdout
+                build_proc.returncode, build_stderr, build_stdout
             )
             _write_probe_result(
                 output_json,
@@ -8691,6 +8774,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 str(sail_root),
                 "--vllm-commit",
                 cand,
+                *sail_sha_args,
             ],
             capture_output=True,
             text=True,
@@ -8706,23 +8790,50 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             )
             return 1
 
+        probe_stage = "ppu_probe_smoke"
         rt_env = dict(os.environ)
         rt_env["PPU_CI_WHEELS_DIR"] = str(cand_wheels)
         rt_env["PPU_CI_ARTIFACT_DIR"] = str(cand_art)
         rt_env["PPU_CI_EXPECTED_VLLM_COMMIT"] = cand
-        rt_env["PPU_CI_OWNED_CONTAINERS_FILE"] = str(owned_ledgers[0])
         if cand != pin:
             rt_env["PPU_CI_CANDIDATE_UPSTREAM_COMMIT"] = cand
         else:
             rt_env.pop("PPU_CI_CANDIDATE_UPSTREAM_COMMIT", None)
 
-        _record_owned_container(owned_ledgers, smoke_container)
-        smoke_proc = subprocess.Popen(
-            [
+        if in_container:
+            rt_env.update(
+                VIRTUAL_ENV=venv,
+                PATH=f"{venv}/bin:{rt_env['PATH']}",
+                PPU_CI_SOURCE_ROOT=str(sail_root),
+                WHEELS_DIR=str(cand_wheels),
+                RESULTS_DIR=str(cand_art),
+                PPU_RECIPE_SOURCE_SHA=sail_sha,
+                EXPECTED_VLLM_COMMIT=cand,
+                EXPECTED_SAIL_COMMIT=sail_sha,
+                REQUIRE_PR_ARTIFACT="false",
+                MODEL_ID="Qwen/Qwen3.8-27B",
+                RECIPE_PATH="tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml",
+                POLICY_PATH="tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml",
+                TIER="fast_sanity",
+                PPU_CI_DEVICE_COUNT="1",
+                PPU_CI_RECIPE_HARDWARE="zhenwu_m890",
+                NVIDIA_VISIBLE_DEVICES="void",
+            )
+            if cand != pin:
+                rt_env["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] = cand
+            else:
+                rt_env.pop("VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT", None)
+            smoke_cmd = ["bash", str(sail_root / "scripts/ci/ppu_e2e_recipe_sanity.sh")]
+        else:
+            rt_env["PPU_CI_OWNED_CONTAINERS_FILE"] = str(owned_ledgers[0])
+            _record_owned_container(owned_ledgers, smoke_container)
+            smoke_cmd = [
                 "bash",
                 str(sail_root / "scripts" / "ci" / "ppu_runtime_container.sh"),
                 "recipe-sanity",
-            ],
+            ]
+        smoke_proc = subprocess.Popen(
+            smoke_cmd,
             env=rt_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -8735,6 +8846,9 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             )
         except BaseException:
             smoke_interrupted = True
+            if in_container:
+                _stop_pod_probe(smoke_proc, terminate_grace_sec)
+                raise
             try:
                 os.killpg(smoke_proc.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -8789,53 +8903,56 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 is_public_plugin_interface=False,
             )
             result_rc = 1
-    except _ProbeSignalTermination:
-        result_rc = 143
-    except subprocess.TimeoutExpired:
-        if build_interrupted and not smoke_interrupted:
+    except (_ProbeSignalTermination, subprocess.TimeoutExpired) as exc:
+        if in_container or isinstance(exc, subprocess.TimeoutExpired):
             _write_probe_result(
                 output_json,
                 status="infra_error",
-                stage="wheel_build",
-                target_signature="VLLM_TARGET_DEVICE=empty",
-                is_public_plugin_interface=True,
+                stage=probe_stage,
+                target_signature="VLLM_TARGET_DEVICE=empty"
+                if probe_stage == "wheel_build"
+                else "Qwen/Qwen3.8-27B",
+                is_public_plugin_interface=probe_stage == "wheel_build",
             )
-        else:
-            _write_probe_result(
-                output_json,
-                status="infra_error",
-                stage="ppu_probe_smoke",
-                target_signature="Qwen/Qwen3.8-27B",
-                is_public_plugin_interface=False,
-            )
-        result_rc = 2
+        result_rc = 143 if isinstance(exc, _ProbeSignalTermination) else 2
     finally:
         if installed_sigterm:
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm_handler)
             except ValueError:
                 pass
-        if build_interrupted and not _force_remove_docker_container(
-            build_container,
-            run_id=run_id,
-            run_attempt=run_attempt,
-            host_ledgers=owned_ledgers,
+        if (
+            not in_container
+            and build_interrupted
+            and not _force_remove_docker_container(
+                build_container,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                host_ledgers=owned_ledgers,
+            )
         ):
             cleanup_failed = True
-        if smoke_interrupted and not _force_remove_docker_container(
-            smoke_container,
-            cand_art / "container-id.txt",
-            run_id=run_id,
-            run_attempt=run_attempt,
-            host_ledgers=owned_ledgers,
+        if (
+            not in_container
+            and smoke_interrupted
+            and not _force_remove_docker_container(
+                smoke_container,
+                cand_art / "container-id.txt",
+                run_id=run_id,
+                run_attempt=run_attempt,
+                host_ledgers=owned_ledgers,
+            )
         ):
             cleanup_failed = True
-        _cleanup_dir_with_docker_fallback(
-            cand_wheels, build_image=build_image, uid=uid, gid=gid
-        )
-        _cleanup_dir_with_docker_fallback(
-            cand_art, build_image=build_image, uid=uid, gid=gid
-        )
+        if in_container:
+            for path in (cand_wheels, cand_art, build_work):
+                if path is not None:
+                    shutil.rmtree(path, ignore_errors=True)
+        else:
+            for path in (cand_wheels, cand_art):
+                _cleanup_dir_with_docker_fallback(
+                    path, build_image=build_image, uid=uid, gid=gid
+                )
     if cleanup_failed and result_rc is not None:
         _write_probe_result(
             output_json,
@@ -9071,7 +9188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ppu_probe.add_argument("--sail-wheels-dir", type=Path, required=True)
     p_ppu_probe.add_argument("--bisect-dir", type=Path, required=True)
     p_ppu_probe.add_argument("--candidate-sha", required=True)
-    p_ppu_probe.add_argument("--build-image", required=True)
+    p_ppu_probe.add_argument("--build-image", default="")
+    p_ppu_probe.add_argument("--in-container", action="store_true")
     p_ppu_probe.add_argument(
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
@@ -9119,6 +9237,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bisect_dir=args.bisect_dir,
             candidate_sha=args.candidate_sha,
             build_image=args.build_image,
+            in_container=args.in_container,
             verified_pin=verified_pin,
             pip_index_url=args.pip_index_url,
             output_json=args.output_json,
@@ -9360,7 +9479,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         def _shell_probe(candidate_sha: str) -> ProbeOutcome:
-            probe_json = args.output_json.parent / f"probe-{candidate_sha[:12]}.json"
+            probe_dir = Path(
+                os.getenv("SAIL_BISECT_WORK_DIR") or args.output_json.parent
+            )
+            probe_json = probe_dir / f"probe-{candidate_sha[:12]}.json"
             probe_json.unlink(missing_ok=True)
             child_env = dict(os.environ)
             child_env["CANDIDATE_SHA"] = candidate_sha
