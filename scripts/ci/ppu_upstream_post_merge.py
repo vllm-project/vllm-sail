@@ -26,6 +26,7 @@ import math
 import os
 import re
 import runpy
+import shlex
 import shutil
 import signal
 import stat
@@ -41,7 +42,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from fnmatch import fnmatchcase
 from importlib import import_module, metadata
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -7664,21 +7664,86 @@ def _canonical_dist(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _numpy_protected_packages(constraint_file: str | None) -> set[str]:
+def _split_constraint_spec(raw: str) -> list[str]:
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return raw.split()
+
+
+def _normalize_pip_constraint_env(raw: str, cwd: Path) -> str:
+    resolved = [
+        tok if "://" in tok else str(Path(cwd, tok).absolute())
+        for tok in _split_constraint_spec(raw)
+    ]
+    return shlex.join(resolved)
+
+
+def _numpy_protected_packages(constraint_spec: str | None) -> set[str]:
     # Load the same SDK inventory as the image snapshot, without putting the
     # checkout on the probe interpreter's import path.
     stack = runpy.run_path(str(Path(__file__).with_name("ppu_image_stack.py")))
     protected = _NUMPY_SCAN_EXCLUDED | {
         _canonical_dist(name) for name in stack["PROTECTED_PACKAGES"]
     }
-    if constraint_file:
-        path = Path(constraint_file)
-        if not path.is_symlink() and path.is_file() and os.access(path, os.R_OK):
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-                req = line.partition("#")[0].strip()
-                if req and not req.startswith("-"):
-                    name = re.split(r"[=<>!~;@ \t\[]", req, maxsplit=1)[0]
-                    protected.add(_canonical_dist(name))
+    if not constraint_spec:
+        return protected
+
+    visited: set[Path] = set()
+
+    def _visit(path: Path) -> None:
+        if path.is_symlink() or not path.is_file() or not os.access(path, os.R_OK):
+            return
+        resolved = path.resolve()
+        if resolved in visited:
+            return
+        visited.add(resolved)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        logical_lines: list[str] = []
+        buf = ""
+        for raw_line in text.splitlines():
+            stripped_nl = raw_line.rstrip("\r\n")
+            if not buf and stripped_nl.lstrip().startswith("#"):
+                continue
+            if stripped_nl.endswith("\\"):
+                buf += stripped_nl[:-1]
+                continue
+            logical_lines.append(buf + stripped_nl)
+            buf = ""
+        if buf:
+            logical_lines.append(buf)
+
+        for raw_line in logical_lines:
+            req = re.sub(r"(^|\s+)#.*$", "", raw_line).strip()
+            if not req:
+                continue
+            tokens = _split_constraint_spec(req)
+            if not tokens:
+                continue
+            head = tokens[0]
+            target: str | None = None
+            if (
+                head in ("-c", "--constraint", "-r", "--requirement")
+                and len(tokens) >= 2
+            ):
+                target = tokens[1]
+            elif head.startswith(("--constraint=", "--requirement=")):
+                target = head.split("=", 1)[1]
+            elif (head.startswith("-c") or head.startswith("-r")) and len(head) > 2:
+                target = head[2:]
+            if target is not None:
+                if "://" not in target:
+                    _visit(path.parent / target)
+                continue
+            if req.startswith("-"):
+                continue
+            name = re.split(r"[=<>!~;@ \t\[]", req, maxsplit=1)[0]
+            if name:
+                protected.add(_canonical_dist(name))
+
+    for entry in _split_constraint_spec(constraint_spec):
+        if "://" not in entry:
+            _visit(Path(entry))
     return protected
 
 
@@ -7696,6 +7761,23 @@ def _below_numpy2_floor(installed: str, floor: str) -> bool:
 
         return release(installed) < release(floor)
     return Version(installed) < Version(floor)
+
+
+def _file_has_any_marker(
+    path: Any, markers: tuple[bytes, ...], chunk_size: int = 1024 * 1024
+) -> bool:
+    overlap = max((len(marker) for marker in markers), default=1) - 1
+    tail = b""
+    try:
+        with path.open("rb") as stream:
+            while chunk := stream.read(chunk_size):
+                buf = tail + chunk
+                if any(marker in buf for marker in markers):
+                    return True
+                tail = buf[-overlap:] if overlap > 0 else b""
+    except OSError:
+        return False
+    return False
 
 
 def _numpy_extension_modules(dist: metadata.Distribution) -> Iterator[str]:
@@ -7716,20 +7798,19 @@ def _numpy_extension_modules(dist: metadata.Distribution) -> Iterator[str]:
             or not stem.isidentifier()
         ):
             continue
-        try:
-            with dist.locate_file(f).open("rb") as stream:
-                data = stream.read(16 * 1024 * 1024)
-        except OSError:
-            continue
-        if any(marker in data for marker in markers):
+        if _file_has_any_marker(dist.locate_file(f), markers):
             yield ".".join((*f.parts[:-1], stem))
 
 
 def _numpy_abi_failure(dist: metadata.Distribution) -> str:
-    for module in islice(_numpy_extension_modules(dist), 8):
+    seen: set[str] = set()
+    for module in _numpy_extension_modules(dist):
         top = module.partition(".")[0]
         parent = module.rpartition(".")[0] or top
         for mod in dict.fromkeys((top, parent, module)):
+            if mod in seen:
+                continue
+            seen.add(mod)
             try:
                 import_module(mod)
             except Exception as exc:
@@ -7751,14 +7832,14 @@ def _numpy_abi_failure(dist: metadata.Distribution) -> str:
     return ""
 
 
-def _probe_numpy_binaries() -> tuple[set[str], set[str], list[str]]:
+def _probe_numpy_binaries() -> tuple[set[str], set[str], list[str], dict[str, str]]:
     upgrades: set[str] = set()
     failures: set[str] = set()
     diagnostics: list[str] = []
     try:
         np_ver = metadata.version("numpy")
     except metadata.PackageNotFoundError:
-        return upgrades, failures, diagnostics
+        return upgrades, failures, diagnostics, {}
     major = re.match(r"\s*(\d+)", np_ver)
     numpy_major = int(major[1]) if major else 0
     protected = _numpy_protected_packages(os.environ.get("PIP_CONSTRAINT"))
@@ -7792,11 +7873,17 @@ def _probe_numpy_binaries() -> tuple[set[str], set[str], list[str]]:
                     f"{type(exc).__name__}: {exc}",
                 )
 
-    named_dists = (
-        (_canonical_dist(dist.metadata.get("Name", "")), dist)
-        for dist in metadata.distributions()
+    named_dists = sorted(
+        (
+            (_canonical_dist(dist.metadata.get("Name", "")), dist)
+            for dist in metadata.distributions()
+        ),
+        key=lambda item: item[0],
     )
-    for name, dist in sorted(named_dists, key=lambda item: item[0]):
+    protected_versions: dict[str, str] = {"numpy": np_ver}
+    for name, dist in named_dists:
+        if name in protected and dist.version:
+            protected_versions.setdefault(name, dist.version)
         if name and name not in skip and (error := _numpy_abi_failure(dist)):
             record(name, name, f"{name}=={dist.version} under numpy=={np_ver} {error}")
 
@@ -7807,16 +7894,15 @@ def _probe_numpy_binaries() -> tuple[set[str], set[str], list[str]]:
     else:
         try:
             np = import_module("numpy")
-            if hasattr(np, "zeros") and hasattr(np, "float32"):
-                torch = import_module("torch")
-                torch.from_numpy(np.zeros(1, dtype=np.float32)).numpy()
+            torch = import_module("torch")
+            torch.from_numpy(np.zeros(1, dtype=np.float32)).numpy()
         except Exception as exc:
             record(
                 "torch",
                 "torch",
                 f"torch=={torch_ver} interop with numpy=={np_ver}: {type(exc).__name__}: {exc}",
             )
-    return upgrades, failures, diagnostics
+    return upgrades, failures, diagnostics, protected_versions
 
 
 # Run only the probe in the target Python. Keep stdout exclusively for the
@@ -7826,10 +7912,11 @@ import json, os, runpy
 with os.fdopen(os.dup(1), 'w', encoding='utf-8') as report:
     os.dup2(2, 1)
     probe = runpy.run_path({str(Path(__file__).resolve())!r})['_probe_numpy_binaries']
-    upgrades, failures, diagnostics = probe()
+    upgrades, failures, diagnostics, protected_versions = probe()
     ok = not upgrades and not failures
     print(json.dumps(dict(ok=ok, upgrade_specs=sorted(upgrades),
-                          protected_failures=sorted(failures), diagnostics=diagnostics)), file=report)
+                          protected_failures=sorted(failures), diagnostics=diagnostics,
+                          protected_versions=protected_versions)), file=report)
 raise SystemExit(11 if failures else 0 if ok else 10)
 """
 
@@ -7846,6 +7933,12 @@ def _numpy_probe_report(stdout: str) -> dict[str, Any]:
             isinstance(entry, str) for entry in report[key]
         ):
             return {}
+    protected_versions = report.get("protected_versions")
+    if not isinstance(protected_versions, dict) or not all(
+        isinstance(k, str) and k and isinstance(v, str) and v
+        for k, v in protected_versions.items()
+    ):
+        return {}
     return report
 
 
@@ -7862,7 +7955,7 @@ def _ensure_numpy_binary_compat(
     probe_env = {k: v for k, v in base_env.items() if k != "PYTHONPATH"}
     if constraint := probe_env.get("PIP_CONSTRAINT"):
         # pip interprets relative paths from cwd; the probe runs in /tmp.
-        probe_env["PIP_CONSTRAINT"] = str(Path(cwd, constraint).absolute())
+        probe_env["PIP_CONSTRAINT"] = _normalize_pip_constraint_env(constraint, cwd)
 
     def _run_probe() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -7893,6 +7986,7 @@ def _ensure_numpy_binary_compat(
         return 2 if is_infra else 1
 
     upgraded = False
+    initial_protected_versions: dict[str, str] = {}
     while True:
         try:
             probe = _run_probe()
@@ -7909,6 +8003,19 @@ def _ensure_numpy_binary_compat(
             and not specs
             and not report["protected_failures"]
         ):
+            if upgraded and report["protected_versions"] != initial_protected_versions:
+                before = initial_protected_versions
+                after = report["protected_versions"]
+                drifted = [
+                    f"{pkg}: {before.get(pkg, '<missing>')} -> {after.get(pkg, '<missing>')}"
+                    for pkg in sorted(before.keys() | after.keys())
+                    if before.get(pkg) != after.get(pkg)
+                ]
+                return _fail_compat(
+                    "ERROR: protected package(s) changed during NumPy compatibility upgrade: "
+                    + ", ".join(drifted),
+                    is_infra=False,
+                )
             return 0
         if (
             upgraded
@@ -7927,6 +8034,7 @@ def _ensure_numpy_binary_compat(
                 and _is_infra_process_failure(rc, probe.stderr, probe.stdout),
             )
 
+        initial_protected_versions = dict(report["protected_versions"])
         protected = _numpy_protected_packages(probe_env.get("PIP_CONSTRAINT"))
         for spec in specs:
             if (
@@ -7938,16 +8046,36 @@ def _ensure_numpy_binary_compat(
                     is_infra=False,
                 )
         index_args = ["--index-url", eff_idx] if eff_idx else []
-        cmd = [py_exe, "-m", "pip", "install", "-q", *index_args, "--upgrade", *specs]
-        try:
-            up_proc = _run_pip_install_with_retry(
-                cmd, cwd=str(cwd), env=base_env, timeout_sec=timeout_sec
+        with tempfile.TemporaryDirectory(prefix="numpy-compat-guard-") as guard_dir:
+            guard_constraints = Path(guard_dir) / "protected-constraints.txt"
+            guard_constraints.write_text(
+                "".join(
+                    f"{pkg}==={ver}\n"
+                    for pkg, ver in sorted(initial_protected_versions.items())
+                ),
+                encoding="utf-8",
             )
-        except subprocess.TimeoutExpired:
-            return _fail_compat(
-                f"ERROR: NumPy compatibility upgrade timed out after {timeout_sec}s",
-                is_infra=True,
-            )
+            cmd = [
+                py_exe,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                *index_args,
+                "-c",
+                str(guard_constraints),
+                "--upgrade",
+                *specs,
+            ]
+            try:
+                up_proc = _run_pip_install_with_retry(
+                    cmd, cwd=str(cwd), env=base_env, timeout_sec=timeout_sec
+                )
+            except subprocess.TimeoutExpired:
+                return _fail_compat(
+                    f"ERROR: NumPy compatibility upgrade timed out after {timeout_sec}s",
+                    is_infra=True,
+                )
         if up_proc.returncode != 0:
             return _fail_compat(
                 (up_proc.stderr + "\n" + up_proc.stdout).strip()

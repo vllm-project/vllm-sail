@@ -10697,7 +10697,11 @@ def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
         observed_cmds.append(cmd_list)
         if post_merge._NUMPY_BINARY_PROBE_CODE in cmd_list:
             report = dict(
-                ok=True, upgrade_specs=[], protected_failures=[], diagnostics=[]
+                ok=True,
+                upgrade_specs=[],
+                protected_failures=[],
+                diagnostics=[],
+                protected_versions={},
             )
             return subprocess.CompletedProcess(cmd_list, 0, json.dumps(report), "")
         if (
@@ -11449,11 +11453,14 @@ def test_numpy_guard_batches_all_installed_floor_upgrades(
         _install_fake_dist(site, name, old, module, body)
 
     calls = []
+    guard_texts = []
 
     def upgrade(cmd, *, cwd, env, timeout_sec):
         calls.append(cmd[1:])
         assert cwd == str(tmp_path) and timeout_sec == 321
         assert env["PIP_CONSTRAINT"] == str(tmp_path / "constraints.txt")
+        c_idx = cmd.index("-c")
+        guard_texts.append(Path(cmd[c_idx + 1]).read_text(encoding="utf-8"))
         for name, _, floor, module in packages:
             _install_fake_dist(site, name, floor, module, 'print("import chatter")')
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -11461,18 +11468,18 @@ def test_numpy_guard_batches_all_installed_floor_upgrades(
     monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
     assert ensure() == 0
     specs = sorted(f"{name}>={floor}" for name, _, floor, _ in packages)
-    assert calls == [
-        [
-            "-m",
-            "pip",
-            "install",
-            "-q",
-            "--index-url",
-            "https://mirror.example/simple",
-            "--upgrade",
-            *specs,
-        ]
+    assert len(calls) == 1
+    assert calls[0][:6] == [
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "--index-url",
+        "https://mirror.example/simple",
     ]
+    assert calls[0][6] == "-c"
+    assert calls[0][8:] == ["--upgrade", *specs]
+    assert guard_texts == ["numpy===2.4.0\n"]
 
 
 @pytest.mark.parametrize(
@@ -11568,7 +11575,9 @@ def test_numpy_guard_never_upgrades_broken_torch_interop(numpy_probe_site, tmp_p
     assert "torch==2.13.0 interop" in result["error_summary"]
 
 
-def test_numpy_scanner_filters_files_and_caps_module_imports(tmp_path, monkeypatch):
+def test_numpy_scanner_filters_files_and_scans_all_modules_past_16mib(
+    tmp_path, monkeypatch
+):
     info = _install_fake_dist(tmp_path, "codec", "1.0", "codec.__init__")
     records = [
         "codec/bundled.libs/lib.so",
@@ -11579,18 +11588,32 @@ def test_numpy_scanner_filters_files_and_caps_module_imports(tmp_path, monkeypat
         "codec/not-python.so",
         "codec/plugin.pyd",
         "codec/no_marker.so",
-        *(f"codec/plugins/mod{i}.abi3.so" for i in range(9)),
+        "codec/plugins/boundary.abi3.so",
+        *(f"codec/plugins/mod{i}.abi3.so" for i in range(10)),
     ]
     for record in records:
         path = tmp_path / record
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"" if "no_marker" in record else b"numpy.core.multiarray")
+        if "no_marker" in record:
+            content = b""
+        elif record.endswith("boundary.abi3.so"):
+            # Straddle the 1 MiB chunk read boundary.
+            content = b"\x00" * (1024 * 1024 - 10) + b"numpy.core._multiarray_umath"
+        elif record.endswith("mod9.abi3.so"):
+            # Regression: markers beyond 16 MiB must still be detected.
+            content = b"\x00" * (17 * 1024 * 1024) + b"numpy.core._multiarray_umath"
+        else:
+            content = b"numpy.core.multiarray"
+        path.write_bytes(content)
     (info / "RECORD").write_text("".join(f"{record},,\n" for record in records))
     probed = []
+    fail_on_mod9 = False
 
     def import_ext(mod):
         probed.append(mod)
-        if mod.startswith("codec.plugins.mod"):
+        if fail_on_mod9 and mod == "codec.plugins.mod9":
+            raise ValueError("numpy.dtype size changed")
+        if mod.startswith("codec.plugins."):
             raise ImportError("unrelated missing codec library")
 
     monkeypatch.setattr(post_merge, "import_module", import_ext)
@@ -11599,8 +11622,192 @@ def test_numpy_scanner_filters_files_and_caps_module_imports(tmp_path, monkeypat
     assert set(probed) == {
         "codec",
         "codec.plugins",
-        *(f"codec.plugins.mod{i}" for i in range(8)),
+        "codec.plugins.boundary",
+        *(f"codec.plugins.mod{i}" for i in range(10)),
     }
+
+    fail_on_mod9 = True
+    err = post_merge._numpy_abi_failure(dist)
+    assert "codec.plugins.mod9" in err and "numpy.dtype size changed" in err
+
+
+def test_numpy_guard_fails_closed_when_torch_interop_missing_zeros(
+    numpy_probe_site, tmp_path
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy", "")
+    _install_fake_dist(site, "torch", "2.13.0", "torch", "def from_numpy(a): return a")
+    assert ensure() == 1
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "fail"
+    assert "torch==2.13.0 interop" in result["error_summary"]
+
+
+@pytest.mark.parametrize("directive", ["-c", "-r", "--constraint="])
+def test_numpy_guard_respects_nested_and_cyclic_constraints_in_both_entrypoints(
+    tmp_path, monkeypatch, directive
+):
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+
+    inner = tmp_path / "inner.txt"
+    inner.write_text("joblib < 2\n-c cycle.txt\n", encoding="utf-8")
+    cycle = tmp_path / "cycle.txt"
+    cycle.write_text("-c inner.txt\n", encoding="utf-8")
+    outer = tmp_path / "constraints.txt"
+    if directive.endswith("="):
+        outer.write_text(f"{directive}inner.txt\n", encoding="utf-8")
+    else:
+        outer.write_text(f"{directive} inner.txt\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(outer))
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("numpy\n", encoding="utf-8")
+
+    fake_site = tmp_path / "fake-site"
+    fake_site.mkdir()
+    _install_fake_dist(fake_site, "numpy", "2.4.0", "numpy", "")
+    _install_fake_dist(fake_site, "joblib", "1.1.1", "joblib", "")
+
+    pip_log = tmp_path / "pip-calls.log"
+    fake_py = tmp_path / "fake-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  printf '%s\\n' "$*" >> "{pip_log}"
+  exit 0
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exec env PYTHONPATH="{fake_site}" {sys.executable} -BS "$@"
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    deps_out = tmp_path / "deps-nested.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=deps_out,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    assert not any("--upgrade" in ln for ln in pip_log.read_text().splitlines())
+    assert "joblib==" in json.loads(deps_out.read_text())["error_summary"]
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "init"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    pip_log.unlink(missing_ok=True)
+    sdk_calls = []
+    bisect_out = tmp_path / "bisect-nested.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "run_sdk_cpu_fast_check",
+            lambda **kw: sdk_calls.append(kw["target_sha"]) or 0,
+        )
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=cand_sha,
+                verified_pin=cand_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=bisect_out,
+                python_exe=str(fake_py),
+            )
+            == 1
+        )
+    assert sdk_calls == []
+    assert not any("--upgrade" in ln for ln in pip_log.read_text().splitlines())
+    assert "joblib==" in json.loads(bisect_out.read_text())["error_summary"]
+
+
+@pytest.mark.parametrize("mutate_numpy", [False, True])
+def test_numpy_guard_pins_protected_versions_and_rejects_transitive_drift(
+    numpy_probe_site, tmp_path, monkeypatch, mutate_numpy
+):
+    site, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text("torch===2.13.0\n", encoding="utf-8")
+    _install_fake_dist(
+        site,
+        "numpy",
+        "1.26.4",
+        "numpy",
+        "float32 = float\ndef zeros(n, dtype): return []",
+    )
+    _install_fake_dist(
+        site, "torch", "2.13.0", "torch", "def from_numpy(a): return a\n"
+    )
+    _install_fake_dist(
+        site, "scipy", "1.11.3", "scipy.optimize", 'raise ValueError("broken")'
+    )
+    # Attach numpy-like numpy() method expectation cleanly.
+    (site / "torch.py").write_text(
+        "class _T:\n    def numpy(self): return []\ndef from_numpy(a): return _T()\n",
+        encoding="utf-8",
+    )
+
+    guard_contents = []
+
+    def upgrade(cmd, *, cwd, env, timeout_sec):
+        assert env["PIP_CONSTRAINT"] == str(tmp_path / "constraints.txt")
+        c_idx = cmd.index("-c")
+        guard_contents.append(Path(cmd[c_idx + 1]).read_text(encoding="utf-8"))
+        _install_fake_dist(site, "scipy", "1.17.0", "scipy.optimize", "")
+        if mutate_numpy:
+            _install_fake_dist(
+                site,
+                "numpy",
+                "2.4.6",
+                "numpy",
+                "float32 = float\ndef zeros(n, dtype): return []",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    rc = ensure()
+    assert guard_contents == ["numpy===1.26.4\ntorch===2.13.0\n"]
+    if mutate_numpy:
+        assert rc == 1
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "numpy: 1.26.4 -> 2.4.6" in result["error_summary"]
+    else:
+        assert rc == 0
 
 
 @pytest.mark.parametrize("reprobe", [False, True])
@@ -11623,7 +11830,11 @@ def test_numpy_guard_rejects_invalid_reports_and_upgrade_specs(
     _, ensure = numpy_probe_site
     (tmp_path / "constraints.txt").write_text("custom-pkg===1.0\n")
     valid = dict(
-        ok=False, upgrade_specs=["joblib"], protected_failures=[], diagnostics=[]
+        ok=False,
+        upgrade_specs=["joblib"],
+        protected_failures=[],
+        diagnostics=[],
+        protected_versions={"numpy": "2.4.0"},
     )
     replies = [(10, json.dumps(valid))] if reprobe else []
     payload = {**valid, "ok": ok, "upgrade_specs": specs}
@@ -11661,7 +11872,11 @@ def test_numpy_guard_timeout_is_infra_error(
         if phase == "upgrade":
             return subprocess.CompletedProcess(cmd, 0, "", "")
         report = dict(
-            ok=False, upgrade_specs=["joblib"], protected_failures=[], diagnostics=[]
+            ok=False,
+            upgrade_specs=["joblib"],
+            protected_failures=[],
+            diagnostics=[],
+            protected_versions={"numpy": "2.4.0"},
         )
         return subprocess.CompletedProcess(cmd, 10, json.dumps(report), "")
 
@@ -11788,10 +12003,10 @@ exec {sys.executable} "$@"
     )
     calls_fixed = pip_log.read_text(encoding="utf-8").splitlines()
     assert len(calls_fixed) == 3
-    assert (
-        calls_fixed[-1]
-        == "-m pip install -q --index-url https://mirrors.example/simple --upgrade scipy>=1.14.1"
+    assert calls_fixed[-1].startswith(
+        "-m pip install -q --index-url https://mirrors.example/simple -c "
     )
+    assert calls_fixed[-1].endswith(" --upgrade scipy>=1.14.1")
     assert state_file.read_text(encoding="utf-8") == "upgraded"
 
     # 3. Init git repo for run_cpu_bisect_probe: verifies exact call order + both passing & fail-closed signal paths
