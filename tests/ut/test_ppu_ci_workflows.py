@@ -25,7 +25,7 @@ DEFAULT_REF_GUARD = (
 )
 BUILD_IMAGE = (
     "download.t-head.cn/docker_release/pytorch@sha256:"
-    "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
+    "d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b"
 )
 EXPECTED_CLUSTER_RUN_USES = (
     "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
@@ -212,6 +212,16 @@ def test_ppu_jobs_use_cluster_builds_and_slim_preparation():
         job = workflow(filename)["jobs"][job_id]
         assert job["runs-on"] == "sail-cluster"
         assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+
+
+def test_canary_uses_default_sdk_build_image_for_build_and_cpu_check():
+    canary = workflow("upstream-canary.yaml")["jobs"]
+    assert canary["build"]["with"]["build_image"] == BUILD_IMAGE
+    assert canary["cpu-fast-check"]["container"]["image"] == BUILD_IMAGE
+    build = workflow("_ppu-build.yaml")["jobs"]["build"]
+    default = "${{ inputs.build_image || '" + BUILD_IMAGE + "' }}"
+    assert build["container"]["image"] == default
+    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == default
 
 
 def test_controller_filters_comments_serializes_all_commands_and_reports_failure():

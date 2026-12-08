@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import logging
@@ -8594,7 +8595,7 @@ PY
   printf '%s\\n' "$*" >> "{pip_log}"
   exit 0
 fi
-exec {sys.executable} "$@"
+exec {sys.executable} -S "$@"
 """,
         encoding="utf-8",
     )
@@ -10143,7 +10144,7 @@ PY
   printf '%s\\n' "$*" >> "{pip_log}"
   exit 0
 fi
-exec {sys.executable} "$@"
+exec {sys.executable} -S "$@"
 """,
         encoding="utf-8",
     )
@@ -10385,7 +10386,7 @@ PY
   printf '%s\\n' "$*" >> "{bisect_pip_log}"
   exit 0
 fi
-exec {sys.executable} "$@"
+exec {sys.executable} -S "$@"
 """,
         encoding="utf-8",
     )
@@ -10694,6 +10695,11 @@ def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
     def _fake_probe_exec(cmd, **kwargs):
         cmd_list = [str(c) for c in cmd]
         observed_cmds.append(cmd_list)
+        if post_merge._NUMPY_BINARY_PROBE_CODE in cmd_list:
+            report = dict(
+                ok=True, upgrade_specs=[], protected_failures=[], diagnostics=[]
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, json.dumps(report), "")
         if (
             cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
             and cmd_list[4] == "add"
@@ -11312,7 +11318,7 @@ raise SystemExit(1)
     empty_wheels_dir.mkdir()
     missing_whl_py = tmp_path / "fake-ok-pip-py.sh"
     missing_whl_py.write_text(
-        "#!/usr/bin/env bash\nexit 0\n",
+        f'#!/usr/bin/env bash\nif [[ "$1" == "-c" ]]; then exec "{sys.executable}" -S "$@"; fi\n',
         encoding="utf-8",
     )
     missing_whl_py.chmod(0o755)
@@ -11374,6 +11380,299 @@ raise SystemExit(1)
     assert "target_signature=unspecified" in silent_err
 
 
+def _install_fake_dist(site, name, version, module, source=""):
+    normalized = name.replace("-", "_")
+    for old in site.glob(f"{normalized}-*.dist-info"):
+        shutil.rmtree(old)
+    info = site / f"{normalized}-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
+    )
+    path = site.joinpath(*module.split(".")).with_suffix(".py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return info
+
+
+@pytest.fixture
+def numpy_probe_site(tmp_path):
+    """Run the real probe with only the synthetic site and the standard library."""
+    site = tmp_path / "site"
+    site.mkdir()
+    python = tmp_path / "probe-python"
+    python.write_text(
+        '#!/bin/bash\nset -eu\n[[ "$1" == -c && "$PWD" -ef /tmp && -z "${PYTHONPATH+x}" ]]\n'
+        f'exec env PYTHONPATH="{site}" "{sys.executable}" -BS "$@"\n'
+    )
+    python.chmod(0o755)
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("# Image constraints\n")
+
+    def ensure():
+        return post_merge._ensure_numpy_binary_compat(
+            py_exe=str(python),
+            cwd=tmp_path,
+            base_env={
+                **os.environ,
+                "PIP_CONSTRAINT": str(constraints),
+                "PYTHONPATH": ".",
+            },
+            eff_idx="https://mirror.example/simple",
+            output_json=tmp_path / "result.json",
+            timeout_sec=321,
+        )
+
+    return site, ensure
+
+
+def test_numpy_guard_batches_all_installed_floor_upgrades(
+    numpy_probe_site, tmp_path, monkeypatch
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy")
+    packages = [
+        ("scipy", "1.11.3", "1.14.1", "scipy.optimize"),
+        ("scikit-learn", "1.3.2", "1.5.0", "sklearn.metrics"),
+        ("joblib", "1.1.1", "1.2.0", "joblib"),
+        ("numba", "0.59.1", "0.60.0", "numba"),
+        ("llvmlite", "0.42.0", "0.43.0", "llvmlite.binding"),
+        ("resampy", "0.4.2", "0.4.3", "resampy"),
+        ("tifffile", "2022.10.10", "2024.5.10", "tifffile"),
+    ]
+    for name, old, _, module in packages:
+        body = (
+            'raise ValueError("numpy.dtype size changed")'
+            if name == "scikit-learn"
+            else ""
+        )
+        _install_fake_dist(site, name, old, module, body)
+
+    calls = []
+
+    def upgrade(cmd, *, cwd, env, timeout_sec):
+        calls.append(cmd[1:])
+        assert cwd == str(tmp_path) and timeout_sec == 321
+        assert env["PIP_CONSTRAINT"] == str(tmp_path / "constraints.txt")
+        for name, _, floor, module in packages:
+            _install_fake_dist(site, name, floor, module, 'print("import chatter")')
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    assert ensure() == 0
+    specs = sorted(f"{name}>={floor}" for name, _, floor, _ in packages)
+    assert calls == [
+        [
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--index-url",
+            "https://mirror.example/simple",
+            "--upgrade",
+            *specs,
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("np_ver", "sklearn_ver", "broken_import", "expected_rc"),
+    [
+        (None, "1.3.2", True, 0),
+        ("2.4.0", "1.5.0", False, 0),
+        ("1.26.4", "1.3.2", False, 0),
+        ("2.4.0", "1.3.2", False, 1),
+        ("2.4.0", "1.5.0", True, 1),
+        ("1.26.4", "1.3.2", True, 1),
+    ],
+)
+def test_numpy_guard_respects_installed_versions_imports_and_constraints(
+    numpy_probe_site, tmp_path, np_ver, sklearn_ver, broken_import, expected_rc
+):
+    site, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text(
+        "# Comment\n\n-r ignored.txt\n--no-index\n  Scikit_LEARN <2  # keep\n"
+    )
+    if np_ver:
+        _install_fake_dist(site, "numpy", np_ver, "numpy")
+    _install_fake_dist(
+        site,
+        "scikit-learn",
+        sklearn_ver,
+        "sklearn.metrics",
+        'raise ValueError("import failed")' if broken_import else "",
+    )
+    # The fixture's interpreter rejects any pip call.
+    assert ensure() == expected_rc
+    if expected_rc:
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "scikit-learn==" in result["error_summary"]
+
+
+@pytest.mark.parametrize("name, expected_rc", [("mystery-ext", 0), ("deep-gemm", 1)])
+def test_numpy_guard_detects_unlisted_binary_abi_failure(
+    numpy_probe_site, tmp_path, monkeypatch, name, expected_rc
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy")
+    package = name.replace("-", "_")
+    info = _install_fake_dist(
+        site,
+        name,
+        "0.1.0",
+        f"{package}.__init__",
+        'raise ValueError("numpy.dtype size changed, may indicate binary incompatibility. '
+        'Expected 96 from C header, got 88 from PyObject")',
+    )
+    native = f"{package}/_native.cpython-312-x86_64-linux-gnu.so"
+    (site / native).write_bytes(b"\x00numpy.dtype size changed\x00")
+    (info / "RECORD").write_text(f"{native},,\n")
+    calls = []
+
+    def upgrade(cmd, **kwargs):
+        calls.append(cmd[cmd.index("--upgrade") + 1 :])
+        (site / native).unlink()
+        _install_fake_dist(site, name, "0.2.0", f"{package}.__init__")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    assert ensure() == expected_rc
+    assert calls == ([[name]] if expected_rc == 0 else [])
+    if expected_rc:
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "numpy.dtype size changed" in result["error_summary"]
+
+
+def test_numpy_guard_never_upgrades_broken_torch_interop(numpy_probe_site, tmp_path):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(
+        site,
+        "numpy",
+        "2.4.0",
+        "numpy",
+        "float32 = float\ndef zeros(n, dtype): return []",
+    )
+    _install_fake_dist(
+        site,
+        "torch",
+        "2.13.0",
+        "torch",
+        "def from_numpy(a): raise RuntimeError('no bridge')",
+    )
+    _install_fake_dist(site, "joblib", "1.1.1", "joblib")
+    assert ensure() == 1
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "fail"
+    assert "torch==2.13.0 interop" in result["error_summary"]
+
+
+def test_numpy_scanner_filters_files_and_caps_module_imports(tmp_path, monkeypatch):
+    info = _install_fake_dist(tmp_path, "codec", "1.0", "codec.__init__")
+    records = [
+        "codec/bundled.libs/lib.so",
+        "codec/tests/fixture.so",
+        "codec/test/fixture.so",
+        "codec/__pycache__/fixture.so",
+        "codec/non-package/lib.so",
+        "codec/not-python.so",
+        "codec/plugin.pyd",
+        "codec/no_marker.so",
+        *(f"codec/plugins/mod{i}.abi3.so" for i in range(9)),
+    ]
+    for record in records:
+        path = tmp_path / record
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"" if "no_marker" in record else b"numpy.core.multiarray")
+    (info / "RECORD").write_text("".join(f"{record},,\n" for record in records))
+    probed = []
+
+    def import_ext(mod):
+        probed.append(mod)
+        if mod.startswith("codec.plugins.mod"):
+            raise ImportError("unrelated missing codec library")
+
+    monkeypatch.setattr(post_merge, "import_module", import_ext)
+    dist = importlib.metadata.PathDistribution(info)
+    assert post_merge._numpy_abi_failure(dist) == ""
+    assert set(probed) == {
+        "codec",
+        "codec.plugins",
+        *(f"codec.plugins.mod{i}" for i in range(8)),
+    }
+
+
+@pytest.mark.parametrize("reprobe", [False, True])
+@pytest.mark.parametrize(
+    "rc,ok,specs",
+    [
+        (0, None, []),  # No JSON on stdout
+        (10, None, []),
+        (0, False, []),
+        (0, True, ["joblib"]),
+        (10, False, []),
+        (10, False, ["--no-deps"]),
+        (10, False, ["FLASH_Attn.3>=1"]),
+        (10, False, ["Custom__Pkg"]),
+    ],
+)
+def test_numpy_guard_rejects_invalid_reports_and_upgrade_specs(
+    numpy_probe_site, tmp_path, monkeypatch, rc, ok, specs, reprobe
+):
+    _, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text("custom-pkg===1.0\n")
+    valid = dict(
+        ok=False, upgrade_specs=["joblib"], protected_failures=[], diagnostics=[]
+    )
+    replies = [(10, json.dumps(valid))] if reprobe else []
+    payload = {**valid, "ok": ok, "upgrade_specs": specs}
+    replies.append((rc, "" if ok is None else json.dumps(payload)))
+    installs = []
+
+    def run(cmd, **kwargs):
+        if "--upgrade" in cmd:
+            installs.append(cmd[cmd.index("--upgrade") + 1 :])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert kwargs["cwd"] == "/tmp" and kwargs["timeout"] == 120
+        status, stdout = replies.pop(0)
+        return subprocess.CompletedProcess(cmd, status, stdout, "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    assert ensure() == 1
+    assert installs == ([["joblib"]] if reprobe else [])
+    assert not replies
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert (result["status"], result["stage"]) == ("fail", "wheel_build")
+
+
+@pytest.mark.parametrize("timeout_at", ["probe", "upgrade", "reprobe"])
+def test_numpy_guard_timeout_is_infra_error(
+    numpy_probe_site, tmp_path, monkeypatch, timeout_at
+):
+    _, ensure = numpy_probe_site
+    phases = []
+
+    def run(cmd, **kwargs):
+        phase = "upgrade" if "--upgrade" in cmd else "reprobe" if phases else "probe"
+        phases.append(phase)
+        if phase == timeout_at:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if phase == "upgrade":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        report = dict(
+            ok=False, upgrade_specs=["joblib"], protected_failures=[], diagnostics=[]
+        )
+        return subprocess.CompletedProcess(cmd, 10, json.dumps(report), "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    assert ensure() == 2
+    assert phases[-1] == timeout_at
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "infra_error"
+    assert "timed out" in result["error_summary"]
+
+
 def test_cpu_deps_and_bisect_probe_upgrade_incompatible_scipy_after_numpy2(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11401,23 +11700,10 @@ def test_cpu_deps_and_bisect_probe_upgrade_incompatible_scipy_after_numpy2(
         shutil.rmtree(fake_site)
         fake_site.mkdir()
         if numpy_ver is not None:
-            (fake_site / f"numpy-{numpy_ver}.dist-info").mkdir()
-            (fake_site / f"numpy-{numpy_ver}.dist-info" / "METADATA").write_text(
-                f"Metadata-Version: 2.1\nName: numpy\nVersion: {numpy_ver}\n",
-                encoding="utf-8",
-            )
-            (fake_site / "numpy.py").write_text(
-                "inf = float('inf')\n", encoding="utf-8"
+            _install_fake_dist(
+                fake_site, "numpy", numpy_ver, "numpy", "inf = float('inf')\n"
             )
         if scipy_ver is not None:
-            (fake_site / f"scipy-{scipy_ver}.dist-info").mkdir()
-            (fake_site / f"scipy-{scipy_ver}.dist-info" / "METADATA").write_text(
-                f"Metadata-Version: 2.1\nName: scipy\nVersion: {scipy_ver}\n",
-                encoding="utf-8",
-            )
-            sp_pkg = fake_site / "scipy"
-            sp_pkg.mkdir()
-            (sp_pkg / "__init__.py").write_text("", encoding="utf-8")
             if scipy_mode == "ok":
                 body = "from numpy import inf\n"
             elif scipy_mode == "inf_error":
@@ -11426,7 +11712,7 @@ def test_cpu_deps_and_bisect_probe_upgrade_incompatible_scipy_after_numpy2(
                 body = "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"
             else:
                 body = "raise RuntimeError('post-upgrade still broken at internal.t-head.cn')\n"
-            (sp_pkg / "optimize.py").write_text(body, encoding="utf-8")
+            _install_fake_dist(fake_site, "scipy", scipy_ver, "scipy.optimize", body)
 
     pip_log = tmp_path / "pip-calls.log"
     state_file = tmp_path / "scipy-state.txt"
@@ -11448,6 +11734,8 @@ if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
   if [[ "$*" == *"scipy>=1.14.1"* ]]; then
     if [[ "$mode" == "broken_fixable" ]]; then
       {sys.executable} -c "from pathlib import Path; fs=Path('{fake_site}'); (fs/'scipy'/'optimize.py').write_text('from numpy import inf\\n')"
+      mv "{fake_site}"/scipy-*.dist-info "{fake_site}/scipy-1.14.1.dist-info"
+      printf 'Metadata-Version: 2.1\\nName: scipy\\nVersion: 1.14.1\\n' > "{fake_site}/scipy-1.14.1.dist-info/METADATA"
       printf 'upgraded' > "{state_file}"
     elif [[ "$mode" == "reprobe_sigterm" ]]; then
       {sys.executable} -c "from pathlib import Path; fs=Path('{fake_site}'); (fs/'scipy'/'optimize.py').write_text('import os, signal\\nos.kill(os.getpid(), signal.SIGTERM)\\n')"
@@ -11460,7 +11748,7 @@ PYEOF
   exit 0
 fi
 if [[ "${{1:-}}" == "-c" ]]; then
-  exec env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="{fake_site}" {sys.executable} -B "$@"
+  exec env PYTHONPATH="{fake_site}" {sys.executable} -BS "$@"
 fi
 exec {sys.executable} "$@"
 """,
@@ -11468,7 +11756,7 @@ exec {sys.executable} "$@"
     )
     fake_py.chmod(0o755)
 
-    # 1. Missing scipy or compatible scipy/numpy -> real _SCIPY_NUMPY_PROBE_CODE exits 0 with zero extra pip calls
+    # 1. Missing scipy -> real probe exits 0 with zero extra pip calls.
     _set_fake_packages(numpy_ver="2.4.0", scipy_ver=None, scipy_mode="ok")
     state_file.write_text("ok", encoding="utf-8")
     out_ok = tmp_path / "deps-ok.json"

@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import runpy
 import shutil
 import signal
 import stat
@@ -35,10 +36,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from fnmatch import fnmatchcase
+from importlib import import_module, metadata
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -7635,27 +7638,218 @@ def _write_probe_result(
     output_json.write_text(text, encoding="utf-8")
 
 
-_SCIPY_NUMPY_MIN_SPEC = "scipy>=1.14.1"
-_SCIPY_NUMPY_PROBE_CODE = (
-    "import importlib.metadata as md, sys\n"
-    "def _ver(pkg):\n"
-    "    try:\n"
-    "        return md.version(pkg)\n"
-    "    except md.PackageNotFoundError:\n"
-    "        return ''\n"
-    "np_v = _ver('numpy')\n"
-    "sp_v = _ver('scipy')\n"
-    "if not np_v or not sp_v:\n"
-    "    raise SystemExit(0)\n"
-    "try:\n"
-    "    import scipy.optimize  # noqa: F401\n"
-    "except Exception as exc:\n"
-    "    sys.stderr.write(f'scipy={sp_v} numpy={np_v}: {type(exc).__name__}: {exc}\\n')\n"
-    "    raise SystemExit(10)\n"
+_NUMPY2_COMPAT_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("scipy", "1.14.1", ("scipy.optimize",)),
+    ("scikit-learn", "1.5.0", ("sklearn.metrics",)),
+    ("joblib", "1.2.0", ("joblib",)),
+    ("numba", "0.60.0", ("numba",)),
+    ("llvmlite", "0.43.0", ("llvmlite.binding",)),
+    ("resampy", "0.4.3", ("resampy",)),
+    ("tifffile", "2024.5.10", ("tifffile",)),
+    ("pandas", "2.2.2", ("pandas",)),
+    ("pyarrow", "16.0.0", ("pyarrow",)),
+    ("matplotlib", "3.8.4", ("matplotlib",)),
+    ("contourpy", "1.2.1", ("contourpy",)),
+    ("h5py", "3.11.0", ("h5py",)),
+    ("bottleneck", "1.4.0", ("bottleneck",)),
+    ("numexpr", "2.10.0", ("numexpr",)),
+)
+_NUMPY_SCAN_EXCLUDED = {"numpy", "vllm", "vllm-sail"}
+_NUMPY_UPGRADE_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:>=[0-9]+(?:\.[0-9]+)*)?$"
 )
 
 
-def _ensure_scipy_numpy_compat(
+def _canonical_dist(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _numpy_protected_packages(constraint_file: str | None) -> set[str]:
+    # Load the same SDK inventory as the image snapshot, without putting the
+    # checkout on the probe interpreter's import path.
+    stack = runpy.run_path(str(Path(__file__).with_name("ppu_image_stack.py")))
+    protected = _NUMPY_SCAN_EXCLUDED | {
+        _canonical_dist(name) for name in stack["PROTECTED_PACKAGES"]
+    }
+    if constraint_file:
+        path = Path(constraint_file)
+        if not path.is_symlink() and path.is_file() and os.access(path, os.R_OK):
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                req = line.partition("#")[0].strip()
+                if req and not req.startswith("-"):
+                    name = re.split(r"[=<>!~;@ \t\[]", req, maxsplit=1)[0]
+                    protected.add(_canonical_dist(name))
+    return protected
+
+
+def _below_numpy2_floor(installed: str, floor: str) -> bool:
+    try:
+        from packaging.version import Version
+    except ImportError:
+
+        def release(version: str) -> tuple[int, ...]:
+            match = re.match(r"\d+(?:\.\d+)*", version)
+            parts = [int(v) for v in match[0].split(".")] if match else []
+            while parts and parts[-1] == 0:
+                parts.pop()
+            return tuple(parts)
+
+        return release(installed) < release(floor)
+    return Version(installed) < Version(floor)
+
+
+def _numpy_extension_modules(dist: metadata.Distribution) -> Iterator[str]:
+    markers = (
+        b"numpy.dtype size changed",
+        b"numpy.core.multiarray",
+        b"numpy.core._multiarray_umath",
+    )
+    for f in dist.files or ():
+        stem = f.name.split(".", 1)[0]
+        if (
+            f.suffix != ".so"
+            or any(
+                p.endswith(".libs") or p in {"tests", "test", "__pycache__"}
+                for p in f.parts
+            )
+            or not all(p.isidentifier() for p in f.parts[:-1])
+            or not stem.isidentifier()
+        ):
+            continue
+        try:
+            with dist.locate_file(f).open("rb") as stream:
+                data = stream.read(16 * 1024 * 1024)
+        except OSError:
+            continue
+        if any(marker in data for marker in markers):
+            yield ".".join((*f.parts[:-1], stem))
+
+
+def _numpy_abi_failure(dist: metadata.Distribution) -> str:
+    for module in islice(_numpy_extension_modules(dist), 8):
+        top = module.partition(".")[0]
+        parent = module.rpartition(".")[0] or top
+        for mod in dict.fromkeys((top, parent, module)):
+            try:
+                import_module(mod)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if (
+                    isinstance(exc, ValueError)
+                    and (
+                        "numpy.dtype size changed" in msg
+                        or "binary incompatibility" in msg
+                    )
+                ) or (
+                    isinstance(exc, ImportError | AttributeError | SystemError)
+                    and any(
+                        marker in msg
+                        for marker in ("numpy", "_array_api", "multiarray")
+                    )
+                ):
+                    return f"failed importing {mod}: {type(exc).__name__}: {exc}"
+    return ""
+
+
+def _probe_numpy_binaries() -> tuple[set[str], set[str], list[str]]:
+    upgrades: set[str] = set()
+    failures: set[str] = set()
+    diagnostics: list[str] = []
+    try:
+        np_ver = metadata.version("numpy")
+    except metadata.PackageNotFoundError:
+        return upgrades, failures, diagnostics
+    major = re.match(r"\s*(\d+)", np_ver)
+    numpy_major = int(major[1]) if major else 0
+    protected = _numpy_protected_packages(os.environ.get("PIP_CONSTRAINT"))
+
+    def record(name: str, spec: str, diagnostic: str) -> None:
+        canonical = _canonical_dist(name)
+        if canonical in protected:
+            failures.add(canonical)
+        else:
+            upgrades.add(spec)
+        diagnostics.append(diagnostic)
+
+    skip = _NUMPY_SCAN_EXCLUDED.copy()
+    for name, floor, modules in _NUMPY2_COMPAT_SPECS:
+        skip.add(_canonical_dist(name))
+        try:
+            ver = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+        spec = f"{name}>={floor}"
+        if numpy_major >= 2 and _below_numpy2_floor(ver, floor):
+            record(name, spec, f"{name}=={ver} < {floor} under numpy=={np_ver}")
+        for mod in modules:
+            try:
+                import_module(mod)
+            except Exception as exc:
+                record(
+                    name,
+                    spec,
+                    f"{name}=={ver} failed importing {mod} under numpy=={np_ver}: "
+                    f"{type(exc).__name__}: {exc}",
+                )
+
+    named_dists = (
+        (_canonical_dist(dist.metadata.get("Name", "")), dist)
+        for dist in metadata.distributions()
+    )
+    for name, dist in sorted(named_dists, key=lambda item: item[0]):
+        if name and name not in skip and (error := _numpy_abi_failure(dist)):
+            record(name, name, f"{name}=={dist.version} under numpy=={np_ver} {error}")
+
+    try:
+        torch_ver = metadata.version("torch")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        try:
+            np = import_module("numpy")
+            if hasattr(np, "zeros") and hasattr(np, "float32"):
+                torch = import_module("torch")
+                torch.from_numpy(np.zeros(1, dtype=np.float32)).numpy()
+        except Exception as exc:
+            record(
+                "torch",
+                "torch",
+                f"torch=={torch_ver} interop with numpy=={np_ver}: {type(exc).__name__}: {exc}",
+            )
+    return upgrades, failures, diagnostics
+
+
+# Run only the probe in the target Python. Keep stdout exclusively for the
+# report, even when imported extensions or their subprocesses write to fd 1.
+_NUMPY_BINARY_PROBE_CODE = f"""
+import json, os, runpy
+with os.fdopen(os.dup(1), 'w', encoding='utf-8') as report:
+    os.dup2(2, 1)
+    probe = runpy.run_path({str(Path(__file__).resolve())!r})['_probe_numpy_binaries']
+    upgrades, failures, diagnostics = probe()
+    ok = not upgrades and not failures
+    print(json.dumps(dict(ok=ok, upgrade_specs=sorted(upgrades),
+                          protected_failures=sorted(failures), diagnostics=diagnostics)), file=report)
+raise SystemExit(11 if failures else 0 if ok else 10)
+"""
+
+
+def _numpy_probe_report(stdout: str) -> dict[str, Any]:
+    try:
+        report = json.loads(stdout)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(report, dict) or not isinstance(report.get("ok"), bool):
+        return {}
+    for key in ("upgrade_specs", "protected_failures", "diagnostics"):
+        if not isinstance(report.get(key), list) or not all(
+            isinstance(entry, str) for entry in report[key]
+        ):
+            return {}
+    return report
+
+
+def _ensure_numpy_binary_compat(
     *,
     py_exe: str,
     cwd: Path,
@@ -7664,18 +7858,21 @@ def _ensure_scipy_numpy_compat(
     output_json: Path,
     timeout_sec: int,
 ) -> int:
-    """Upgrade stale pre-NumPy-2 ``scipy`` in the container if ``scipy.optimize`` fails to import."""
+    """Repair incompatible installed dependencies once, never the protected image stack."""
     probe_env = {k: v for k, v in base_env.items() if k != "PYTHONPATH"}
+    if constraint := probe_env.get("PIP_CONSTRAINT"):
+        # pip interprets relative paths from cwd; the probe runs in /tmp.
+        probe_env["PIP_CONSTRAINT"] = str(Path(cwd, constraint).absolute())
 
     def _run_probe() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [py_exe, "-c", _SCIPY_NUMPY_PROBE_CODE],
+            [py_exe, "-c", _NUMPY_BINARY_PROBE_CODE],
             cwd="/tmp",
             env=probe_env,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60,
+            timeout=120,
         )
 
     def _fail_compat(raw_diag: str, *, is_infra: bool) -> int:
@@ -7695,50 +7892,74 @@ def _ensure_scipy_numpy_compat(
         )
         return 2 if is_infra else 1
 
-    probe = _run_probe()
-    if probe.returncode == 0:
-        return 0
-    if probe.returncode != 10:
-        is_infra = _is_infra_process_failure(
-            probe.returncode, probe.stderr, probe.stdout
-        )
-        return _fail_compat(
-            (probe.stderr + "\n" + probe.stdout).strip()
-            or f"ERROR: scipy/numpy compatibility probe exited with rc={probe.returncode}",
-            is_infra=is_infra,
-        )
+    upgraded = False
+    while True:
+        try:
+            probe = _run_probe()
+        except subprocess.TimeoutExpired:
+            return _fail_compat(
+                "ERROR: NumPy compatibility probe timed out after 120s", is_infra=True
+            )
+        rc = probe.returncode
+        report = _numpy_probe_report(probe.stdout)
+        specs = sorted(set(report.get("upgrade_specs", [])))
+        if (
+            rc == 0
+            and report.get("ok")
+            and not specs
+            and not report["protected_failures"]
+        ):
+            return 0
+        if (
+            upgraded
+            or rc != 10
+            or not specs
+            or report["ok"]
+            or report["protected_failures"]
+        ):
+            phase = "post-upgrade probe" if upgraded else "probe"
+            reason = f"NumPy compatibility {phase} exited with rc={rc}"
+            if not report:
+                reason += ": invalid NumPy compatibility probe report"
+            return _fail_compat(
+                "\n".join([reason, probe.stderr, *report.get("diagnostics", [])]),
+                is_infra=(not upgraded or rc != 10)
+                and _is_infra_process_failure(rc, probe.stderr, probe.stdout),
+            )
 
-    up_cmd = [py_exe, "-m", "pip", "install", "-q"]
-    if eff_idx:
-        up_cmd.extend(["--index-url", eff_idx])
-    up_cmd.extend(["--upgrade", _SCIPY_NUMPY_MIN_SPEC])
-    up_proc = _run_pip_install_with_retry(
-        up_cmd,
-        cwd=str(cwd),
-        env=base_env,
-        timeout_sec=timeout_sec,
-    )
-    if up_proc.returncode != 0:
-        is_infra = _is_infra_process_failure(
-            up_proc.returncode, up_proc.stderr, up_proc.stdout
-        )
-        return _fail_compat(
-            (up_proc.stderr + "\n" + up_proc.stdout).strip()
-            or f"ERROR: pip install --upgrade {_SCIPY_NUMPY_MIN_SPEC} exited with rc={up_proc.returncode}",
-            is_infra=is_infra,
-        )
+        protected = _numpy_protected_packages(probe_env.get("PIP_CONSTRAINT"))
+        for spec in specs:
+            if (
+                not _NUMPY_UPGRADE_SPEC_RE.fullmatch(spec)
+                or _canonical_dist(spec.partition(">=")[0]) in protected
+            ):
+                return _fail_compat(
+                    f"ERROR: refused NumPy compatibility upgrade: {spec!r}",
+                    is_infra=False,
+                )
+        index_args = ["--index-url", eff_idx] if eff_idx else []
+        cmd = [py_exe, "-m", "pip", "install", "-q", *index_args, "--upgrade", *specs]
+        try:
+            up_proc = _run_pip_install_with_retry(
+                cmd, cwd=str(cwd), env=base_env, timeout_sec=timeout_sec
+            )
+        except subprocess.TimeoutExpired:
+            return _fail_compat(
+                f"ERROR: NumPy compatibility upgrade timed out after {timeout_sec}s",
+                is_infra=True,
+            )
+        if up_proc.returncode != 0:
+            return _fail_compat(
+                (up_proc.stderr + "\n" + up_proc.stdout).strip()
+                or f"ERROR: pip install --upgrade exited with rc={up_proc.returncode}",
+                is_infra=_is_infra_process_failure(
+                    up_proc.returncode, up_proc.stderr, up_proc.stdout
+                ),
+            )
+        upgraded = True
 
-    reprobe = _run_probe()
-    if reprobe.returncode != 0:
-        is_infra = reprobe.returncode != 10 and _is_infra_process_failure(
-            reprobe.returncode, reprobe.stderr, reprobe.stdout
-        )
-        return _fail_compat(
-            (reprobe.stderr + "\n" + reprobe.stdout).strip()
-            or f"ERROR: scipy/numpy post-upgrade probe exited with rc={reprobe.returncode}",
-            is_infra=is_infra,
-        )
-    return 0
+
+_ensure_scipy_numpy_compat = _ensure_numpy_binary_compat
 
 
 def install_cpu_fast_check_deps(
@@ -7858,7 +8079,7 @@ def install_cpu_fast_check_deps(
                         traceback_excerpt=tb_excerpt,
                     )
                     return 2 if is_infra else 1
-        compat_rc = _ensure_scipy_numpy_compat(
+        compat_rc = _ensure_numpy_binary_compat(
             py_exe=py_exe,
             cwd=sail_root,
             base_env=base_env,
@@ -8028,7 +8249,7 @@ def run_cpu_bisect_probe(
                     )
                     return 2 if is_infra else 1
 
-            compat_rc = _ensure_scipy_numpy_compat(
+            compat_rc = _ensure_numpy_binary_compat(
                 py_exe=py_exe,
                 cwd=wt_dir,
                 base_env=base_env,

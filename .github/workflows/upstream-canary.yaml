@@ -419,7 +419,7 @@ jobs:
     with:
       pr_head_sha: ${{ github.sha }}
       # Candidate wheels and the canary's CPU/PPU checks share this SDK.
-      build_image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
+      build_image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
       vllm_ref: ${{ needs.route.outputs.target_sha }}
       resolve_native_donors: true
       diagnostics_mode: public
@@ -441,7 +441,7 @@ jobs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
       cpu_artifact_name: ${{ steps.cpu_meta.outputs.cpu_artifact_name }}
     container:
-      image: download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80
+      image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
       MAX_JOBS: "16"
