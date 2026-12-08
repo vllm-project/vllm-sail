@@ -5327,7 +5327,21 @@ def test_no_bare_metal_workflow_or_scheduler_remains():
             "upstream-canary.yaml",
             "ppu-probe-smoke",
             "collect-bisect",
-            {"bisect-result.json": b'{"bisect_status":"converged"}\n'},
+            {
+                "bisect-result.json": (
+                    b"{\n"
+                    b'  "bisect_status": "converged",\n'
+                    b'  "first_failing_sha": "",\n'
+                    b'  "history": [],\n'
+                    b'  "is_public_plugin_interface": false,\n'
+                    b'  "last_good_sha": "",\n'
+                    b'  "probe_steps_on_range": 0,\n'
+                    b'  "stage": "ppu_probe_smoke",\n'
+                    b'  "steps_executed": 0,\n'
+                    b'  "target_signature": "unspecified"\n'
+                    b"}\n"
+                )
+            },
             {},
         ),
     ],
@@ -6269,3 +6283,115 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
         if line.startswith("::add-mask::")
     }
     assert str(blocked_wheels) in fail_masked
+
+
+def test_canary_smoke_and_bisect_cluster_run_use_distinct_job_suffixes() -> None:
+    """Smoke and bisect cluster-run steps must use distinct job_suffix values."""
+    canary = yaml.safe_load((WORKFLOWS / "upstream-canary.yaml").read_text())
+    steps = {s.get("id"): s for s in canary["jobs"]["ppu-probe-smoke"]["steps"]}
+    smoke_suffix = steps["smoke"]["with"].get("job_suffix", "")
+    bisect_suffix = steps["bisect"]["with"].get("job_suffix", "")
+    assert smoke_suffix and bisect_suffix
+    assert smoke_suffix != bisect_suffix
+
+
+def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
+    tmp_path: Path,
+) -> None:
+    """collect-bisect must reconstruct clean public JSON and reject non-JSON or sensitive leaks."""
+    import base64
+    import hashlib
+    import io
+    import json
+    import subprocess
+    import tarfile
+
+    canary = yaml.safe_load((WORKFLOWS / "upstream-canary.yaml").read_text())
+    steps = {s.get("id"): s for s in canary["jobs"]["ppu-probe-smoke"]["steps"]}
+    collect = steps["collect-bisect"]
+    nonce = "fedcba9876543210fedcba9876543210"
+
+    def _run_bisect_collect(
+        case_name: str, payload: bytes
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo(name="bisect-result.json")
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        raw = buf.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        b64 = base64.b64encode(raw).decode("ascii")
+        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
+        lines = [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={sha} bytes={len(raw)}",
+            *[
+                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+                for idx, chunk in enumerate(chunks)
+            ],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
+        ]
+        case_dir = tmp_path / case_name
+        art_dir = case_dir / "artifacts"
+        log_dir = case_dir / "logs"
+        (log_dir / "job-1").mkdir(parents=True)
+        (log_dir / "job-1" / "monitor.log").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", collect["run"]],
+            env={
+                **os.environ,
+                "PPU_CI_SOURCE_DIR": str(ROOT),
+                "ARTIFACT_MODE": "ppu-probe-bisect",
+                "ART_NONCE": nonce,
+                "LOG_DIR": str(log_dir),
+                "JOB_NAME": "job-1",
+                "PPU_CI_ARTIFACT_DIR": str(art_dir),
+                "WORKER_OUTCOME": "success",
+            },
+            capture_output=True,
+            text=True,
+        )
+        return res, art_dir
+
+    valid_payload = json.dumps(
+        {
+            "bisect_status": "converged",
+            "first_failing_sha": "a" * 40,
+            "last_good_sha": "b" * 40,
+            "steps_executed": 1,
+            "probe_steps_on_range": 1,
+            "stage": "ppu_probe_smoke",
+            "target_signature": "Qwen/Qwen3.8-27B",
+            "is_public_plugin_interface": False,
+            "history": [
+                {
+                    "sha": "b" * 40,
+                    "role": "baseline_control",
+                    "status": "pass",
+                    "stage": "ppu_probe_smoke",
+                }
+            ],
+        }
+    ).encode("utf-8")
+    res_ok, art_ok = _run_bisect_collect("valid", valid_payload)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert (
+        json.loads((art_ok / "bisect-result.json").read_text())["bisect_status"]
+        == "converged"
+    )
+
+    # Counterexample 1: non-JSON bytes
+    res_non_json, art_non_json = _run_bisect_collect("non_json", b"not-json-{")
+    assert res_non_json.returncode != 0
+    assert not (art_non_json / "bisect-result.json").exists()
+
+    # Counterexample 2: unexpected diagnostic field with private NAS path
+    leaked_obj = json.loads(valid_payload)
+    leaked_obj["diagnostic"] = "/nas_aisw/datasets/secret/model"
+    res_leak, art_leak = _run_bisect_collect(
+        "diagnostic_leak", json.dumps(leaked_obj).encode("utf-8")
+    )
+    assert res_leak.returncode != 0
+    assert not (art_leak / "bisect-result.json").exists()

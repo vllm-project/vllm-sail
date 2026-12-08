@@ -228,6 +228,64 @@ else:
         assert not list(tmp_path.glob("ppu-probe-bisect.*"))
 
 
+@pytest.mark.parametrize("bad_case", ["empty-hw-on-810e", "tmpdir-in-artifacts"])
+def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_case):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "ppu-probe-bisect")
+    upstream = staged / ".ppu-test-upstream-100-1"
+    upstream.mkdir()
+    (upstream / ".git").mkdir()
+    _install_fake_torch(tmp_path, bin_dir, host_device_count=1)
+    if bad_case == "empty-hw-on-810e":
+        torch_init = tmp_path / "fake_torch_site" / "torch" / "__init__.py"
+        torch_init.write_text(
+            torch_init.read_text(encoding="utf-8").replace(
+                "def get_device_capability(i): return (8, 9)",
+                "def get_device_capability(i): return (8, 0)",
+            ),
+            encoding="utf-8",
+        )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "SAIL_K8S_UPSTREAM_REL": upstream.name,
+        "TARGET_SHA": CANDIDATE_SHA,
+        "CONTROL_SHA": VLLM_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "NVIDIA_VISIBLE_DEVICES": "0",
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_WHEEL_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "PPU_CI_HF_HOME": str(tmp_path),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "PPU_CI_RECIPE_HARDWARE": ""
+        if bad_case == "empty-hw-on-810e"
+        else "zhenwu_m890",
+        "TMPDIR": str(root / "artifacts")
+        if bad_case == "tmpdir-in-artifacts"
+        else str(tmp_path),
+    }
+    (
+        staged / env["SAIL_K8S_SOURCE_REL"] / "scripts/ci/ppu_upstream_post_merge.py"
+    ).write_text("raise SystemExit(0)\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["bash", str(ENTRYPOINT), "ppu-probe-bisect"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if bad_case == "empty-hw-on-810e":
+        assert proc.returncode != 0
+        assert "Expected zhenwu_m890 capability" in proc.stderr
+    else:
+        assert proc.returncode == 2
+        assert "outside artifacts_dir" in proc.stderr
+
+
 @pytest.mark.parametrize(
     "mode,inner_script,extra_env",
     [

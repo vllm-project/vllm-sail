@@ -635,13 +635,25 @@ case "${mode}" in
         [[ "${CONTROL_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
             echo 'Invalid bisect control SHA' >&2; exit 2
         }
-        [[ "${PPU_CI_RECIPE_HARDWARE:-zhenwu_m890}" == zhenwu_m890 ]] || exit 2
+        PPU_CI_RECIPE_HARDWARE="${PPU_CI_RECIPE_HARDWARE:-zhenwu_m890}"
+        [[ "${PPU_CI_RECIPE_HARDWARE}" == zhenwu_m890 ]] || {
+            echo 'ppu-probe-bisect requires zhenwu_m890 hardware' >&2; exit 2
+        }
         prepare_recipe_environment
+        if [[ -f "${upstream_dir}/.git/HEAD" ]] && ! git -C "${upstream_dir}" remote get-url origin >/dev/null 2>&1; then
+            git -C "${upstream_dir}" remote add origin "${SAIL_UPSTREAM_GIT_URL:-https://github.com/vllm-project/vllm.git}"
+        fi
         export PPU_CI_SOURCE_SHA PPU_CI_WHEEL_SOURCE_SHA PPU_CI_DEVICE_COUNT PPU_CI_RECIPE_HARDWARE
         export SAIL_ROOT="${source_dir}" SAIL_UPSTREAM_DIR="${upstream_dir}" SAIL_WHEELS_DIR="${wheels_dir}/vllm-sail"
         (
             bisect_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/ppu-probe-bisect.XXXXXX")"
             trap 'rm -rf -- "$bisect_work_dir"' EXIT
+            art_real="$(realpath "${artifacts_dir}")"
+            work_real="$(realpath "${bisect_work_dir}")"
+            if [[ "${work_real}" == "${art_real}" || "${work_real}" == "${art_real}/"* || "${art_real}" == "${work_real}/"* ]]; then
+                echo 'SAIL_BISECT_WORK_DIR must reside outside artifacts_dir' >&2
+                exit 2
+            fi
             export SAIL_BISECT_WORK_DIR="${bisect_work_dir}"
             cursor_args=()
             if [[ -n "${SAIL_K8S_CURSOR_REL:-}" && -f "${root_prefix}/cursor/cursor.json" && ! -L "${root_prefix}/cursor/cursor.json" ]]; then

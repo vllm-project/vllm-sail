@@ -715,7 +715,7 @@ jobs:
     outputs:
       has_ppu_artifact: ${{ steps.ppu_meta.outputs.has_ppu_artifact }}
       ppu_artifact_name: ${{ steps.ppu_meta.outputs.ppu_artifact_name }}
-      smoke_outcome: ${{ steps.smoke.outcome }}
+      smoke_outcome: ${{ steps.classify_smoke.outputs.smoke_outcome }}
       cleanup_outcome: ${{ steps.cleanup.outcome }}
     concurrency:
       group: upstream-post-merge-ppu-slot
@@ -733,14 +733,20 @@ jobs:
         id: runtime
         run: |
           umask 077
+          run_tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          owned_ledger="${RUNNER_TEMP}/ppu-probe-owned-${run_tag}.txt"
+          : > "$owned_ledger"
+          chmod 0600 "$owned_ledger"
           private_log_dir() {
+            local dir
             if command -v python3 >/dev/null; then
-              python3 -c 'import os, tempfile; p = tempfile.mkdtemp(prefix="ppu-probe-log.", dir=os.environ["RUNNER_TEMP"]); os.chmod(p, 0o700); print(p)'
+              dir="$(python3 -c 'import os, sys, tempfile; p = tempfile.mkdtemp(prefix=f"ppu-probe-log-{sys.argv[1]}.", dir=os.environ["RUNNER_TEMP"]); os.chmod(p, 0o700); print(p)' "$run_tag")" || return 1
             else
-              local dir
-              dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-log.XXXXXX") || return 1
-              chmod 0700 "$dir" && printf '%s\n' "$dir"
+              dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-log-${run_tag}.XXXXXX") || return 1
+              chmod 0700 "$dir" || return 1
             fi
+            printf '%s\n' "$dir" >> "$owned_ledger"
+            printf '%s\n' "$dir"
           }
           nonce() {
             if command -v python3 >/dev/null; then
@@ -750,28 +756,37 @@ jobs:
             fi
           }
           log_dir=$(private_log_dir)
+          printf '::add-mask::%s\n' "$log_dir"
+          printf 'log_dir=%s\n' "$log_dir" >> "$GITHUB_OUTPUT"
           bisect_log_dir=$(private_log_dir)
+          printf '::add-mask::%s\n' "$bisect_log_dir"
+          printf 'bisect_log_dir=%s\n' "$bisect_log_dir" >> "$GITHUB_OUTPUT"
           art_nonce=$(nonce)
+          [[ "$art_nonce" =~ ^[0-9a-f]{32}$ ]]
+          printf '::add-mask::%s\n' "$art_nonce"
+          printf 'art_nonce=%s\n' "$art_nonce" >> "$GITHUB_OUTPUT"
           bisect_art_nonce=$(nonce)
-          [[ "$art_nonce" =~ ^[0-9a-f]{32}$ && "$bisect_art_nonce" =~ ^[0-9a-f]{32}$ ]]
-          printf '::add-mask::%s\n' "$log_dir" "$bisect_log_dir" "$art_nonce" "$bisect_art_nonce"
-          artifacts=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-artifacts.XXXXXX")
-          bisect_dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-bisect.XXXXXX")
-          source_rel=".ppu-probe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "$bisect_art_nonce" =~ ^[0-9a-f]{32}$ ]]
+          printf '::add-mask::%s\n' "$bisect_art_nonce"
+          printf 'bisect_art_nonce=%s\n' "$bisect_art_nonce" >> "$GITHUB_OUTPUT"
+          artifacts=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-artifacts-${run_tag}.XXXXXX")
+          printf '%s\n' "$artifacts" >> "$owned_ledger"
+          printf 'artifacts=%s\n' "$artifacts" >> "$GITHUB_OUTPUT"
+          bisect_dir=$(mktemp -d "${RUNNER_TEMP}/ppu-probe-bisect-${run_tag}.XXXXXX")
+          printf '%s\n' "$bisect_dir" >> "$owned_ledger"
+          printf 'bisect_dir=%s\n' "$bisect_dir" >> "$GITHUB_OUTPUT"
+          source_rel=".ppu-probe-source-${run_tag}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          trusted_rel=".ppu-probe-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trusted_rel=".ppu-probe-trusted-${run_tag}"
           trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
-          wheels_rel=".ppu-probe-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          wheels_rel=".ppu-probe-wheels-${run_tag}"
           wheels="${GITHUB_WORKSPACE}/${wheels_rel}"
-          upstream_rel=".ppu-probe-upstream-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          upstream_rel=".ppu-probe-upstream-${run_tag}"
           upstream="${GITHUB_WORKSPACE}/${upstream_rel}"
-          cursor_rel=".ppu-probe-cursor-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cursor_rel=".ppu-probe-cursor-${run_tag}"
           cursor="${GITHUB_WORKSPACE}/${cursor_rel}"
           mkdir -p "${wheels}"
           {
-            printf 'log_dir=%s\nbisect_log_dir=%s\n' "$log_dir" "$bisect_log_dir"
-            printf 'art_nonce=%s\nbisect_art_nonce=%s\n' "$art_nonce" "$bisect_art_nonce"
-            printf 'artifacts=%s\nbisect_dir=%s\n' "$artifacts" "$bisect_dir"
             printf 'source_rel=%s\nsource=%s\n' "$source_rel" "$source"
             printf 'trusted_rel=%s\ntrusted=%s\n' "$trusted_rel" "$trusted"
             printf 'wheels_rel=%s\nwheels=%s\n' "$wheels_rel" "$wheels"
@@ -935,6 +950,7 @@ jobs:
           nnodes: 0
           nproc_per_node: 1
           node_selector: board-type=ZW-M890P
+          job_suffix: probe-smoke
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
@@ -1237,13 +1253,35 @@ jobs:
                   _safe_write_bytes(stage_path / rel_path, data)
 
               if MODE == "ppu-probe-bisect":
-                  # Never publish partial bundles or copy private logs alongside the result.
+                  # Validate and rebuild clean public JSON; never pass raw unvalidated bytes.
                   if "bisect-result.json" not in extracted:
                       raise SystemExit("Missing bisect result")
+                  source_dir = (
+                      os.environ.get("PPU_CI_SOURCE_DIR")
+                      or os.environ.get("TRUSTED_DIR")
+                      or ""
+                  ).strip()
+                  pm_path = Path(source_dir) / "scripts" / "ci" / "ppu_upstream_post_merge.py" if source_dir else None
+                  if pm_path is None or not pm_path.is_file() or pm_path.is_symlink():
+                      raise SystemExit("Missing ppu_upstream_post_merge.py for bisect sanitization")
+                  import importlib.util
+                  import sys
+                  spec = importlib.util.spec_from_file_location("ppu_upstream_post_merge", pm_path)
+                  if spec is None or spec.loader is None:
+                      raise SystemExit("Unable to load bisect sanitizer")
+                  pm_mod = importlib.util.module_from_spec(spec)
+                  sys.modules[spec.name] = pm_mod
+                  spec.loader.exec_module(pm_mod)
+                  try:
+                      clean_json = pm_mod.sanitize_bisect_result_payload(extracted["bisect-result.json"])
+                  except Exception as exc:
+                      raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from exc
+                  clean_stage = stage_path / "bisect-result.clean.json"
+                  _safe_write_bytes(clean_stage, clean_json.encode("utf-8"))
                   dest = art_path / "bisect-result.json"
                   if dest.is_symlink() or dest.exists():
                       raise SystemExit("Unexpected existing bisect result")
-                  os.replace(stage_path / "bisect-result.json", dest)
+                  os.replace(clean_stage, dest)
                   raise SystemExit(0)
 
               runtime_text = "\n".join(plain_lines) + ("\n" if plain_lines else "")
@@ -1337,12 +1375,47 @@ jobs:
           umask 077
           python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_recipe_retention.py" || true
 
+      - name: Classify PPU smoke outcome
+        id: classify_smoke
+        if: always()
+        env:
+          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
+          TRUSTED_OUTCOME: ${{ steps.verify-trusted.outcome }}
+          IMAGE_OUTCOME: ${{ steps.runtime-image.outcome }}
+          SMOKE_STEP_OUTCOME: ${{ steps.smoke.outcome }}
+          SMOKE_JOB_STATUS: ${{ steps.smoke.outputs.job_status || '' }}
+          SMOKE_TASK_PODS: ${{ steps.smoke.outputs.task_pods || '' }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
+          ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+        run: |
+          if [[ -n "${PPU_CI_SOURCE_DIR:-}" && -f "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" ]]; then
+            art_args=()
+            if [[ -n "${ARTIFACT_DIR:-}" ]]; then
+              art_args=(--artifact-dir "${ARTIFACT_DIR}")
+            fi
+            python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" classify-probe-smoke \
+              --runtime-outcome "${RUNTIME_OUTCOME}" \
+              --trusted-outcome "${TRUSTED_OUTCOME}" \
+              --image-outcome "${IMAGE_OUTCOME}" \
+              --smoke-step-outcome "${SMOKE_STEP_OUTCOME}" \
+              --smoke-job-status "${SMOKE_JOB_STATUS}" \
+              --smoke-task-pods "${SMOKE_TASK_PODS}" \
+              --collect-outcome "${COLLECT_OUTCOME}" \
+              "${art_args[@]}" \
+              --github-output "${GITHUB_OUTPUT}" >/dev/null
+          else
+            printf 'smoke_outcome=infra_error\nallow_bisect=false\n' >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Prepare upstream checkout and cursor for K8s PPU bisect
         id: prepare-bisect
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.smoke.outcome == 'failure' && steps.upstream.outputs.can_bisect == 'true'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.classify_smoke.outputs.allow_bisect == 'true' && steps.upstream.outputs.can_bisect == 'true'
         continue-on-error: true
         env:
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
           CONTROL_SHA: ${{ steps.upstream.outputs.control_sha }}
+          FALLBACK_GREEN_SHAS: ${{ needs.route.outputs.fallback_green_shas || '' }}
           UPSTREAM_DIR: ${{ steps.runtime.outputs.upstream }}
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
           CURSOR_DIR: ${{ steps.runtime.outputs.cursor }}
@@ -1352,6 +1425,31 @@ jobs:
           git -C "${UPSTREAM_DIR}" remote add origin https://github.com/vllm-project/vllm.git
           git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=250 origin "${TARGET_SHA}" || true
           git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=1 origin "${CONTROL_SHA}" || true
+          IFS=',' read -r -a fallback_list <<< "${FALLBACK_GREEN_SHAS:-}"
+          for fb in ${fallback_list[@]+"${fallback_list[@]}"}; do
+            fb="$(printf '%s' "$fb" | tr -d '[:space:]')"
+            [[ "$fb" =~ ^[0-9a-f]{40}$ ]] || continue
+            git -C "${UPSTREAM_DIR}" fetch --quiet --tags --depth=1 origin "$fb" || true
+          done
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path(os.environ["SOURCE_DIR"]) / "scripts" / "ci"))
+          import ppu_upstream_post_merge as pm
+          fallbacks = [
+              s.strip()
+              for s in os.environ.get("FALLBACK_GREEN_SHAS", "").split(",")
+              if s.strip()
+          ]
+          ctrl, rng = pm.resolve_verified_bisect_control(
+              Path(os.environ["UPSTREAM_DIR"]),
+              primary_green=os.environ.get("CONTROL_SHA", ""),
+              red_sha=os.environ["TARGET_SHA"],
+              fallback_greens=fallbacks,
+          )
+          if not ctrl or not rng:
+              print("::warning::Unable to materialize complete bisect range on runner", file=sys.stderr)
+          PY
           cursor="${BISECT_DIR}/route-cursor/cursor.json"
           cursor_rel=''
           if [[ ! -L "${cursor%/*}" && -f "$cursor" && ! -L "$cursor" ]]; then
@@ -1386,6 +1484,7 @@ jobs:
           nnodes: 0
           nproc_per_node: 1
           node_selector: board-type=ZW-M890P
+          job_suffix: probe-bisect
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
@@ -1403,6 +1502,7 @@ jobs:
         if: always() && steps.bisect.outcome != 'skipped'
         continue-on-error: true
         env:
+          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
           LOG_DIR: ${{ steps.runtime.outputs.bisect_log_dir }}
           JOB_NAME: ${{ steps.bisect.outputs.job_name }}
           ART_NONCE: ${{ steps.runtime.outputs.bisect_art_nonce }}
@@ -1443,6 +1543,11 @@ jobs:
         id: cleanup
         if: always()
         env:
+          RUNTIME_OUTCOME: ${{ steps.runtime.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          SMOKE_JOB_NAME: ${{ steps.smoke.outputs.job_name }}
+          BISECT_OUTCOME: ${{ steps.bisect.outcome }}
+          BISECT_JOB_NAME: ${{ steps.bisect.outputs.job_name }}
           WHEELS_DIR: ${{ steps.runtime.outputs.wheels }}
           ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
@@ -1455,7 +1560,35 @@ jobs:
           CURSOR_REL: ${{ steps.runtime.outputs.cursor_rel }}
         run: |
           : "${RUNNER_TEMP:?}" "${GITHUB_WORKSPACE:?}"
+          run_tag="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
           failed=0
+
+          verify_pod_cleanup() {
+            local label=$1 outcome=$2 log_dir=$3 job_name=$4
+            if [[ -z "$outcome" || "$outcome" == "skipped" ]]; then
+              return 0
+            fi
+            if [[ ! "$job_name" =~ ^[a-z0-9][a-z0-9-]*$ || -z "$log_dir" || -L "$log_dir" || ! -d "$log_dir" ]]; then
+              printf '::error::Missing cluster cleanup verification metadata for %s\n' "$label" >&2
+              failed=1
+              return 0
+            fi
+            local job_dir="${log_dir}/${job_name}"
+            local cleanup_log="${job_dir}/cleanup.log"
+            if [[ -L "$job_dir" || ! -d "$job_dir" || -L "$cleanup_log" || ! -f "$cleanup_log" ]]; then
+              printf '::error::Missing cluster cleanup log for %s (%s)\n' "$label" "$job_name" >&2
+              failed=1
+              return 0
+            fi
+            if ! grep -Fq "Cleanup complete: ${job_name}" "$cleanup_log" || grep -Fq "Cleanup ended without confirmed cluster resource removal:" "$cleanup_log"; then
+              printf '::error::Cluster pod cleanup was not confirmed for %s (%s)\n' "$label" "$job_name" >&2
+              failed=1
+            fi
+          }
+
+          verify_pod_cleanup "smoke" "${SMOKE_OUTCOME:-}" "${LOG_DIR:-}" "${SMOKE_JOB_NAME:-}"
+          verify_pod_cleanup "bisect" "${BISECT_OUTCOME:-}" "${BISECT_LOG_DIR:-}" "${BISECT_JOB_NAME:-}"
+
           remove_target() {
             local target=$1
             if [[ -d "$target" && ! -L "$target" ]]; then
@@ -1464,23 +1597,74 @@ jobs:
             rm -rf -- "$target" || failed=1
             if [[ -e "$target" || -L "$target" ]]; then failed=1; fi
           }
+
+          is_valid_temp_target() {
+            local target=$1
+            [[ "${target%/*}" == "$RUNNER_TEMP" ]] || return 1
+            [[ "${target##*/}" =~ ^ppu-probe-[a-z]+-${run_tag}\.[a-zA-Z0-9_-]+$ || "${target##*/}" =~ ^ppu-probe-[a-z]+\.[a-zA-Z0-9_-]+$ ]]
+          }
+
+          owned_ledger="${RUNNER_TEMP}/ppu-probe-owned-${run_tag}.txt"
+          temp_targets=()
           for target in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}" "${LOG_DIR:-}" "${BISECT_LOG_DIR:-}"; do
             [[ -n "$target" ]] || continue
             if [[ "$target" == "${GITHUB_WORKSPACE}/${WHEELS_REL:-}" ]]; then continue; fi
-            if [[ "${target%/*}" != "$RUNNER_TEMP" || ! "${target##*/}" =~ ^ppu-probe-[a-z]+\.[a-zA-Z0-9_-]+$ ]]; then
+            if ! is_valid_temp_target "$target"; then
               echo '::error::Unexpected probe temp path' >&2
               failed=1
               continue
             fi
+            temp_targets+=("$target")
+          done
+          if [[ -f "$owned_ledger" && ! -L "$owned_ledger" ]]; then
+            while IFS= read -r target || [[ -n "$target" ]]; do
+              [[ -n "$target" ]] || continue
+              if ! is_valid_temp_target "$target"; then
+                echo '::error::Unexpected probe temp path in ledger' >&2
+                failed=1
+                continue
+              fi
+              temp_targets+=("$target")
+            done < "$owned_ledger"
+          fi
+          shopt -s nullglob
+          for target in "${RUNNER_TEMP}/ppu-probe-"*"-${run_tag}."* ; do
+            [[ -n "$target" ]] || continue
+            if ! is_valid_temp_target "$target"; then
+              echo '::error::Unexpected run-scoped temp path' >&2
+              failed=1
+              continue
+            fi
+            temp_targets+=("$target")
+          done
+          shopt -u nullglob
+          for target in "${temp_targets[@]+"${temp_targets[@]}"}"; do
+            [[ -n "$target" ]] || continue
             remove_target "$target"
           done
+          if [[ -e "$owned_ledger" || -L "$owned_ledger" ]]; then
+            remove_target "$owned_ledger"
+          fi
+
+          rel_targets=()
           for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${WHEELS_REL:-}" "${UPSTREAM_REL:-}" "${CURSOR_REL:-}"; do
             [[ -n "$rel" ]] || continue
-            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ || "$rel" != .ppu-probe-*-"${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}" ]]; then
+            if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ || "$rel" != .ppu-probe-*-"${run_tag}" ]]; then
               echo '::error::Unexpected probe staging path' >&2
               failed=1
               continue
             fi
+            rel_targets+=("$rel")
+          done
+          if [[ "${RUNTIME_OUTCOME:-success}" != "success" ]]; then
+            for stem in source trusted wheels upstream cursor; do
+              cand=".ppu-probe-${stem}-${run_tag}"
+              if [[ -e "${GITHUB_WORKSPACE}/${cand}" || -L "${GITHUB_WORKSPACE}/${cand}" ]]; then
+                rel_targets+=("$cand")
+              fi
+            done
+          fi
+          for rel in "${rel_targets[@]+"${rel_targets[@]}"}"; do
             remove_target "${GITHUB_WORKSPACE}/${rel}"
           done
           if (( failed )); then exit 1; fi

@@ -1189,7 +1189,10 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
             step["env"]["SAIL_K8S_ART_NONCE"]
             == f"${{{{ steps.runtime.outputs.{nonce} }}}}"
         )
-    assert "steps.smoke.outcome == 'failure'" in steps["prepare-bisect"]["if"]
+    assert (
+        "steps.classify_smoke.outputs.allow_bisect == 'true'"
+        in steps["prepare-bisect"]["if"]
+    )
     assert (
         "steps.upstream.outputs.can_bisect == 'true'" in steps["prepare-bisect"]["if"]
     )
@@ -9180,9 +9183,15 @@ def _canary_runtime(tmp_path, steps, run_id="100"):
     for k in ("log_dir", "bisect_log_dir"):
         assert Path(paths[k]).stat().st_mode & 0o777 == 0o700
     for k, expr in steps["cleanup"]["env"].items():
-        env[k] = paths[
-            expr.removeprefix("${{ steps.runtime.outputs.").removesuffix(" }}")
-        ]
+        if expr.startswith("${{ steps.runtime.outputs."):
+            env[k] = paths[
+                expr.removeprefix("${{ steps.runtime.outputs.").removesuffix(" }}")
+            ]
+    env.setdefault("RUNTIME_OUTCOME", "success")
+    env.setdefault("SMOKE_OUTCOME", "skipped")
+    env.setdefault("SMOKE_JOB_NAME", "")
+    env.setdefault("BISECT_OUTCOME", "skipped")
+    env.setdefault("BISECT_JOB_NAME", "")
     return paths, env
 
 
@@ -9609,8 +9618,12 @@ def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
         if s.get("name") == "Remove temporary runner directories"
     )
     assert ppu_steps["smoke"]["id"] == "smoke"
+    assert ppu_steps["classify_smoke"]["id"] == "classify_smoke"
     assert cleanup_step.get("id") == "cleanup"
-    assert ppu_job["outputs"]["smoke_outcome"] == "${{ steps.smoke.outcome }}"
+    assert (
+        ppu_job["outputs"]["smoke_outcome"]
+        == "${{ steps.classify_smoke.outputs.smoke_outcome }}"
+    )
     assert ppu_job["outputs"]["cleanup_outcome"] == "${{ steps.cleanup.outcome }}"
 
     publish_step = next(s for s in publish_job["steps"] if s.get("id") == "publish")
@@ -9662,16 +9675,62 @@ def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
         smoke_proc = subprocess.run(
             ["bash", "-eu", "-c", ppu_steps["smoke"]["with"]["command"]], env=job_env
         )
+        smoke_job_name = f"ppu-vllm-project-{run_id}-2-probe-smoke-abc123"
+        job_log_dir = Path(paths["log_dir"]) / smoke_job_name
+        job_log_dir.mkdir(parents=True, exist_ok=True)
+        (job_log_dir / "cleanup.log").write_text(
+            f"Cleanup complete: {smoke_job_name}\n", encoding="utf-8"
+        )
+        art_dir = Path(paths["artifacts"])
+        (art_dir / "results").mkdir(parents=True, exist_ok=True)
+        (art_dir / "results" / "summary.json").write_text(
+            json.dumps({"status": "fail" if smoke_fail else "pass"}),
+            encoding="utf-8",
+        )
+        cls_out = case_dir / "classify.out"
+        subprocess.run(
+            ["bash", "-eu", "-c", ppu_steps["classify_smoke"]["run"]],
+            env={
+                **job_env,
+                "PPU_CI_SOURCE_DIR": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(cls_out),
+                "RUNTIME_OUTCOME": "success",
+                "TRUSTED_OUTCOME": "success",
+                "IMAGE_OUTCOME": "success",
+                "SMOKE_STEP_OUTCOME": "success"
+                if smoke_proc.returncode == 0
+                else "failure",
+                "SMOKE_JOB_STATUS": "succeeded"
+                if smoke_proc.returncode == 0
+                else "failed",
+                "SMOKE_TASK_PODS": f"{smoke_job_name}-worker-0",
+                "COLLECT_OUTCOME": "success",
+                "ARTIFACT_DIR": str(art_dir),
+            },
+            check=True,
+        )
+        cls_outputs = dict(
+            line.split("=", 1) for line in cls_out.read_text().splitlines()
+        )
         if cleanup_fail:
             stub = case_dir / "rm"
             stub.write_text("#!/bin/sh\nexit 1\n")
             stub.chmod(0o755)
             job_env["PATH"] = f"{case_dir}:{job_env['PATH']}"
+        job_env.update(
+            {
+                "RUNTIME_OUTCOME": "success",
+                "SMOKE_OUTCOME": "success" if smoke_proc.returncode == 0 else "failure",
+                "SMOKE_JOB_NAME": smoke_job_name,
+                "BISECT_OUTCOME": "skipped",
+                "BISECT_JOB_NAME": "",
+            }
+        )
         cleanup_proc = subprocess.run(
             ["bash", "-eu", "-c", cleanup_step["run"]], env=job_env
         )
 
-        smoke_outcome = "success" if smoke_proc.returncode == 0 else "failure"
+        smoke_outcome = cls_outputs["smoke_outcome"]
         cleanup_outcome = "success" if cleanup_proc.returncode == 0 else "failure"
         ppu_job_result = (
             "success"
@@ -11605,3 +11664,296 @@ exec {sys.executable} "$@"
     )
     post_merge.assert_zero_sensitive_leaks(reprobe_err)
     post_merge.assert_zero_sensitive_leaks(reprobe_raw)
+
+
+def test_canary_smoke_scheduling_timeout_does_not_bisect_or_advance_cursor(
+    tmp_path: Path,
+) -> None:
+    """Scheduling timeout must classify as infra_error, block bisect, and preserve cursor."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+    assert "classify_smoke" in steps
+    classify = steps["classify_smoke"]
+    assert wf["jobs"]["ppu-probe-smoke"]["outputs"]["smoke_outcome"] == (
+        "${{ steps.classify_smoke.outputs.smoke_outcome }}"
+    )
+    assert (
+        "steps.classify_smoke.outputs.allow_bisect == 'true'"
+        in (steps["prepare-bisect"]["if"])
+    )
+
+    def _run_classify(
+        name: str,
+        *,
+        smoke_step_outcome: str,
+        job_status: str,
+        task_pods: str,
+        collect_outcome: str,
+        summary_status: str | None,
+        phase: str | None,
+    ) -> dict[str, str]:
+        art = tmp_path / name
+        art.mkdir(parents=True, exist_ok=True)
+        if summary_status is not None:
+            (art / "results").mkdir(exist_ok=True)
+            (art / "results" / "summary.json").write_text(
+                json.dumps({"status": summary_status}), encoding="utf-8"
+            )
+        if phase is not None:
+            (art / "recipe-phase.txt").write_text(phase + "\n", encoding="utf-8")
+        out = tmp_path / f"{name}.out"
+        res = subprocess.run(
+            ["bash", "-eu", "-c", classify["run"]],
+            env={
+                **os.environ,
+                "PPU_CI_SOURCE_DIR": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out),
+                "RUNTIME_OUTCOME": "success",
+                "TRUSTED_OUTCOME": "success",
+                "IMAGE_OUTCOME": "success",
+                "SMOKE_STEP_OUTCOME": smoke_step_outcome,
+                "SMOKE_JOB_STATUS": job_status,
+                "SMOKE_TASK_PODS": task_pods,
+                "COLLECT_OUTCOME": collect_outcome,
+                "ARTIFACT_DIR": str(art),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _ = res
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+    # Counterexample: cluster scheduling timeout before model execution
+    timeout_out = _run_classify(
+        "sched_timeout",
+        smoke_step_outcome="failure",
+        job_status="timeout",
+        task_pods="",
+        collect_outcome="success",
+        summary_status=None,
+        phase=None,
+    )
+    assert timeout_out["smoke_outcome"] == "infra_error"
+    assert timeout_out["allow_bisect"] == "false"
+
+    resolved_timeout = post_merge.evaluate_workflow_outcome(
+        selected_gear="probe",
+        target_sha=_sha(901),
+        run_cpu=True,
+        run_ppu=True,
+        ppu_skip_reason="none",
+        route_result="success",
+        build_result="success",
+        cpu_result="success",
+        ppu_job_result="failure",
+        ppu_smoke_result=timeout_out["smoke_outcome"],
+        ppu_cleanup_result="success",
+    )
+    assert resolved_timeout["status"] == "infra_error"
+    assert resolved_timeout["ppu_status"] == "infra_error"
+    cursor_after_timeout = post_merge.advance_cursor(
+        None,
+        verified_pin=VERIFIED_PIN,
+        selected_gear="probe",
+        target_sha=_sha(901),
+        status=resolved_timeout["status"],
+        cpu_status=resolved_timeout["cpu_status"],
+        ppu_status=resolved_timeout["ppu_status"],
+    )
+    assert cursor_after_timeout["last_ppu_tested_sha"] == VERIFIED_PIN
+
+    # Control: real executed worker failure allows bisect and reports fail
+    fail_out = _run_classify(
+        "real_fail",
+        smoke_step_outcome="failure",
+        job_status="failed",
+        task_pods="ppu-job-worker-0",
+        collect_outcome="success",
+        summary_status="fail",
+        phase="recipe_execution",
+    )
+    assert fail_out["smoke_outcome"] == "failure"
+    assert fail_out["allow_bisect"] == "true"
+
+
+def test_canary_cleanup_rejects_unconfirmed_pod_removal_and_cleans_partial_runtime(
+    tmp_path: Path,
+) -> None:
+    """cleanup must fail if pod removal was unconfirmed and still remove partial runtime dirs."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+
+    # 1. Unconfirmed cluster-run pod cleanup in cleanup.log causes cleanup exit 1
+    (tmp_path / "unconfirmed").mkdir()
+    paths, env = _canary_runtime(tmp_path / "unconfirmed", steps, run_id="200")
+    smoke_job = "ppu-vllm-project-200-2-probe-smoke-abc123"
+    (Path(paths["log_dir"]) / smoke_job).mkdir(parents=True)
+    (Path(paths["log_dir"]) / smoke_job / "cleanup.log").write_text(
+        f"Cleanup ended without confirmed cluster resource removal: {smoke_job}\n",
+        encoding="utf-8",
+    )
+    env.update(
+        {
+            "RUNTIME_OUTCOME": "success",
+            "SMOKE_OUTCOME": "failure",
+            "SMOKE_JOB_NAME": smoke_job,
+            "BISECT_OUTCOME": "skipped",
+            "BISECT_JOB_NAME": "",
+        }
+    )
+    rc_unconfirmed = subprocess.run(
+        ["bash", "-eu", "-c", steps["cleanup"]["run"]], env=env
+    ).returncode
+    assert rc_unconfirmed != 0
+    # Temp dirs are still deleted even when pod cleanup confirmation fails
+    assert list(Path(env["RUNNER_TEMP"]).iterdir()) == []
+
+    # 2. Mid-step runtime allocation failure: partially created dirs are still removed
+    partial_ws = tmp_path / "partial" / "workspace"
+    partial_tmp = tmp_path / "partial" / "runner-temp"
+    partial_ws.mkdir(parents=True)
+    partial_tmp.mkdir(parents=True)
+    partial_out = tmp_path / "partial" / "out"
+    partial_bin = tmp_path / "partial" / "bin"
+    partial_bin.mkdir(parents=True)
+    count_file = tmp_path / "partial" / "mktemp-count"
+    count_file.write_text("0", encoding="utf-8")
+    (partial_bin / "mktemp").write_text(
+        "#!/usr/bin/env bash\n"
+        'n=$(cat "$MKTEMP_COUNT")\n'
+        "n=$((n + 1))\n"
+        'printf "%s" "$n" > "$MKTEMP_COUNT"\n'
+        'if [ "$n" -ge 2 ]; then exit 1; fi\n'
+        'exec /usr/bin/mktemp "$@"\n',
+        encoding="utf-8",
+    )
+    (partial_bin / "mktemp").chmod(0o755)
+    partial_env = {
+        **os.environ,
+        "PATH": f"{partial_bin}:{os.environ['PATH']}",
+        "MKTEMP_COUNT": str(count_file),
+        "GITHUB_RUN_ID": "300",
+        "GITHUB_RUN_ATTEMPT": "4",
+        "GITHUB_OUTPUT": str(partial_out),
+        "RUNNER_TEMP": str(partial_tmp),
+        "GITHUB_WORKSPACE": str(partial_ws),
+        "RUNTIME_OUTCOME": "failure",
+        "SMOKE_OUTCOME": "skipped",
+        "SMOKE_JOB_NAME": "",
+        "BISECT_OUTCOME": "skipped",
+        "BISECT_JOB_NAME": "",
+    }
+    rt_proc = subprocess.run(
+        ["bash", "-eu", "-c", steps["runtime"]["run"]],
+        env=partial_env,
+        capture_output=True,
+        text=True,
+    )
+    assert rt_proc.returncode != 0
+    # At least one log dir was created before the 3rd allocation failed
+    assert len(list(partial_tmp.iterdir())) >= 1
+    for k in (
+        "WHEELS_DIR",
+        "ARTIFACT_DIR",
+        "BISECT_DIR",
+        "LOG_DIR",
+        "BISECT_LOG_DIR",
+        "SOURCE_REL",
+        "TRUSTED_REL",
+        "WHEELS_REL",
+        "UPSTREAM_REL",
+        "CURSOR_REL",
+    ):
+        partial_env[k] = ""
+    cl_proc = subprocess.run(
+        ["bash", "-eu", "-c", steps["cleanup"]["run"]],
+        env=partial_env,
+        capture_output=True,
+        text=True,
+    )
+    assert cl_proc.returncode == 0, cl_proc.stderr
+    assert list(partial_tmp.iterdir()) == []
+    assert list(partial_ws.iterdir()) == []
+
+
+def test_canary_prepare_bisect_materializes_history_beyond_shallow_boundary(
+    tmp_path: Path,
+) -> None:
+    """prepare-bisect + pod entrypoint must resolve control commits >250 commits behind target."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+    prep_run = steps["prepare-bisect"]["run"]
+    assert "resolve_verified_bisect_control" in prep_run
+
+    # Build a 260-commit upstream git repo so depth=250 does NOT reach commit #0
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+    shas = []
+    for i in range(260):
+        (origin / "f.txt").write_text(f"step {i}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(origin), "add", "f.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "commit", "-qm", f"c{i}"],
+            check=True,
+            env=git_env,
+        )
+        shas.append(
+            subprocess.check_output(
+                ["git", "-C", str(origin), "rev-parse", "HEAD"], text=True
+            ).strip()
+        )
+    control_sha, target_sha = shas[0], shas[-1]
+
+    upstream_dir = tmp_path / "upstream"
+    bisect_dir = tmp_path / "bisect"
+    cursor_dir = tmp_path / "cursor"
+    bisect_dir.mkdir()
+    prep_cmd = prep_run.replace("https://github.com/vllm-project/vllm.git", str(origin))
+    out = tmp_path / "prep.out"
+    res = subprocess.run(
+        ["bash", "-eu", "-c", prep_cmd],
+        env={
+            **os.environ,
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GITHUB_OUTPUT": str(out),
+            "SOURCE_DIR": str(REPO_ROOT),
+            "TARGET_SHA": target_sha,
+            "CONTROL_SHA": control_sha,
+            "FALLBACK_GREEN_SHAS": "",
+            "UPSTREAM_DIR": str(upstream_dir),
+            "BISECT_DIR": str(bisect_dir),
+            "CURSOR_DIR": str(cursor_dir),
+            "CURSOR_REL": ".ppu-probe-cursor-1-1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    # Simulate cluster-run stage-source.sh stripping .git/config
+    (upstream_dir / ".git" / "config").unlink(missing_ok=True)
+    resolved_ctrl, rng = post_merge.resolve_verified_bisect_control(
+        upstream_dir, primary_green=control_sha, red_sha=target_sha
+    )
+    assert resolved_ctrl == control_sha
+    assert rng is not None and len(rng) == 259

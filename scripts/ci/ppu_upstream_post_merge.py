@@ -8449,6 +8449,220 @@ def _stop_pod_probe(proc: subprocess.Popen, grace: float) -> None:
     proc.communicate()
 
 
+_BISECT_RESULT_KEYS = frozenset(
+    {
+        "bisect_status",
+        "first_failing_sha",
+        "last_good_sha",
+        "steps_executed",
+        "probe_steps_on_range",
+        "stage",
+        "target_signature",
+        "is_public_plugin_interface",
+        "history",
+    }
+)
+_VALID_BISECT_STATUSES = frozenset(
+    {
+        "converged",
+        "baseline_control_failed",
+        "aborted_infra_error",
+        "unresolved_history",
+    }
+)
+_VALID_HISTORY_ROLES = frozenset({"baseline_control", "bisect_probe"})
+_VALID_HISTORY_STATUSES = frozenset({"pass", "fail", "infra_error"})
+_INFRA_RECIPE_PHASES = frozenset(
+    {"wheel_verification", "runtime_dependencies", "model_cache_check"}
+)
+
+
+def classify_probe_smoke(
+    *,
+    runtime_outcome: str,
+    trusted_outcome: str,
+    image_outcome: str,
+    smoke_step_outcome: str,
+    smoke_job_status: str,
+    smoke_task_pods: str,
+    collect_outcome: str,
+    artifact_dir: Path | None,
+) -> dict[str, str]:
+    """Classify K8s probe smoke without misattributing scheduling timeouts to model regressions."""
+    if (
+        runtime_outcome != "success"
+        or trusted_outcome != "success"
+        or image_outcome != "success"
+    ):
+        return {"smoke_outcome": "infra_error", "allow_bisect": "false"}
+    step_out = smoke_step_outcome.strip().lower()
+    job_st = smoke_job_status.strip().lower()
+    if step_out == "cancelled" or job_st == "cancelled":
+        return {"smoke_outcome": "cancelled", "allow_bisect": "false"}
+
+    summary_status = ""
+    if (
+        artifact_dir is not None
+        and artifact_dir.is_dir()
+        and not artifact_dir.is_symlink()
+    ):
+        res_dir = artifact_dir / "results"
+        summary_file = res_dir / "summary.json"
+        if (
+            res_dir.is_dir()
+            and not res_dir.is_symlink()
+            and summary_file.is_file()
+            and not summary_file.is_symlink()
+        ):
+            try:
+                summary_obj = json.loads(summary_file.read_text(encoding="utf-8"))
+                if isinstance(summary_obj, dict):
+                    summary_status = (
+                        str(summary_obj.get("status") or "").strip().lower()
+                    )
+            except (OSError, ValueError):
+                summary_status = ""
+        phase_file = artifact_dir / "recipe-phase.txt"
+        recipe_phase = ""
+        if phase_file.is_file() and not phase_file.is_symlink():
+            try:
+                recipe_phase = phase_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                recipe_phase = ""
+    else:
+        recipe_phase = ""
+
+    if (
+        step_out == "success"
+        and collect_outcome.strip().lower() == "success"
+        and job_st in ("", "succeeded")
+        and summary_status == "pass"
+    ):
+        return {"smoke_outcome": "success", "allow_bisect": "false"}
+
+    if (
+        step_out == "failure"
+        and job_st == "failed"
+        and bool(smoke_task_pods.strip())
+        and collect_outcome.strip().lower() == "success"
+    ):
+        if summary_status == "fail" or (
+            bool(recipe_phase)
+            and recipe_phase not in _INFRA_RECIPE_PHASES
+            and summary_status != "infra_error"
+        ):
+            return {"smoke_outcome": "failure", "allow_bisect": "true"}
+
+    return {"smoke_outcome": "infra_error", "allow_bisect": "false"}
+
+
+def sanitize_bisect_result_payload(raw_bytes: bytes) -> str:
+    """Validate and rebuild a clean public bisect-result JSON payload; fail closed on leaks."""
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        obj = json.loads(raw_text, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Invalid UTF-8 or JSON in bisect-result.json") from exc
+
+    if not isinstance(obj, dict):
+        raise ValueError("bisect-result.json must be a JSON object")
+    extra_keys = set(obj) - _BISECT_RESULT_KEYS
+    if extra_keys:
+        raise ValueError(
+            f"Unexpected key(s) in bisect-result.json: {', '.join(sorted(extra_keys))}"
+        )
+
+    bisect_status = obj.get("bisect_status")
+    if (
+        not isinstance(bisect_status, str)
+        or bisect_status not in _VALID_BISECT_STATUSES
+    ):
+        raise ValueError("Invalid bisect_status in bisect-result.json")
+
+    def _check_opt_sha(key: str) -> str:
+        val = obj.get(key, "")
+        if not isinstance(val, str):
+            raise ValueError(f"{key} must be a string")
+        if val != "" and not SHA1_RE.fullmatch(val):
+            raise ValueError(f"{key} must be empty or a 40-char lowercase hex SHA")
+        return val
+
+    def _check_nonneg_int(key: str) -> int:
+        val = obj.get(key, 0)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{key} must be a non-negative integer")
+        return val
+
+    first_failing_sha = _check_opt_sha("first_failing_sha")
+    last_good_sha = _check_opt_sha("last_good_sha")
+    steps_executed = _check_nonneg_int("steps_executed")
+    probe_steps_on_range = _check_nonneg_int("probe_steps_on_range")
+
+    stage = obj.get("stage", "ppu_probe_smoke")
+    if not isinstance(stage, str) or stage not in VALID_STAGES:
+        raise ValueError("Invalid stage in bisect-result.json")
+
+    target_sig = obj.get("target_signature", "unspecified")
+    if not isinstance(target_sig, str) or not SAFE_SYMBOL_RE.fullmatch(target_sig):
+        raise ValueError("Invalid target_signature in bisect-result.json")
+
+    is_pub = obj.get("is_public_plugin_interface", False)
+    if not isinstance(is_pub, bool):
+        raise ValueError("is_public_plugin_interface must be a boolean")
+
+    raw_history = obj.get("history", [])
+    if not isinstance(raw_history, list):
+        raise ValueError("history must be a list")
+    clean_history: list[dict[str, str]] = []
+    for entry in raw_history:
+        if not isinstance(entry, dict) or set(entry) != {
+            "sha",
+            "role",
+            "status",
+            "stage",
+        }:
+            raise ValueError("Invalid history entry schema in bisect-result.json")
+        h_sha = entry["sha"]
+        h_role = entry["role"]
+        h_status = entry["status"]
+        h_stage = entry["stage"]
+        if not isinstance(h_sha, str) or not SHA1_RE.fullmatch(h_sha):
+            raise ValueError("Invalid sha in bisect-result.json history")
+        if not isinstance(h_role, str) or h_role not in _VALID_HISTORY_ROLES:
+            raise ValueError("Invalid role in bisect-result.json history")
+        if not isinstance(h_status, str) or h_status not in _VALID_HISTORY_STATUSES:
+            raise ValueError("Invalid status in bisect-result.json history")
+        if not isinstance(h_stage, str) or h_stage not in VALID_STAGES:
+            raise ValueError("Invalid stage in bisect-result.json history")
+        clean_history.append(
+            {
+                "sha": h_sha,
+                "role": h_role,
+                "status": h_status,
+                "stage": h_stage,
+            }
+        )
+
+    rebuilt = {
+        "bisect_status": bisect_status,
+        "first_failing_sha": first_failing_sha,
+        "last_good_sha": last_good_sha,
+        "steps_executed": steps_executed,
+        "probe_steps_on_range": probe_steps_on_range,
+        "stage": stage,
+        "target_signature": target_sig,
+        "is_public_plugin_interface": is_pub,
+        "history": clean_history,
+    }
+    clean_text = json.dumps(rebuilt, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    assert_zero_sensitive_leaks(clean_text)
+    return clean_text
+
+
 def run_ppu_bisect_probe(
     *,
     vllm_repo: Path,
@@ -9200,6 +9414,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ppu_probe.add_argument("--timeout-sec", type=int, default=1800)
     p_ppu_probe.add_argument("--smoke-timeout-sec", type=float, default=None)
 
+    p_cls_smoke = sub.add_parser("classify-probe-smoke")
+    p_cls_smoke.add_argument("--runtime-outcome", default="")
+    p_cls_smoke.add_argument("--trusted-outcome", default="")
+    p_cls_smoke.add_argument("--image-outcome", default="")
+    p_cls_smoke.add_argument("--smoke-step-outcome", default="")
+    p_cls_smoke.add_argument("--smoke-job-status", default="")
+    p_cls_smoke.add_argument("--smoke-task-pods", default="")
+    p_cls_smoke.add_argument("--collect-outcome", default="")
+    p_cls_smoke.add_argument("--artifact-dir", type=Path, default=None)
+    p_cls_smoke.add_argument("--github-output", type=Path, default=None)
+
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "discover-cursor":
@@ -9253,6 +9478,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "sanitize-build-manifest requires --manifest or both --input and --output"
             )
         sanitize_build_manifest_file(src, output_path=dst)
+        return 0
+
+    if args.command == "classify-probe-smoke":
+        classified = classify_probe_smoke(
+            runtime_outcome=args.runtime_outcome,
+            trusted_outcome=args.trusted_outcome,
+            image_outcome=args.image_outcome,
+            smoke_step_outcome=args.smoke_step_outcome,
+            smoke_job_status=args.smoke_job_status,
+            smoke_task_pods=args.smoke_task_pods,
+            collect_outcome=args.collect_outcome,
+            artifact_dir=args.artifact_dir,
+        )
+        _write_github_outputs(args.github_output, classified)
+        print(json.dumps(classified, sort_keys=True))
         return 0
 
     if args.command == "route":
