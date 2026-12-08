@@ -11384,6 +11384,66 @@ raise SystemExit(1)
     assert "target_signature=unspecified" in silent_err
 
 
+@pytest.mark.parametrize("nvml_present", [False, True])
+def test_run_sdk_cpu_fast_check_nvml_shim_handles_missing_library_and_preserves_working_nvml(
+    tmp_path: Path, nvml_present: bool
+) -> None:
+    """Scoped NVML shim supplies stub device metadata only when NVML is unavailable."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    pkg = fake_site / "vllm" / "third_party"
+    pkg.mkdir(parents=True)
+    (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    if nvml_present:
+        pynvml_src = (
+            "def nvmlInit(): return None\n"
+            "def nvmlShutdown(): return None\n"
+            "def nvmlDeviceGetHandleByIndex(i): return i\n"
+            "def nvmlDeviceGetName(h): return 'Real-PPU-890P'\n"
+            "def nvmlDeviceGetCudaComputeCapability(h): return (9, 0)\n"
+        )
+    else:
+        pynvml_src = (
+            "class NVMLError_LibraryNotFound(Exception): pass\n"
+            "def nvmlInit(): raise NVMLError_LibraryNotFound('NVML Shared Library Not Found')\n"
+            "def nvmlShutdown(): raise RuntimeError('should be shimmed')\n"
+        )
+    (pkg / "pynvml.py").write_text(pynvml_src, encoding="utf-8")
+
+    check_code = (
+        "import json\n"
+        "from vllm.third_party import pynvml\n"
+        "pynvml.nvmlInit()\n"
+        "h = pynvml.nvmlDeviceGetHandleByIndex(0)\n"
+        "name = pynvml.nvmlDeviceGetName(h)\n"
+        "cap = pynvml.nvmlDeviceGetCudaComputeCapability(h)\n"
+        "is_hopper = ('NVIDIA H' in name) or (cap[0] >= 9)\n"
+        "pynvml.nvmlShutdown()\n"
+        "print(json.dumps({'name': name, 'cap': list(cap), 'is_hopper': is_hopper}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if nvml_present:
+        assert result == {"name": "Real-PPU-890P", "cap": [9, 0], "is_hopper": True}
+    else:
+        assert result == {"name": "PPU-CPU-Probe", "cap": [8, 9], "is_hopper": False}
+
+
 def _install_fake_dist(site, name, version, module, source=""):
     normalized = name.replace("-", "_")
     for old in site.glob(f"{normalized}-*.dist-info"):

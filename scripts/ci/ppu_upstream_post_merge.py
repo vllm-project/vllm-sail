@@ -6405,6 +6405,96 @@ def resolve_verified_bisect_control(
 # ---------------------------------------------------------------------------
 
 
+_CPU_FAST_CHECK_NVML_SHIM = """
+import importlib.abc
+import sys
+from types import SimpleNamespace
+
+_TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml"})
+
+
+class _NvmlStubLoader(importlib.abc.Loader):
+    def __init__(self, orig_loader):
+        self._orig_loader = orig_loader
+
+    def create_module(self, spec):
+        create = getattr(self._orig_loader, "create_module", None)
+        return create(spec) if create is not None else None
+
+    def exec_module(self, module):
+        self._orig_loader.exec_module(module)
+        try:
+            module.nvmlInit()
+        except Exception:
+            for attr, fn in (
+                ("nvmlInit", lambda: None),
+                ("nvmlInitWithFlags", lambda flags=0: None),
+                ("nvmlShutdown", lambda: None),
+                ("nvmlDeviceGetCount", lambda: 1),
+                ("nvmlDeviceGetHandleByIndex", lambda index: int(index)),
+                ("nvmlDeviceGetHandleByUUID", lambda _uuid: 0),
+                ("nvmlDeviceGetIndex", lambda handle: int(handle)),
+                ("nvmlDeviceGetCudaComputeCapability", lambda _handle: (8, 9)),
+                ("nvmlDeviceGetName", lambda _handle: "PPU-CPU-Probe"),
+                (
+                    "nvmlDeviceGetUUID",
+                    lambda _handle: "GPU-00000000-0000-0000-0000-000000000000",
+                ),
+                (
+                    "nvmlDeviceGetMemoryInfo",
+                    lambda _handle: SimpleNamespace(total=1, free=1, used=0),
+                ),
+                ("nvmlDeviceGetNumaNodeId", lambda _handle: 0),
+                (
+                    "nvmlDeviceGetPciInfo",
+                    lambda _handle: SimpleNamespace(busId=b"0000:00:00.0"),
+                ),
+                ("nvmlDeviceGetP2PStatus", lambda _h1, _h2, _cap: 0),
+                (
+                    "nvmlSystemGetConfComputeState",
+                    lambda: SimpleNamespace(ccFeature=0),
+                ),
+            ):
+                setattr(module, attr, fn)
+        else:
+            try:
+                module.nvmlShutdown()
+            except Exception:
+                pass
+
+
+class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self._active = set()
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in _TARGETS or fullname in self._active:
+            return None
+        self._active.add(fullname)
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _NvmlStubLoader(spec.loader)
+                    return spec
+            return None
+        finally:
+            self._active.discard(fullname)
+
+
+if not any(
+    getattr(f, "__class__", None).__name__ == "_NvmlFallbackFinder"
+    for f in sys.meta_path
+):
+    sys.meta_path.insert(0, _NvmlFallbackFinder())
+"""
+
+
 def run_sdk_cpu_fast_check(
     *,
     vllm_src: Path,
@@ -6460,120 +6550,138 @@ def run_sdk_cpu_fast_check(
         output_json.write_text(text, encoding="utf-8")
         return 0 if outcome.status == "pass" else 1
 
-    # Step 1: check_vllm_compatibility + register() + register_out_of_tree()
-    reg_code = (
-        "import json\n"
-        "import vllm_sail\n"
-        "from vllm_sail.compat import check_vllm_compatibility\n"
-        "check_vllm_compatibility(force=True)\n"
-        "vllm_sail.register()\n"
-        "vllm_sail.register_out_of_tree()\n"
-    )
-    reg = subprocess.run(
-        [python_exe, "-c", reg_code],
-        cwd="/tmp",
-        env={k: v for k, v in env.items() if k != "PYTHONPATH"},
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if reg.returncode != 0:
-        combined = (reg.stderr + "\n" + reg.stdout).strip() or (
-            f"ERROR: registration subprocess exited with rc={reg.returncode}"
+    with tempfile.TemporaryDirectory(prefix="cpu-nvml-shim-") as shim_dir:
+        Path(shim_dir, "sitecustomize.py").write_text(
+            _CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
         )
-        matched_public = next(
-            (sym for sym in PUBLIC_PLUGIN_SYMBOLS if sym in combined),
-            "",
+        # Step 1: check_vllm_compatibility + register() + register_out_of_tree()
+        reg_code = (
+            "import json\n"
+            "import vllm_sail\n"
+            "from vllm_sail.compat import check_vllm_compatibility\n"
+            "check_vllm_compatibility(force=True)\n"
+            "vllm_sail.register()\n"
+            "vllm_sail.register_out_of_tree()\n"
         )
-        is_public = "vllm_sail/patch/" not in combined and bool(matched_public)
-        sig = matched_public if is_public else "vllm_sail.register_out_of_tree"
-        if not is_public:
-            m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined)
-            if m:
-                sig = m.group(1)
-        stage = (
-            "compat_check"
-            if "candidate mode requires" in combined
-            or "requires verified vLLM commit" in combined
-            else "plugin_registration"
+        reg = subprocess.run(
+            [python_exe, "-c", reg_code],
+            cwd="/tmp",
+            env={
+                **{k: v for k, v in env.items() if k != "PYTHONPATH"},
+                "PYTHONPATH": shim_dir,
+            },
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
-            combined,
-            stage=stage,
-            target_signature=sig,
-        )
-        return _write_result(
-            ProbeOutcome(
-                status="fail",
+        if reg.returncode != 0:
+            combined = (reg.stderr + "\n" + reg.stdout).strip() or (
+                f"ERROR: registration subprocess exited with rc={reg.returncode}"
+            )
+            matched_public = next(
+                (sym for sym in PUBLIC_PLUGIN_SYMBOLS if sym in combined),
+                "",
+            )
+            is_public = "vllm_sail/patch/" not in combined and bool(matched_public)
+            sig = matched_public if is_public else "vllm_sail.register_out_of_tree"
+            if not is_public:
+                m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined)
+                if m:
+                    sig = m.group(1)
+            stage = (
+                "compat_check"
+                if "candidate mode requires" in combined
+                or "requires verified vLLM commit" in combined
+                else "plugin_registration"
+            )
+            err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                combined,
                 stage=stage,
                 target_signature=sig,
-                is_public_plugin_interface=is_public,
-            ),
-            error_summary=err_sum,
-            traceback_excerpt=tb_excerpt,
-        )
+            )
+            return _write_result(
+                ProbeOutcome(
+                    status="fail",
+                    stage=stage,
+                    target_signature=sig,
+                    is_public_plugin_interface=is_public,
+                ),
+                error_summary=err_sum,
+                traceback_excerpt=tb_excerpt,
+            )
 
-    # Step 2: static upstream_source AST contract checks
-    contracts = subprocess.run(
-        [
-            python_exe,
-            "-m",
-            "pytest",
-            "tests/ut/test_patch_contracts.py",
-            "-q",
-            "-rs",
-            "-m",
-            "upstream_source",
-            "--require-upstream-source",
-        ],
-        cwd=str(sail_root),
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if contracts.returncode != 0:
-        combined_contracts = (contracts.stdout + "\n" + contracts.stderr).strip() or (
-            f"ERROR: patch_contracts exited with rc={contracts.returncode}"
+        # Step 2: static upstream_source AST contract checks
+        contracts = subprocess.run(
+            [
+                python_exe,
+                "-m",
+                "pytest",
+                "tests/ut/test_patch_contracts.py",
+                "-q",
+                "-rs",
+                "-m",
+                "upstream_source",
+                "--require-upstream-source",
+            ],
+            cwd=str(sail_root),
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined_contracts)
-        sig = m.group(1) if m else "patch_contracts"
-        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
-            combined_contracts,
-            stage="patch_contracts",
-            target_signature=sig,
-        )
-        return _write_result(
-            ProbeOutcome(
-                status="fail",
+        if contracts.returncode != 0:
+            combined_contracts = (
+                contracts.stdout + "\n" + contracts.stderr
+            ).strip() or (
+                f"ERROR: patch_contracts exited with rc={contracts.returncode}"
+            )
+            m = re.search(r"(vllm(?:\.[A-Za-z0-9_]+)+)", combined_contracts)
+            sig = m.group(1) if m else "patch_contracts"
+            err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+                combined_contracts,
                 stage="patch_contracts",
                 target_signature=sig,
-                is_public_plugin_interface=False,
-            ),
-            error_summary=err_sum,
-            traceback_excerpt=tb_excerpt,
-        )
+            )
+            return _write_result(
+                ProbeOutcome(
+                    status="fail",
+                    stage="patch_contracts",
+                    target_signature=sig,
+                    is_public_plugin_interface=False,
+                ),
+                error_summary=err_sum,
+                traceback_excerpt=tb_excerpt,
+            )
 
-    # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
-    drift_json = output_json.parent / "patch-drift-eval.json"
-    drift_cmd = [
-        python_exe,
-        str(sail_root / "tools" / "check_patch_drift.py"),
-        "--json-output",
-        str(drift_json),
-    ]
-    if previous_baseline is not None and previous_baseline.is_file():
-        drift_cmd.extend(
-            ["--previous-baseline", str(previous_baseline), "--allow-known-soft-drift"]
+        # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
+        drift_json = output_json.parent / "patch-drift-eval.json"
+        drift_cmd = [
+            python_exe,
+            str(sail_root / "tools" / "check_patch_drift.py"),
+            "--json-output",
+            str(drift_json),
+        ]
+        if previous_baseline is not None and previous_baseline.is_file():
+            drift_cmd.extend(
+                [
+                    "--previous-baseline",
+                    str(previous_baseline),
+                    "--allow-known-soft-drift",
+                ]
+            )
+        drift_pypath = (
+            shim_dir + os.pathsep + env["PYTHONPATH"]
+            if env.get("PYTHONPATH")
+            else shim_dir
         )
-    drift = subprocess.run(
-        drift_cmd,
-        cwd=str(sail_root),
-        env=env,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+        drift = subprocess.run(
+            drift_cmd,
+            cwd=str(sail_root),
+            env={**env, "PYTHONPATH": drift_pypath},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     if drift_json.is_file():
         drift_data = json.loads(drift_json.read_text(encoding="utf-8"))
         known_soft_count = len(drift_data.get("known_soft_drifted") or [])
