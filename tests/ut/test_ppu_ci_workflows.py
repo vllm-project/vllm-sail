@@ -6382,6 +6382,32 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
         == "converged"
     )
 
+    baseline = {
+        "bisect_status": "baseline_control_failed",
+        "first_failing_sha": "",
+        "last_good_sha": "",
+        "steps_executed": 1,
+        "probe_steps_on_range": 0,
+        "stage": "wheel_build",
+        "target_signature": "VLLM_TARGET_DEVICE=empty",
+        "is_public_plugin_interface": True,
+        "history": [
+            {
+                "sha": "b" * 40,
+                "role": "baseline_control",
+                "status": "fail",
+                "stage": "wheel_build",
+            }
+        ],
+    }
+    res_baseline, art_baseline = _run_bisect_collect(
+        "baseline_control_failed", json.dumps(baseline).encode("utf-8")
+    )
+    assert res_baseline.returncode == 0, res_baseline.stderr
+    collected = json.loads((art_baseline / "bisect-result.json").read_text())
+    assert collected["target_signature"] == "VLLM_TARGET_DEVICE=empty"
+    assert collected["bisect_status"] == "baseline_control_failed"
+
     # Counterexample 1: non-JSON bytes
     res_non_json, art_non_json = _run_bisect_collect("non_json", b"not-json-{")
     assert res_non_json.returncode != 0
@@ -6389,9 +6415,27 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
 
     # Counterexample 2: unexpected diagnostic field with private NAS path
     leaked_obj = json.loads(valid_payload)
-    leaked_obj["diagnostic"] = "/nas_aisw/datasets/secret/model"
+    marker = "secret_key_marker_xyz_98765"
+    leaked_obj[marker] = "/nas_aisw/datasets/secret/model"
     res_leak, art_leak = _run_bisect_collect(
         "diagnostic_leak", json.dumps(leaked_obj).encode("utf-8")
     )
     assert res_leak.returncode != 0
     assert not (art_leak / "bisect-result.json").exists()
+    assert (
+        "Unexpected top-level key(s) in bisect-result.json (count=1)" in res_leak.stderr
+    )
+    assert marker not in res_leak.stdout
+    assert marker not in res_leak.stderr
+
+    for case, signature in (
+        ("absolute", "/model"),
+        ("traversal", "a/../model"),
+        ("private_ip", "192.168.0.1"),
+    ):
+        res, art = _run_bisect_collect(
+            case, json.dumps({**baseline, "target_signature": signature}).encode()
+        )
+        assert res.returncode != 0
+        assert not (art / "bisect-result.json").exists()
+        assert signature not in res.stdout and signature not in res.stderr

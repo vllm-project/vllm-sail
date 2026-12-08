@@ -8473,7 +8473,12 @@ _VALID_BISECT_STATUSES = frozenset(
 _VALID_HISTORY_ROLES = frozenset({"baseline_control", "bisect_probe"})
 _VALID_HISTORY_STATUSES = frozenset({"pass", "fail", "infra_error"})
 _INFRA_RECIPE_PHASES = frozenset(
-    {"wheel_verification", "runtime_dependencies", "model_cache_check"}
+    {
+        "wheel_verification",
+        "runtime_dependencies",
+        "platform_check",
+        "model_cache_check",
+    }
 )
 
 
@@ -8565,15 +8570,15 @@ def sanitize_bisect_result_payload(raw_bytes: bytes) -> str:
     try:
         raw_text = raw_bytes.decode("utf-8")
         obj = json.loads(raw_text, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ValueError("Invalid UTF-8 or JSON in bisect-result.json") from exc
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("Invalid UTF-8 or JSON in bisect-result.json") from None
 
     if not isinstance(obj, dict):
         raise ValueError("bisect-result.json must be a JSON object")
     extra_keys = set(obj) - _BISECT_RESULT_KEYS
     if extra_keys:
         raise ValueError(
-            f"Unexpected key(s) in bisect-result.json: {', '.join(sorted(extra_keys))}"
+            f"Unexpected top-level key(s) in bisect-result.json (count={len(extra_keys)})"
         )
 
     bisect_status = obj.get("bisect_status")
@@ -8607,8 +8612,19 @@ def sanitize_bisect_result_payload(raw_bytes: bytes) -> str:
         raise ValueError("Invalid stage in bisect-result.json")
 
     target_sig = obj.get("target_signature", "unspecified")
-    if not isinstance(target_sig, str) or not SAFE_SYMBOL_RE.fullmatch(target_sig):
+    if not isinstance(target_sig, str) or (
+        target_sig not in CANONICAL_WHEEL_BUILD_SIGNATURES
+        and (
+            target_sig.startswith("/")
+            or ".." in target_sig
+            or not SAFE_SYMBOL_RE.fullmatch(target_sig)
+        )
+    ):
         raise ValueError("Invalid target_signature in bisect-result.json")
+    try:
+        assert_zero_sensitive_leaks(target_sig)
+    except RedactionViolationError:
+        raise ValueError("Unsafe target_signature in bisect-result.json") from None
 
     is_pub = obj.get("is_public_plugin_interface", False)
     if not isinstance(is_pub, bool):

@@ -11669,7 +11669,7 @@ exec {sys.executable} "$@"
 def test_canary_smoke_scheduling_timeout_does_not_bisect_or_advance_cursor(
     tmp_path: Path,
 ) -> None:
-    """Scheduling timeout must classify as infra_error, block bisect, and preserve cursor."""
+    """Pre-model failures must classify as infra_error, block bisect, and preserve the cursor."""
     wf = yaml.safe_load(
         (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
             encoding="utf-8"
@@ -11728,57 +11728,65 @@ def test_canary_smoke_scheduling_timeout_does_not_bisect_or_advance_cursor(
         _ = res
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
-    # Counterexample: cluster scheduling timeout before model execution
-    timeout_out = _run_classify(
-        "sched_timeout",
-        smoke_step_outcome="failure",
-        job_status="timeout",
-        task_pods="",
-        collect_outcome="success",
-        summary_status=None,
-        phase=None,
-    )
-    assert timeout_out["smoke_outcome"] == "infra_error"
-    assert timeout_out["allow_bisect"] == "false"
+    for job_status, task_pods, phase in (
+        ("timeout", "", None),
+        ("failed", "ppu-job-worker-0", "platform_check"),
+    ):
+        infra_out = _run_classify(
+            phase or "sched_timeout",
+            smoke_step_outcome="failure",
+            job_status=job_status,
+            task_pods=task_pods,
+            collect_outcome="success",
+            summary_status=None,
+            phase=phase,
+        )
+        assert infra_out["smoke_outcome"] == "infra_error"
+        assert infra_out["allow_bisect"] == "false"
 
-    resolved_timeout = post_merge.evaluate_workflow_outcome(
-        selected_gear="probe",
-        target_sha=_sha(901),
-        run_cpu=True,
-        run_ppu=True,
-        ppu_skip_reason="none",
-        route_result="success",
-        build_result="success",
-        cpu_result="success",
-        ppu_job_result="failure",
-        ppu_smoke_result=timeout_out["smoke_outcome"],
-        ppu_cleanup_result="success",
-    )
-    assert resolved_timeout["status"] == "infra_error"
-    assert resolved_timeout["ppu_status"] == "infra_error"
-    cursor_after_timeout = post_merge.advance_cursor(
-        None,
-        verified_pin=VERIFIED_PIN,
-        selected_gear="probe",
-        target_sha=_sha(901),
-        status=resolved_timeout["status"],
-        cpu_status=resolved_timeout["cpu_status"],
-        ppu_status=resolved_timeout["ppu_status"],
-    )
-    assert cursor_after_timeout["last_ppu_tested_sha"] == VERIFIED_PIN
+        resolved = post_merge.evaluate_workflow_outcome(
+            selected_gear="probe",
+            target_sha=_sha(901),
+            run_cpu=True,
+            run_ppu=True,
+            ppu_skip_reason="none",
+            route_result="success",
+            build_result="success",
+            cpu_result="success",
+            ppu_job_result="failure",
+            ppu_smoke_result=infra_out["smoke_outcome"],
+            ppu_cleanup_result="success",
+        )
+        assert resolved["status"] == "infra_error"
+        assert resolved["ppu_status"] == "infra_error"
+        cursor = post_merge.advance_cursor(
+            None,
+            verified_pin=VERIFIED_PIN,
+            selected_gear="probe",
+            target_sha=_sha(901),
+            status=resolved["status"],
+            cpu_status=resolved["cpu_status"],
+            ppu_status=resolved["ppu_status"],
+        )
+        assert cursor["last_ppu_tested_sha"] == VERIFIED_PIN
 
-    # Control: real executed worker failure allows bisect and reports fail
-    fail_out = _run_classify(
-        "real_fail",
-        smoke_step_outcome="failure",
-        job_status="failed",
-        task_pods="ppu-job-worker-0",
-        collect_outcome="success",
-        summary_status="fail",
-        phase="recipe_execution",
-    )
-    assert fail_out["smoke_outcome"] == "failure"
-    assert fail_out["allow_bisect"] == "true"
+    # A failing summary or a later recipe phase is still evidence for bisect.
+    for summary_status, phase in (
+        ("fail", None),
+        (None, "recipe_validation"),
+        (None, "recipe_execution"),
+    ):
+        fail_out = _run_classify(
+            phase or "failed_summary",
+            smoke_step_outcome="failure",
+            job_status="failed",
+            task_pods="ppu-job-worker-0",
+            collect_outcome="success",
+            summary_status=summary_status,
+            phase=phase,
+        )
+        assert fail_out["smoke_outcome"] == "failure"
+        assert fail_out["allow_bisect"] == "true"
 
 
 def test_canary_cleanup_rejects_unconfirmed_pod_removal_and_cleans_partial_runtime(

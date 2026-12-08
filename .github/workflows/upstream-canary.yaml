@@ -1274,8 +1274,10 @@ jobs:
                   spec.loader.exec_module(pm_mod)
                   try:
                       clean_json = pm_mod.sanitize_bisect_result_payload(extracted["bisect-result.json"])
-                  except Exception as exc:
-                      raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from exc
+                  except ValueError as exc:
+                      raise SystemExit(f"Invalid or unsafe bisect-result.json: {exc}") from None
+                  except Exception:
+                      raise SystemExit("Invalid or unsafe bisect-result.json") from None
                   clean_stage = stage_path / "bisect-result.clean.json"
                   _safe_write_bytes(clean_stage, clean_json.encode("utf-8"))
                   dest = art_path / "bisect-result.json"
