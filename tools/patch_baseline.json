@@ -296,7 +296,7 @@
   "vllm.models.minimax_m3.nvidia.model._bind_gemm_rs": "80f63b0dbd2ca998550111886ab65e956ad40361daed00740126cc36dcb8c946",
   "vllm.models.minimax_m3.nvidia.model._maybe_init_gemm_rs": "aa93b6eba308ab1d369b71224c142dd4c60529b669d83383d36bfe098cef6a01",
   "vllm.models.minimax_m3.nvidia.model.select_main_backend_and_impl_cls": "b4c60e7295f77999031f8d09e3c3c6108576beaed4de03f1c174e29d431afeef",
-  "vllm.models.minimax_m3.nvidia.ops.index_decode_score.make_fake_tensor": "additive",
+  "vllm.models.minimax_m3.nvidia.ops.index_decode_score.minimax_m3_index_decode_score_cutedsl": "additive",
   "vllm.models.muse_spark.common.moe.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
   "vllm.models.muse_spark.common.ops.fused_routing.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
   "vllm.models.muse_spark.nvidia.model.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
