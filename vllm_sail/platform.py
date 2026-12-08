@@ -35,6 +35,22 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_MISSING_NVML_ERROR_NAMES = frozenset(
+    {
+        "NVMLError_LibraryNotFound",
+        "NVMLError_DriverNotLoaded",
+        "NVMLError_Uninitialized",
+        "NVMLError_NoPermission",
+        "NVMLError_NotFound",
+    }
+)
+
+
+def _is_missing_nvml_or_device_error(exc: Exception) -> bool:
+    mro_names = {cls.__name__ for cls in type(exc).__mro__}
+    return "NVMLError" in mro_names and bool(mro_names & _MISSING_NVML_ERROR_NAMES)
+
+
 # PyTorch >= 2.5 enables the cuDNN SDPA backend by default, which crashes on
 # some models. See https://github.com/huggingface/diffusers/issues/9704.
 torch.backends.cuda.enable_cudnn_sdp(False)
@@ -175,6 +191,29 @@ class PPUPlatform(NvmlCudaPlatform):
     def get_hisparse_backend_cls(cls) -> str | None:
         """HiSparse compute kernels are excluded from the PPU native corpus."""
         return None
+
+    @classmethod
+    def get_device_capability(
+        cls,
+        device_id: int = 0,
+    ) -> DeviceCapability | None:
+        """Query PPU compute capability, returning ``None`` when NVML/device is absent.
+
+        ``NvmlCudaPlatform.get_device_capability`` wraps ``pynvml.nvmlInit()``
+        outside its ``RuntimeError`` handler, so CPU-only containers without a
+        mounted PPU driver raise ``NVMLError_LibraryNotFound`` during import-time
+        capability probes (such as ``w8a8_utils``). Returning ``None`` matches
+        ``Platform.get_device_capability`` while preserving exact NVML behavior
+        when a PPU driver is present and re-raising unrelated/hardware faults.
+        """
+        try:
+            if device_id == 0:
+                return super().get_device_capability()
+            return super().get_device_capability(device_id)
+        except Exception as exc:
+            if _is_missing_nvml_or_device_error(exc):
+                return None
+            raise
 
     @classmethod
     def import_kernels(cls) -> None:

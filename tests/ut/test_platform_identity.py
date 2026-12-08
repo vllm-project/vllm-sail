@@ -172,3 +172,60 @@ def test_cumem_rejects_explicit_extensible_kv_cache(platform_classes):
     )
     with pytest.raises(ValueError, match="Extensible KV cache bypasses"):
         platform.check_and_update_config(config)
+
+
+@pytest.mark.parametrize(
+    "error_name",
+    [
+        "NVMLError_LibraryNotFound",
+        "NVMLError_DriverNotLoaded",
+        "NVMLError_Uninitialized",
+        "NVMLError_NoPermission",
+        "NVMLError_NotFound",
+    ],
+)
+def test_ppu_get_device_capability_returns_none_when_nvml_missing(
+    platform_classes, error_name
+):
+    PPUPlatform, NvmlCudaPlatform = platform_classes
+
+    class NVMLError(Exception):
+        pass
+
+    missing_exc = type(error_name, (NVMLError,), {})("nvml unavailable")
+
+    def raise_missing(cls, device_id=0):
+        raise missing_exc
+
+    NvmlCudaPlatform.get_device_capability = classmethod(raise_missing)
+    assert PPUPlatform.get_device_capability() is None
+    assert PPUPlatform.get_device_capability(1) is None
+
+
+def test_ppu_get_device_capability_forwards_normal_and_reraises_real_faults(
+    platform_classes,
+):
+    PPUPlatform, NvmlCudaPlatform = platform_classes
+
+    def fake_cap(cls, device_id=0):
+        return (8, 9) if device_id == 0 else (9, 0)
+
+    NvmlCudaPlatform.get_device_capability = classmethod(fake_cap)
+    assert PPUPlatform.get_device_capability() == (8, 9)
+    assert PPUPlatform.get_device_capability(1) == (9, 0)
+
+    class NVMLError(Exception):
+        pass
+
+    for fault in (
+        type("NVMLError_GpuIsLost", (NVMLError,), {})("gpu lost"),
+        type("NVMLError_LibRmVersionMismatch", (NVMLError,), {})("rm mismatch"),
+        ValueError("unexpected bug"),
+    ):
+
+        def raise_fault(cls, device_id=0, _exc=fault):
+            raise _exc
+
+        NvmlCudaPlatform.get_device_capability = classmethod(raise_fault)
+        with pytest.raises(type(fault)):
+            PPUPlatform.get_device_capability()
