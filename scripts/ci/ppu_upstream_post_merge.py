@@ -6407,10 +6407,29 @@ def resolve_verified_bisect_control(
 
 _CPU_FAST_CHECK_NVML_SHIM = """
 import importlib.abc
+import importlib.machinery
 import sys
+from enum import Enum
 from types import SimpleNamespace
 
 _TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml"})
+_COMPANION_TOP_LEVEL = frozenset({"torchvision", "torchaudio"})
+_TORCHVISION_TRANSFORMS_MODULES = frozenset({
+    "torchvision.transforms",
+    "torchvision.transforms.functional",
+    "torchvision.transforms.v2",
+    "torchvision.transforms.v2.functional",
+})
+
+
+class _InterpolationMode(Enum):
+    NEAREST = "nearest"
+    NEAREST_EXACT = "nearest-exact"
+    BILINEAR = "bilinear"
+    BICUBIC = "bicubic"
+    BOX = "box"
+    HAMMING = "hamming"
+    LANCZOS = "lanczos"
 
 
 class _NvmlStubLoader(importlib.abc.Loader):
@@ -6487,11 +6506,64 @@ class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
             self._active.discard(fullname)
 
 
+class _CompanionStubLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        module.__path__ = []
+        module.__cpu_stub__ = True
+        if module.__name__ in _COMPANION_TOP_LEVEL:
+            module.__version__ = "0.0.0+cpu-stub"
+        if module.__name__ in _TORCHVISION_TRANSFORMS_MODULES:
+            module.InterpolationMode = _InterpolationMode
+
+
+class _AbsentCompanionFinder(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self._real_exists = {}
+        self._active = set()
+
+    def find_spec(self, fullname, path, target=None):
+        top = fullname.split(".", 1)[0]
+        if top not in _COMPANION_TOP_LEVEL or top in self._active:
+            return None
+        if top in sys.modules and not getattr(sys.modules[top], "__cpu_stub__", False):
+            return None
+        if top not in self._real_exists:
+            self._active.add(top)
+            try:
+                found = False
+                for finder in list(sys.meta_path):
+                    if finder is self or isinstance(finder, _NvmlFallbackFinder):
+                        continue
+                    find_spec = getattr(finder, "find_spec", None)
+                    if find_spec is None:
+                        continue
+                    if find_spec(top, None, None) is not None:
+                        found = True
+                        break
+                self._real_exists[top] = found
+            finally:
+                self._active.discard(top)
+        if self._real_exists[top]:
+            return None
+        return importlib.machinery.ModuleSpec(
+            fullname, _CompanionStubLoader(), is_package=True
+        )
+
+
 if not any(
     getattr(f, "__class__", None).__name__ == "_NvmlFallbackFinder"
     for f in sys.meta_path
 ):
     sys.meta_path.insert(0, _NvmlFallbackFinder())
+
+if not any(
+    getattr(f, "__class__", None).__name__ == "_AbsentCompanionFinder"
+    for f in sys.meta_path
+):
+    sys.meta_path.append(_AbsentCompanionFinder())
 """
 
 

@@ -11444,6 +11444,92 @@ def test_run_sdk_cpu_fast_check_nvml_shim_handles_missing_library_and_preserves_
         assert result == {"name": "PPU-CPU-Probe", "cap": [8, 9], "is_hopper": False}
 
 
+@pytest.mark.parametrize("torchvision_present", [False, True])
+def test_run_sdk_cpu_fast_check_companion_shim_handles_absent_torchvision_and_preserves_installed(
+    tmp_path: Path, torchvision_present: bool
+) -> None:
+    """Companion shim stubs absent torchvision/torchaudio without masking real installs."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    fake_site.mkdir()
+    if torchvision_present:
+        tv_pkg = fake_site / "torchvision"
+        tv_pkg.mkdir()
+        (tv_pkg / "__init__.py").write_text(
+            "__version__ = '0.28.0-real'\n", encoding="utf-8"
+        )
+        (tv_pkg / "transforms.py").write_text(
+            "InterpolationMode = 'REAL_MODE'\n", encoding="utf-8"
+        )
+        check_code = (
+            "import json\n"
+            "import torchvision\n"
+            "from torchvision.transforms import InterpolationMode\n"
+            "missing_raised = False\n"
+            "try:\n"
+            "    import torchvision.nonexistent_submod  # noqa: F401\n"
+            "except ModuleNotFoundError:\n"
+            "    missing_raised = True\n"
+            "print(json.dumps({\n"
+            "    'version': torchvision.__version__,\n"
+            "    'mode': InterpolationMode,\n"
+            "    'missing_raised': missing_raised,\n"
+            "}))\n"
+        )
+    else:
+        check_code = (
+            "import json\n"
+            "import torchaudio\n"
+            "import torchvision\n"
+            "import torchvision.transforms.v2.functional as tv_v2_f\n"
+            "from torchvision.transforms import InterpolationMode\n"
+            "other_missing_raised = False\n"
+            "try:\n"
+            "    import totally_nonexistent_pkg_for_test  # noqa: F401\n"
+            "except ModuleNotFoundError:\n"
+            "    other_missing_raised = True\n"
+            "print(json.dumps({\n"
+            "    'version': torchvision.__version__,\n"
+            "    'ta_version': torchaudio.__version__,\n"
+            "    'mode': InterpolationMode.BICUBIC.value,\n"
+            "    'v2_mode': tv_v2_f.InterpolationMode.NEAREST.value,\n"
+            "    'other_missing_raised': other_missing_raised,\n"
+            "}))\n"
+        )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if torchvision_present:
+        assert result == {
+            "version": "0.28.0-real",
+            "mode": "REAL_MODE",
+            "missing_raised": True,
+        }
+    else:
+        assert result == {
+            "version": "0.0.0+cpu-stub",
+            "ta_version": "0.0.0+cpu-stub",
+            "mode": "bicubic",
+            "v2_mode": "nearest",
+            "other_missing_raised": True,
+        }
+
+
 def _install_fake_dist(site, name, version, module, source=""):
     normalized = name.replace("-", "_")
     for old in site.glob(f"{normalized}-*.dist-info"):
