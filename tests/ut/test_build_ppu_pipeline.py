@@ -1425,6 +1425,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
             "REUSE_RESULTS_DIR": str(tmp_path),
             "UT_RESULTS_DIR": str(tmp_path),
             "PIP_CONSTRAINT": str(tmp_path / "image-constraints.txt"),
+            "pytest_asyncio": "pytest-asyncio==1.4.0",
             "CALLS": str(calls),
             "PREINSTALLED": str(int(preinstalled)),
             "BASH_ENV": "/dev/null",
@@ -1445,6 +1446,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
         "ppu_upstream_reuse.sh": [
             "--no-cache-dir",
             "pytest==9.1.0",
+            "pytest-asyncio==1.4.0",
             "tblib==3.1.0",
             "numba>=0.65",
         ],

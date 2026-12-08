@@ -3,6 +3,15 @@
 # Consume validated CI wheels; never rebuild or replace the preloaded SDK/Torch.
 set -Eeuo pipefail
 
+pytest_asyncio="pytest-asyncio==1.4.0"
+offline_requirement="${pytest_asyncio} --hash=sha256:933ca923a23075a87fb7070c0ec272a6848489824d887c85c812670932835aa1"
+if [[ "${1:-}" == "--stage-offline-deps" ]]; then
+    python3 -m pip download --no-deps --only-binary=:all: --require-hashes \
+        -r /dev/stdin --dest "${2:?offline dependency directory is required}" \
+        <<< "${offline_requirement}"
+    exit 0
+fi
+
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/ci/ppu_ci_deps.sh
 source "${ROOT_DIR}/scripts/ci/ppu_ci_deps.sh"
@@ -54,9 +63,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 python -m pip install --no-index --no-deps --force-reinstall \
     "${WHEELS_DIR}"/vllm/*.whl "${WHEELS_DIR}"/vllm-sail/*.whl
+if [[ "${PPU_CI_REUSE_OFFLINE:-false}" == "true" ]]; then
+    python -m pip install --no-index --no-deps --require-hashes \
+        --find-links "${WHEELS_DIR}/test-deps" -r /dev/stdin \
+        <<< "${offline_requirement}"
+fi
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
     ppu_ci_install_wheel_dependency transformers '' --no-cache-dir \
-        'pytest==9.1.0' 'tblib==3.1.0' 'numba>=0.65'
+        'pytest==9.1.0' "${pytest_asyncio}" 'tblib==3.1.0' 'numba>=0.65'
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "${REUSE_RESULTS_DIR}/image-stack.json"
 
@@ -115,11 +129,17 @@ print(json.dumps(identity, sort_keys=True))
 )
 PY
 
-cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"
-cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
-# The harness tests also check the manifest and its offline config fixtures.
-python -m pytest tests/ut/test_upstream_reuse_harness.py -q
-python -m pytest tests/upstream_reuse -q -rs -m upstream_source \
-    --require-upstream-source --strict-upstream-reuse \
-    --upstream-reuse-target=890p --upstream-reuse-report-dir=/artifacts/reuse \
+# Keep upstream fixtures and configuration available without importing its source package.
+cp -a "${VLLM_SOURCE_ROOT}/tests" "${WORK_DIR}/tests"
+cp "${VLLM_SOURCE_ROOT}/pyproject.toml" "${WORK_DIR}/pyproject.toml"
+# Upstream Python tests also load the Rust frontend's wire-format fixtures.
+rust_fixtures="rust/src/engine-core-client/src/tests"
+if [[ -d "${VLLM_SOURCE_ROOT}/${rust_fixtures}" ]]; then
+    mkdir -p "${WORK_DIR}/${rust_fixtures%/*}"
+    cp -a "${VLLM_SOURCE_ROOT}/${rust_fixtures}" "${WORK_DIR}/${rust_fixtures}"
+fi
+python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py" \
+    --modules-dir "${REUSE_MODULES_DIR:-${ROOT_DIR}/tests/upstream_reuse/modules}" \
+    --module "${PPU_CI_REUSE_MODULE:-}" \
+    --results-dir "${REUSE_RESULTS_DIR}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"

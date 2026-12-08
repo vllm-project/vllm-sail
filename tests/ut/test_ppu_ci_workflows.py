@@ -715,6 +715,8 @@ def test_debug_structure():
         "wheel_source_sha",
         "target",
         "models",
+        "reuse_offline",
+        "reuse_module",
     }
     assert inputs["build_run_id"]["type"] == "string"
     assert inputs["build_run_id"]["required"] is True
@@ -726,10 +728,15 @@ def test_debug_structure():
         "pin-ut",
         "model-tests",
         "kernel-perf",
+        "upstream-reuse",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
     assert inputs["models"]["default"] == "qwen3.8-27b-m890p"
+    assert inputs["reuse_offline"]["type"] == "boolean"
+    assert inputs["reuse_offline"]["default"] is False
+    assert inputs["reuse_module"]["default"] == ""
+    assert "inputs.reuse_module" in config["run-name"]
     assert "concurrency" not in config
     jobs = config["jobs"]
     expected_jobs = {
@@ -748,8 +755,27 @@ def test_debug_structure():
             "_ppu-kernel-perf.yaml",
             {},
         ),
+        "upstream-reuse": (
+            "inputs.target == 'upstream-reuse' && !inputs.reuse_offline",
+            "_ppu-upstream-reuse.yaml",
+            {"reuse_module": "${{ inputs.reuse_module }}"},
+        ),
     }
-    assert set(jobs) == set(expected_jobs)
+    assert set(jobs) == set(expected_jobs) | {
+        "prepare-reuse-deps",
+        "offline-upstream-reuse",
+    }
+    assert jobs["offline-upstream-reuse"]["needs"] == "prepare-reuse-deps"
+    assert jobs["prepare-reuse-deps"]["if"] == (
+        "inputs.target == 'upstream-reuse' && inputs.reuse_offline"
+    )
+    stage = jobs["prepare-reuse-deps"]["steps"]
+    assert stage[0]["with"]["sparse-checkout"] == "scripts/ci/ppu_upstream_reuse.sh"
+    assert "--stage-offline-deps" in stage[1]["run"]
+    assert (
+        jobs["offline-upstream-reuse"]["name"]
+        == "Offline upstream reuse (M890 single card)"
+    )
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
         assert job["if"] == condition
@@ -3735,7 +3761,7 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
     callers = {
         name for name, text in texts.items() if "_ppu-upstream-reuse.yaml" in text
     }
-    assert callers == {"ppu-build-and-test.yaml"}
+    assert callers == {"ppu-build-and-test.yaml", "ppu-debug.yaml"}
     runners = {
         name
         for name, text in texts.items()
@@ -3743,7 +3769,81 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
         or 'ppu_runtime_container.sh" upstream-reuse' in text
         or 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in text
     }
-    assert runners == {"_ppu-upstream-reuse.yaml"}
+    assert runners == {"_ppu-upstream-reuse.yaml", "ppu-debug.yaml"}
+
+
+def test_upstream_reuse_job_log_groups_collected_file_results(tmp_path):
+    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
+    collect = next(step for step in job["steps"] if step.get("id") == "collect")
+    log = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Show upstream reuse results by module"
+    )
+    assert job["steps"].index(collect) < job["steps"].index(log)
+    assert log["if"] == "always() && steps.collect.outcome == 'success'"
+    assert (
+        log["env"]["REUSE_REPORT"]
+        == "${{ steps.runtime.outputs.artifacts }}/reuse/report.json"
+    )
+    report = tmp_path / "report.json"
+    kv, prefix = "tests/test_kv.py", "tests/test_prefix.py"
+    report.write_text(
+        json.dumps(
+            {
+                "modules": {"kv_cache": [kv], "prefix_cache": [prefix]},
+                "results": {kv: {"status": "passed"}, prefix: {"status": "failed"}},
+            }
+        )
+    )
+    result = subprocess.run(
+        ["bash", "-eu", "-c", log["run"]],
+        env={**os.environ, "REUSE_REPORT": str(report)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "::group::Upstream reuse module kv_cache (1 files)",
+        f"passed: {kv}",
+        "1 passed",
+        "::endgroup::",
+        "::group::Upstream reuse module prefix_cache (1 files)",
+        f"failed: {prefix}",
+        "1 failed",
+        "::endgroup::",
+    ]
+
+
+@pytest.mark.parametrize("requested", ["", "prefix_cache", "unknown"])
+def test_upstream_reuse_matrix_follows_module_lists(tmp_path, requested):
+    selection = workflow("_ppu-upstream-reuse.yaml")["jobs"]["select-modules"]
+    assert selection["runs-on"] == "ubuntu-latest"
+    assert checkouts(selection)[0]["with"]["ref"] == EXPECTED_SHA
+    assert selection["outputs"] == {"modules": "${{ steps.modules.outputs.names }}"}
+    step = next(s for s in selection["steps"] if s.get("id") == "modules")
+    directory = tmp_path / "tests/upstream_reuse/modules"
+    directory.mkdir(parents=True)
+    names = ["kv_cache", "prefix_cache", "third_module"]
+    for name in names:
+        (directory / f"{name}.json").write_text('["tests/test_cache.py"]\n')
+    output = tmp_path / "out"
+    result = subprocess.run(
+        ["bash", "-eu", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "REQUESTED_MODULE": requested, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if requested == "unknown":
+        assert result.returncode != 0
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(output.read_text().removeprefix("names=")) == (
+            [requested] if requested else names
+        )
 
 
 def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
@@ -3754,12 +3854,19 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "pr_head_sha",
         "build_run_id",
         "wheel_source_sha",
+        "reuse_module",
     }
-    assert set(config["jobs"]) == {"upstream-reuse"}
+    assert set(config["jobs"]) == {"select-modules", "upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
-    assert "strategy" not in job
+    assert job["needs"] == "select-modules"
+    assert job["name"] == "Upstream reuse (${{ matrix.module }})"
+    assert job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"module": "${{ fromJSON(needs.select-modules.outputs.modules) }}"},
+    }
+    assert job["steps"][0]["env"]["MODULE_NAME"] == "${{ matrix.module }}"
     assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
     upstream = checkouts(job)[2]
@@ -3789,6 +3896,7 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
         "${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}"
     )
     assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
+    assert runtime["env"]["PPU_CI_REUSE_MODULE"] == "${{ matrix.module }}"
     assert not any("TOKEN" in key or "IMAGE" in key for key in runtime["env"])
     download = next(
         s for s in job["steps"] if s.get("uses") == "actions/download-artifact@v4"
@@ -3800,7 +3908,9 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     )
     assert upload["if"] == "always()"
     assert upload["uses"] == "actions/upload-artifact@v4"
-    assert "github.run_attempt" in upload["with"]["name"]
+    assert upload["with"]["name"] == (
+        "ppu-upstream-reuse-m890-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.module }}"
+    )
     jobs = workflow("ppu-build-and-test.yaml")["jobs"]
     runtime_ok = "needs.runtime-image.result == 'success' &&"
     assert jobs["upstream-reuse"]["if"] == (
@@ -3814,18 +3924,19 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
 
 
 @pytest.mark.parametrize(
-    "upstream_sha,count,missing_cache,accepted",
+    "upstream_sha,count,missing_cache,offline,accepted",
     [
-        ("b" * 40, "1", None, True),
-        ("c" * 40, "1", None, False),
-        ("b" * 40, "2", None, False),
-        ("b" * 40, "0", None, False),
-        ("b" * 40, "1", "hub", False),
-        ("b" * 40, "1", "checkpoints", False),
+        ("b" * 40, "1", None, False, True),
+        ("b" * 40, "1", None, True, True),
+        ("c" * 40, "1", None, False, False),
+        ("b" * 40, "2", None, False, False),
+        ("b" * 40, "0", None, False, False),
+        ("b" * 40, "1", "hub", False, False),
+        ("b" * 40, "1", "checkpoints", False, False),
     ],
 )
 def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
-    tmp_path, upstream_sha, count, missing_cache, accepted
+    tmp_path, upstream_sha, count, missing_cache, offline, accepted
 ):
     source, upstream, wheels, artifacts, binaries = [
         tmp_path / name for name in ("source", "upstream", "wheels", "artifacts", "bin")
@@ -3861,6 +3972,7 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
             "import json,os,sys\n"
             "with open(os.environ['DOCKER_LOG'], 'a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
             "if sys.argv[1:3] == ['image','inspect']: print('sha256:'+'d'*64)\n"
+            "if sys.argv[1] == 'inspect': print('none')\n"
         ),
     }
     for name, body in commands.items():
@@ -3880,6 +3992,7 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
         "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
         "PPU_CI_WHEEL_SOURCE_SHA": "e" * 40,
         "PPU_CI_RUNTIME_IMAGE": "runner-configured",
+        "PPU_CI_REUSE_OFFLINE": str(offline).lower(),
         "HF_HOME": str(hf_home / "missing" if missing_cache == "hub" else hf_home),
         "PPU_CI_REUSE_CHECKPOINT_ROOT": str(
             checkpoint_root / "missing"
@@ -3931,10 +4044,19 @@ def test_upstream_reuse_container_mounts_pin_readonly_without_host_sdk_or_token(
     assert "EXPECTED_VLLM_COMMIT=" + "b" * 40 in args
     assert "VLLM_SOURCE_ROOT=/upstream" in args
     assert args[-1] == "/source/scripts/ci/ppu_upstream_reuse.sh"
-    assert "--ipc=host" in args
+    assert ("--ipc=private" if offline else "--ipc=host") in args
+    assert ("--network=none" if offline else "--network=host") in args
+    if offline:
+        assert (artifacts / "docker-network-mode.txt").read_text() == "none\n"
+        assert "PIP_NO_INDEX=1" in args
+        assert "PPU_CI_REUSE_OFFLINE=true" in args
+    else:
+        assert "PPU_CI_REUSE_OFFLINE=true" not in args
     assert sum(arg.startswith("--device=/dev/alixpu_ppu") for arg in args) == 1
     assert not any(
-        "TOKEN" in arg or "never-pass" in arg or "PPU_SDK" in arg for arg in args
+        "TOKEN" in arg or "never-pass" in arg or "PPU_SDK" in arg
+        for arg in args
+        if arg != "HF_HUB_DISABLE_IMPLICIT_TOKEN=1"
     )
 
 
@@ -3961,18 +4083,14 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert "assert count == 1" in text
     assert "capability == (8, 9)" in text
     assert 'assert "890" in name.upper()' in text
-    assert 'cp -a "${ROOT_DIR}/tests" "${WORK_DIR}/tests"' in text
-    assert 'cp "${ROOT_DIR}/pyproject.toml" "${WORK_DIR}/pyproject.toml"' in text
+    assert 'cp -a "${VLLM_SOURCE_ROOT}/tests" "${WORK_DIR}/tests"' in text
+    assert (
+        'cp "${VLLM_SOURCE_ROOT}/pyproject.toml" "${WORK_DIR}/pyproject.toml"' in text
+    )
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
-    assert "python -m pytest tests/ut/test_upstream_reuse_harness.py -q" in text
-    for arg in (
-        "tests/upstream_reuse -q -rs -m upstream_source",
-        "--require-upstream-source --strict-upstream-reuse",
-        "--upstream-reuse-target=890p",
-        "--upstream-reuse-report-dir=/artifacts/reuse",
-    ):
-        assert arg in text
+    assert 'python -u "${ROOT_DIR}/scripts/ci/ppu_upstream_reuse.py"' in text
+    assert '--results-dir "${REUSE_RESULTS_DIR}"' in text
 
 
 @pytest.mark.parametrize(
@@ -5585,14 +5703,28 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert "GIT_CONFIG_GLOBAL" not in prep_script
         assert "GIT_CONFIG_NOSYSTEM" not in prep_script
 
-        trusted_checkout = next(
-            s for s in steps if s.get("name") == "Check out trusted K8s entrypoint"
+        checkout_name = (
+            "Check out the upstream reuse runner"
+            if mode == "upstream-reuse"
+            else "Check out trusted K8s entrypoint"
         )
+        trusted_checkout = next(s for s in steps if s.get("name") == checkout_name)
         assert trusted_checkout["uses"].startswith("actions/checkout@")
         assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
         trusted_files = ["scripts/ci/ppu_k8s_pod_entrypoint.sh"]
         if mode == "pin-ut":
             trusted_files.append("scripts/ci/ppu_recipe_retention.py")
+        if mode == "upstream-reuse":
+            trusted_files.extend(
+                [
+                    "scripts/ci/ppu_upstream_reuse.sh",
+                    "scripts/ci/ppu_upstream_reuse.py",
+                    "scripts/ci/ppu_ci_deps.sh",
+                    "scripts/ci/ppu_image_stack.py",
+                    "scripts/ci/ppu_wheel_manifest.py",
+                    "tests/upstream_reuse/modules/",
+                ]
+            )
         assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
         assert trusted_checkout["with"]["persist-credentials"] is False
 
@@ -5629,7 +5761,13 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["source_dir"] == "/workspace/staged"
         assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert int(with_cfg["timeout_minutes"]) > 0
-        assert int(with_cfg["execution_timeout_minutes"]) > 0
+        if mode == "upstream-reuse":
+            assert (
+                with_cfg["execution_timeout_minutes"]
+                == "${{ inputs.reuse_module != '' && 150 || 70 }}"
+            )
+        else:
+            assert int(with_cfg["execution_timeout_minutes"]) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -5703,6 +5841,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             {
                 "reuse/runtime-identity.json": b"{}\n",
                 "reuse/pytest.log": b"1 passed\n",
+                "reuse/pytest.xml": b"<testsuite/>\n",
+                "reuse/report.json": b"{}\n",
                 "reuse/environment.log": b"ok\n",
             },
             {
