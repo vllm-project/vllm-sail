@@ -302,6 +302,7 @@
   "vllm.models.muse_spark.nvidia.model.fused_musespark1x_routing": "a20f18d30ee2dc67b0cbd0943c83396ad0b64643f49e56a28f0933679e872185",
   "vllm.models.qwen4_exp.common.qsa_indexer.QSACompressedKeyCache.__init__": "additive",
   "vllm.models.qwen4_exp.common.qsa_indexer.QSAIndexerBackend.get_supported_kernel_block_sizes": "additive",
+  "vllm.models.qwen4_exp.nvidia.mega_moe.Qwen4ExpMegaMoEExperts": "4038278b04b2d1fcb303267fc07e3698ff10a01b9d403e3bb92750bce1ed5157",
   "vllm.models.qwen4_exp.nvidia.ops.qsa._select_config": "ce493f6cc9044f703b5c292862fe6e4ff45a328b01448f4847b4987cbe6c3661",
   "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer.qsa_select_paged_decode": "066235f90c21995d0e5e9fcb82c0f7e9f305a7a339a700664004b6f72dc8a571",
   "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer.qsa_select_paged_prefill": "af82475eef466f7756bbc960edadf40cefc22c32a6f38eee6d0b89cb0f19dbb8",

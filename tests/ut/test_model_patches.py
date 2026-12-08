@@ -357,6 +357,7 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.qwen3_moe.Qwen3MoeModel.__init__",
     "vllm.model_executor.models.qwen3_next.th_nvtx_range_push",
     "vllm.model_executor.models.qwen3_next.th_nvtx_range_pop",
+    "vllm.models.qwen4_exp.nvidia.mega_moe.Qwen4ExpMegaMoEExperts",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.__init__",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.forward",
     "vllm.models.qwen4_exp.common.qsa_indexer.QSACompressedKeyCache.__init__",
