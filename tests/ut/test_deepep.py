@@ -85,15 +85,47 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
             flags=re.DOTALL,
         )
     )
-    assert len(regions) == 2
+    assert len(regions) == 3
     original_dispatch = (
         "        use_fp8_dispatch = (\n"
         "            quant_config.quant_dtype == current_platform.fp8_dtype()\n"
         "            and quant_config.block_shape == DEEPEP_QUANT_BLOCK_SHAPE\n"
         "        )\n"
     )
+    original_mooncake = (
+        "        assert quant_config is not None\n"
+        "        global_to_physical = physical_to_global = local_expert_global_ids = None\n"
+        "        if routing_tables is not None:\n"
+        "            (\n"
+        "                global_to_physical,\n"
+        "                physical_to_global,\n"
+        "                local_expert_global_ids,\n"
+        "            ) = routing_tables\n"
+        "        all_to_all_args = dict(\n"
+        "            max_num_tokens_per_dp_rank=moe.max_num_tokens,\n"
+        "            token_hidden_size=moe.hidden_dim,\n"
+        "            num_local_experts=moe.num_local_experts,\n"
+        "        )\n"
+        "        handle = all2all_manager.get_handle(all_to_all_args)\n"
+        "\n"
+        "        # Note: We may want to use FP8 dispatch just to reduce\n"
+        "        # data movement.\n"
+        "        use_fp8_dispatch = (\n"
+        "            quant_config.quant_dtype == current_platform.fp8_dtype()\n"
+        "            and quant_config.block_shape == MOONCAKE_EP_QUANT_BLOCK_SHAPE\n"
+        "        )\n"
+        "\n"
+        "        prepare_finalize = MooncakeEPPrepareAndFinalize(\n"
+        "            handle,\n"
+        "            max_tokens_per_rank=moe.max_num_tokens,\n"
+        "            num_dispatchers=all2all_manager.max_num_ep_ranks,\n"
+        "            expert_capacity=moe.num_local_experts * all2all_manager.max_num_ep_ranks,\n"
+        "            use_fp8_dispatch=use_fp8_dispatch,\n"
+        "            global_to_physical=global_to_physical,\n"
+        "        )\n"
+    )
     for region, replacement in reversed(
-        list(zip(regions, [original_dispatch, ""], strict=False))
+        list(zip(regions, [original_dispatch, "", original_mooncake], strict=False))
     ):
         source = source[: region.start()] + replacement + source[region.end() :]
     local = ast.parse(source).body[0]

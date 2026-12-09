@@ -56,6 +56,10 @@ warmup_active_seqs.install()
 fused_moe_ppu.install()
 mega_moe.install()
 mxfp4.install()
+# Adds the mooncake_ep backend switches the deepep factory branch reads.
+from vllm_sail.patch.enhancement import mooncake_ep  # noqa: F401
+
+mooncake_ep.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401

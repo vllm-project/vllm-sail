@@ -49,6 +49,8 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT` | `0` | `0`, `1` | `VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT` | Enable the optimized token-group quantization path. |
 | `VLLM_SAIL_USE_TRITON_INT8_QUANT` | `1` | `0`, `1` | `VLLM_PPU_USE_TRITON_INT8_QUANT` | Use Triton dynamic per-token INT8 activation quantization. |
 | `VLLM_DEEPEPLL_RECV_HOOK` | `1` | `0`, `1` | — | Use DeepEP low-latency deferred receive hook; `0` selects the event-based fallback (shared upstream name). |
+| `VLLM_SAIL_MOONCAKE_EP_RECV_HOOK` | `0` | `0`, `1` | `VLLM_PPU_MOONCAKE_EP_RECV_HOOK` | Use the MooncakeEP low-latency deferred receive hook for compute/comm overlap; `0` keeps the event-based baseline. |
+| `VLLM_SAIL_MOONCAKE_EP_BUFFER_MB` | 0 (auto) | positive integer | `VLLM_PPU_MOONCAKE_EP_BUFFER_MB` | Override the MooncakeEP sailSHMEM buffer size in MiB; unset (0) uses Buffer.get_ep_buffer_size_hint. |
 
 ## DeepSeek V4.1
 
