@@ -60,6 +60,7 @@ jobs:
           set -euo pipefail
           if python - <<'PY'
           import importlib.metadata
+          import re
           from pathlib import Path
           from packaging.requirements import InvalidRequirement, Requirement
 
@@ -67,10 +68,12 @@ jobs:
           if not req_file.is_file():
               raise SystemExit(1)
           for raw in req_file.read_text(encoding="utf-8").splitlines():
-              line = raw.split("#", 1)[0].strip()
+              if raw.rstrip().endswith("\\"):
+                  raise SystemExit(1)
+              line = re.sub(r"(?:^|\s+)#.*$", "", raw).strip()
               if not line:
                   continue
-              if line.startswith("-"):
+              if line.startswith("-") or "$" in line or "#" in line or "\\" in line:
                   raise SystemExit(1)
               try:
                   req = Requirement(line)

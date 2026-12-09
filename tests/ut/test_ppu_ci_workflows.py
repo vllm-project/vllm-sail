@@ -2045,6 +2045,42 @@ def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("req_text", "expected_rc"),
+    [
+        ("pytest>=0 # spaced inline comment\n", 0),
+        ("# leading comment\npytest>=0\n", 0),
+        ("pytest<0\n", 1),
+        ('pytest<0; python_version == "${MATRIX_PYTHON}"\n', 1),
+        ("pytest>=0#unspaced-comment\n", 1),
+        ("pytest>=0 \\\n", 1),
+    ],
+)
+def test_ut_fast_path_checker_fails_closed_on_pip_edge_cases(
+    tmp_path, req_text, expected_rc
+):
+    pytest.importorskip("packaging")
+    job = workflow("ut.yaml")["jobs"]["cpu-unit-tests"]
+    script = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "Install CPU-only test tooling"
+    )
+    checker = textwrap.dedent(
+        script.split("if python - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    )
+    req_dir = tmp_path / "requirements"
+    req_dir.mkdir()
+    (req_dir / "dev.txt").write_text(req_text, encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", checker],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected_rc, result.stderr
+
+
+@pytest.mark.parametrize(
     "name", ["ppu-build-and-test.yaml", "_ppu-pin-ut.yaml", "_ppu-model-tests.yaml"]
 )
 def test_wheel_source_is_optional_internal_input_only(name):
