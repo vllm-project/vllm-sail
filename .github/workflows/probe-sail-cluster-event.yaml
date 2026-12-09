@@ -1,0 +1,66 @@
+name: Probe sail-cluster event path
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/probe-sail-cluster-event.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe GITHUB_EVENT_PATH on sail-cluster container
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Verify GITHUB_EVENT_PATH via ppu_ci_command.load_event
+        id: py_probe
+        run: |
+          python3 - <<'PY'
+          import os
+          from scripts.ci.ppu_ci_command import load_event
+
+          path = os.environ.get("GITHUB_EVENT_PATH", "")
+          print("GITHUB_EVENT_PATH:", path)
+          assert path and os.path.isfile(path), f"Missing event file: {path!r}"
+          size = os.path.getsize(path)
+          print("event.json size:", size)
+          assert size > 0, "Empty event.json"
+
+          payload = load_event("command", os.environ)
+          pr = payload.get("pull_request") or {}
+          repo = payload.get("repository") or {}
+          print("action:", payload.get("action"))
+          print("pr_number:", pr.get("number"))
+          print("repo:", repo.get("full_name"))
+          assert pr.get("number"), "Missing pull_request.number in event payload"
+          assert repo.get("full_name") == "vllm-project/vllm-sail", f"Unexpected repo: {repo.get('full_name')!r}"
+          PY
+          echo "probe_ok=true" >> "$GITHUB_OUTPUT"
+      - name: Verify actions/github-script context.payload and step output
+        uses: actions/github-script@v7
+        env:
+          PY_PROBE_OK: ${{ steps.py_probe.outputs.probe_ok }}
+        with:
+          script: |
+            console.log("PY_PROBE_OK:", process.env.PY_PROBE_OK);
+            console.log("eventName:", context.eventName);
+            console.log("action:", context.payload?.action);
+            console.log("pr_number:", context.payload?.pull_request?.number);
+            console.log("repo:", context.payload?.repository?.full_name);
+            if (process.env.PY_PROBE_OK !== "true") {
+              core.setFailed("GITHUB_OUTPUT did not propagate across steps");
+            }
+            if (!context.payload?.pull_request?.number) {
+              core.setFailed("actions/github-script context.payload.pull_request.number missing");
+            }
