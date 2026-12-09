@@ -68,6 +68,8 @@ making hardware or model-support claims.
   Preserve upstream interface identifiers used by SAIL PyTorch.
 - Installation: [Installation guide](docs/getting_started/installation.md).
 - Capability questions: [Supported features](docs/user_guide/supported_features.md).
+- Optimization inner loop (teacher-forcing numerical gate):
+  [optloop](tools/optloop/README.md).
 
 ## Maintenance commands
 
