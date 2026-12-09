@@ -15,34 +15,36 @@ from functools import cached_property
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
 READY = {"ready", "ready-run-all-tests"}
+MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml "
-    ".github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml "
-    ".github/workflows/_ppu-recipe-fast-sanity.yaml "
-    ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py "
-    "scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json "
-    "scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
-    "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py "
-    "scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_runtime_container.sh "
-    "scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
-    "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py "
-    "scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py "
-    "tests/conftest.py tests/__init__.py pyproject.toml "
-    "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py "
-    "tests/upstream_reuse/REUSE_MANIFEST.toml "
-    "tests/upstream_reuse/test_reuse_direct.py "
-    "tests/upstream_reuse/test_reuse_adapted.py".split()
+    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
+    ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
+    ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
+    "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
+    "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe_810e_checkpoints.json "
+    "scripts/ci/ppu_recipe.py scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_k8s_pod_entrypoint.sh "
+    "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
+    "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
+    "requirements/dev.txt requirements/ppu.txt setup.py tests/conftest.py tests/__init__.py pyproject.toml "
+    "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py tests/upstream_reuse/REUSE_MANIFEST.toml "
+    "tests/upstream_reuse/test_reuse_direct.py tests/upstream_reuse/test_reuse_adapted.py".split()
 )
 CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
-SKIP_PPU_PREFIXES = ("docs/", ".github/ISSUE_TEMPLATE/")
-SKIP_PPU_FILES = set(
-    ".github/pull_request_template.md .gitignore .pre-commit-config.yaml AGENTS.md "
-    "CONTRIBUTING.md LICENSE README.md codecov.yml".split()
+SKIP_PPU_PREFIXES = tuple(
+    "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
 )
+SKIP_PPU_FILES = {
+    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
+    *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
+    *(
+        f"tests/ut/test_{n}.py"
+        for n in "build_gate build_ppu_pipeline e2e_ppu_pipeline envs gsm8k_readiness maintenance_tools model_checkpoint_resolution model_generation_sanity model_golden_identity model_sanity_runner nightly_wheels_workflow perf_baseline_cv ppu_ci_command ppu_ci_workflows ppu_notify_summary ppu_ops_pipeline ppu_ops_runner ppu_ops_select ppu_pr_nightly ppu_recipe_provenance ppu_runtime_container ppu_sanity ppu_wheel_manifest pytest_collection upgrade_sampling upstream_post_merge upstream_reuse_harness".split()
+    ),
+}
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(
     rf"PPU PR #([1-9][0-9]*) @ ([0-9a-f]{{40}}) by ({LOGIN}) \(comment ([1-9][0-9]*)\)"
@@ -60,7 +62,11 @@ def marker(comment_id):
 
 def valid_repo_path(path):
     parts = path.split("/") if isinstance(path, str) else ()
-    return bool(parts) and "\x00" not in path and not set(parts) & {"", ".", ".."}
+    return (
+        bool(parts)
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+        and not set(parts) & {"", ".", ".."}
+    )
 
 
 def best_effort(operation):
@@ -195,11 +201,11 @@ class Controller:
                 self.pages(f"/pulls/{pr['number']}/reviews"),
                 key=lambda r: (r.get("submitted_at") or "", r["id"]),
             ):
-                if review.get("user") and review["state"] in {
+                if review.get("user") and review["state"] in (
                     "APPROVED",
                     "CHANGES_REQUESTED",
                     "DISMISSED",
-                }:
+                ):
                     latest[review["user"]["login"].lower()] = review["state"]
             for reviewer, state in latest.items():
                 if state == "APPROVED" and (
@@ -235,13 +241,13 @@ class Controller:
                     raise ValueError("Malformed Git tree entry")
                 path, kind = entry.get("path"), entry.get("type")
                 value = (entry.get("mode"), kind, entry.get("sha"))
-                if not valid_repo_path(path) or path in seen:
-                    raise ValueError("Malformed Git tree entry")
-                if not all(isinstance(item, str) for item in value):
-                    raise ValueError("Malformed Git tree entry")
-                if f"{value[0]}:{kind}" not in TREE_MODES:
-                    raise ValueError("Malformed Git tree entry")
-                if not re.fullmatch(r"[0-9a-f]{40}", value[2]):
+                if (
+                    not valid_repo_path(path)
+                    or path in seen
+                    or not all(isinstance(item, str) for item in value)
+                    or f"{value[0]}:{kind}" not in TREE_MODES
+                    or not re.fullmatch(r"[0-9a-f]{40}", value[2])
+                ):
                     raise ValueError("Malformed Git tree entry")
                 seen.add(path)
                 if kind != "tree":
@@ -276,42 +282,37 @@ class Controller:
                     if not all(valid_repo_path(path) for path in names):
                         return None
                     paths.extend(names)
-                current = self.api("GET", f"/pulls/{pr['number']}")["head"]["sha"]
-                return paths if current == head_sha else None
+                current = self.api("GET", f"/pulls/{pr['number']}")
+                if current["head"]["sha"] != head_sha or any(
+                    current["base"].get(key) != pr["base"].get(key)
+                    for key in ("ref", "sha")
+                ):
+                    return None
+                return paths
 
             self._path_cache[key] = best_effort(load)
         return self._path_cache[key]
 
-    def skips_ppu(self, pr, head_sha):
-        paths = self.changed_paths(pr, head_sha)
-        return paths is not None and all(
-            path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
-            for path in paths
-        )
-
     def reusable_wheels(self, sha):
-        no_wheel_prefixes = tuple(
+        no_wheel = tuple(
             "docs/ tests/ benchmarks/ .github/workflows/ scripts/ tools/".split()
         )
-        wheel_output_ignored = set(
+        wheel_ignored = set(
             "AGENTS.md CONTRIBUTING.md .gitignore .pre-commit-config.yaml".split()
         )
         rebuild_prefixes = ("cmake/", "csrc/")
         rebuild_files = set(
-            ".github/vllm-main-verified.commit .github/workflows/_ppu-build.yaml "
-            "CMakeLists.txt pyproject.toml requirements/build.txt setup.py "
-            "scripts/ci/build_ppu_wheels.sh scripts/ci/ppu_image_stack.py "
-            "scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_native_fingerprint_compat.json "
-            "vllm_sail/native/manifest.py "
-            "vllm_sail/native/plugin_manifest.py vllm_sail/native/resources.py "
-            "vllm_sail/native/toolchain.py".split()
+            ".github/vllm-main-verified.commit .github/workflows/_ppu-build.yaml CMakeLists.txt pyproject.toml "
+            "requirements/build.txt setup.py scripts/ci/build_ppu_wheels.sh scripts/ci/ppu_image_stack.py "
+            "scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_native_fingerprint_compat.json vllm_sail/native/manifest.py "
+            "vllm_sail/native/plugin_manifest.py vllm_sail/native/resources.py vllm_sail/native/toolchain.py".split()
         )
 
         def native_input(path):
             return path in rebuild_files or path.startswith(rebuild_prefixes)
 
         def wheel_output_relevant(path):
-            ignored = path in wheel_output_ignored or path.startswith(no_wheel_prefixes)
+            ignored = path in wheel_ignored or path.startswith(no_wheel)
             return not ignored or native_input(path)
 
         for run in self.find_runs()[:20]:
@@ -379,12 +380,8 @@ class Controller:
         best_effort(lambda: self.api("POST", path, {"content": content}))
 
     def status(self, sha, state, description):
-        payload = dict(
-            state=state,
-            context="PPU CI",
-            description=description[:140],
-            target_url=self.execution_url,
-        )
+        desc, url = description[:140], self.execution_url
+        payload = dict(state=state, context="PPU CI", description=desc, target_url=url)
         self.api("POST", f"/statuses/{sha}", payload)
 
     def launch(self, sha, description, path, data=None, fallback=None):
@@ -577,18 +574,13 @@ class Controller:
             return
         if self.find_comment(pr["number"], tag):
             return
-        body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. Bare CPU UT and the remaining runtime/source UT run with `/ci run`."
+        body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. CI selects the required test lanes from the PR diff."
         self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})
 
     def inputs(self, **extra_patterns):
         inputs = self.event.get("inputs", {})
-        patterns = dict(
-            pr_number=r"[1-9][0-9]*",
-            head_sha=r"[0-9a-f]{40}",
-            requester=LOGIN,
-            comment_id=r"[1-9][0-9]*",
-            **extra_patterns,
-        )
+        base = dict(pr_number=r"[1-9][0-9]*", head_sha=r"[0-9a-f]{40}", requester=LOGIN)
+        patterns = {**base, "comment_id": r"[1-9][0-9]*", **extra_patterns}
         for key, pattern in patterns.items():
             value = inputs.get(key)
             if not isinstance(value, str) or not re.fullmatch(pattern, value):
@@ -605,31 +597,63 @@ class Controller:
         self.authorize(pr, inputs["requester"])
         attempt = self.env.get("GITHUB_RUN_ATTEMPT", "1")
         self.status(h, "pending", f"Running (attempt {attempt})")
-        skip = best_effort(lambda: self.skips_ppu(pr, h)) is True
+        labels = [x.get("name") for x in pr.get("labels") or () if isinstance(x, dict)]
+        paths = None if "ready-run-all-tests" in labels else self.changed_paths(pr, h)
+        skip = paths is not None and all(
+            path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
+            for path in paths
+        )
+        cjson = json.dumps(paths, separators=(",", ":")) if paths and not skip else ""
+        if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
+            cjson = ""
+        run_all = not skip and not cjson
+        fixture_dir = "tests/upstream_reuse/config_fixtures/"
+        launcher = "scripts/ci/ppu_upstream_reuse.sh"
+        upstream_reuse_only = bool(
+            cjson
+            and pr["base"]["ref"] == self.default_branch
+            and all(
+                path == "tests/upstream_reuse/REUSE_MANIFEST.toml"
+                or (path.startswith(fixture_dir) and path.endswith(".json"))
+                for path in paths
+            )
+            and best_effort(
+                lambda: (
+                    self.tree_entries(h)[launcher]
+                    == self.tree_entries(self.env["GITHUB_SHA"])[launcher]
+                )
+            )
+        )
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""
+        run_cpu = pr["base"]["ref"] not in {"main", "master"}
         with open(self.env["GITHUB_OUTPUT"], "a") as out:
             out.write(
-                f"pr_head_ref={pr['head']['ref']}\nskip_ppu={str(skip).lower()}\n"
-                f"existing_build_run_id={existing}\nwheel_source_sha={source}\n"
+                f"pr_head_ref={pr['head']['ref']}\nrun_cpu={str(run_cpu).lower()}\n"
+                f"skip_ppu={str(skip).lower()}\nexisting_build_run_id={existing}\n"
+                f"wheel_source_sha={source}\nrun_all_tests={str(run_all).lower()}\n"
+                f"changed_files={cjson}\nupstream_reuse_only={str(upstream_reuse_only).lower()}\n"
             )
 
     def report(self):
         inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
-        results = {
-            s: needs.get(s, {}).get("result") for s in ("validate", "cpu", "ppu")
-        }
-        skipped = needs.get("validate", {}).get("outputs", {}).get("skip_ppu") == "true"
+        outputs = needs.get("validate", {}).get("outputs", {})
+        reuse_only = outputs.get("upstream_reuse_only") == "true"
+        cpu_expected = "success" if outputs.get("run_cpu") == "true" else "skipped"
+        expected = {"validate": "success", "cpu": cpu_expected, "ppu": "success"}
+        results = {stage: needs.get(stage, {}).get("result") for stage in expected}
         state, description = "success", "Passed"
-        if skipped and all(r == "success" for r in results.values()):
-            description = "Passed (PPU skipped: no PPU-impacting changes)"
         if "cancelled" in results.values():
             state, description = "error", "Cancelled"
-        elif any(r != "success" for r in results.values()):
-            stage = next(s for s, r in results.items() if r != "success")
+        elif results != expected:
+            stage = next(s for s, r in results.items() if r != expected[s])
             state, description = "failure", f"{stage} failed"
+        elif reuse_only:
+            description = "Passed (upstream reuse only)"
+        elif outputs.get("skip_ppu") == "true":
+            description = "Passed (PPU skipped: no PPU-impacting changes)"
         description += f" (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})"
         self.status(inputs["head_sha"], state, description)
 

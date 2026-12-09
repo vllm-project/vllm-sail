@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import logging
@@ -42,7 +43,7 @@ RELEASE_TAG = (REPO_ROOT / ".github" / "vllm-release-tag.commit").read_text().st
 
 
 @pytest.fixture
-def compat_mod(monkeypatch: pytest.MonkeyPatch):
+def compat_mod(monkeypatch: pytest.MonkeyPatch, caplog):
     if "vllm" not in sys.modules:
         vllm_pkg = types.ModuleType("vllm")
         vllm_pkg.__path__ = []
@@ -53,8 +54,21 @@ def compat_mod(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setitem(sys.modules, "vllm.logger", logger_mod)
     monkeypatch.delitem(sys.modules, "vllm_sail.compat", raising=False)
     mod = importlib.import_module("vllm_sail.compat")
-    yield mod
-    sys.modules.pop("vllm_sail.compat", None)
+    # SAIL delegates to vLLM instead of propagating to the root logger.
+    mod.logger.addHandler(caplog.handler)
+    try:
+        yield mod
+    finally:
+        mod.logger.removeHandler(caplog.handler)
+        sys.modules.pop("vllm_sail.compat", None)
+
+
+def _shell_test_env(tmp_path):
+    # A versioned Python (e.g. Homebrew) need not install a `python` alias.
+    bindir = tmp_path / "python-bin"
+    bindir.mkdir()
+    (bindir / "python").symlink_to(sys.executable)
+    return {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}
 
 
 def _load_script_module(name: str, rel_path: str):
@@ -272,8 +286,7 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
         'printf "NATIVE_REUSE=%s\\nSAIL_NATIVE_REUSE=%s\\nPREBUILT_EXT_DIR=%s\\n" "$NATIVE_REUSE" "$SAIL_NATIVE_REUSE" "$PREBUILT_EXT_DIR"\n',
         encoding="utf-8",
     )
-    reuse_env = dict(os.environ)
-    reuse_env["PATH"] = f"{Path(sys.executable).parent}:{reuse_env.get('PATH', '')}"
+    reuse_env = _shell_test_env(tmp_path)
     proc = subprocess.run(
         ["bash", str(harness)],
         env=reuse_env,
@@ -323,8 +336,7 @@ def test_gate3_anti_false_green_wheel_mismatch_fails_closed(
     _write_donor_wheels(wheels_dir, vllm_commit=VERIFIED_PIN)
     mismatched_expected = "c" * 40
 
-    base_env = dict(os.environ)
-    base_env["PATH"] = f"{Path(sys.executable).parent}:{base_env.get('PATH', '')}"
+    base_env = _shell_test_env(tmp_path)
     base_env.update(
         {
             "WHEELS_DIR": str(wheels_dir),
@@ -361,7 +373,8 @@ def test_gate3_anti_false_green_wheel_mismatch_fails_closed(
 def test_gate3_pin_ut_all_skipped_junit_fails_closed(tmp_path):
     """Verify the JUnit zero-executed-tests guard in ppu_pin_ut.sh exits non-zero."""
     pin_script = (REPO_ROOT / "scripts/ci/ppu_pin_ut.sh").read_text(encoding="utf-8")
-    snippet = pin_script[pin_script.index('python - "${UT_RESULTS_DIR}/pin-ut.xml"') :]
+    guard = pin_script[pin_script.index('python - "${UT_RESULTS_DIR}/pin-ut.xml"') :]
+    snippet = guard.split("\nPY\n", 1)[0] + "\nPY\n"
     xml_path = tmp_path / "pin-ut.xml"
     xml_path.write_text(
         '<?xml version="1.0" encoding="utf-8"?>'
@@ -375,10 +388,11 @@ def test_gate3_pin_ut_all_skipped_junit_fails_closed(tmp_path):
         f"{snippet}\n",
         encoding="utf-8",
     )
-    env = dict(os.environ)
-    env["PATH"] = f"{Path(sys.executable).parent}:{env.get('PATH', '')}"
     res = subprocess.run(
-        ["bash", str(guard_sh)], env=env, capture_output=True, text=True
+        ["bash", str(guard_sh)],
+        env=_shell_test_env(tmp_path),
+        capture_output=True,
+        text=True,
     )
     assert res.returncode != 0
     assert "PPU PIN UT UNVERIFIED: zero executed tests" in res.stderr
@@ -1149,20 +1163,67 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         assert "statuses" not in job.get("permissions", {})
 
     assert "pytorch@sha256:" in jobs["cpu-fast-check"]["container"]["image"]
-    assert jobs["ppu-probe-smoke"]["runs-on"] == "8-ppu-m890p"
+    job = jobs["ppu-probe-smoke"]
+    assert job["runs-on"] == "sail-cluster"
+    assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert job["timeout-minutes"] == 120
+    steps = {step["id"]: step for step in job["steps"] if "id" in step}
+    for key, mode, log, nonce in (
+        ("smoke", "recipe-sanity", "log_dir", "art_nonce"),
+        ("bisect", "ppu-probe-bisect", "bisect_log_dir", "bisect_art_nonce"),
+    ):
+        step = steps[key]
+        assert (
+            step["uses"]
+            == "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
+        )
+        assert (
+            step["with"]["command"].strip()
+            == f'bash "${{SOURCE_DIR}}/${{SAIL_K8S_TRUSTED_REL}}/scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}'
+        )
+        assert step["with"]["node_selector"] == "board-type=ZW-M890P"
+        assert step["with"]["nproc_per_node"] == 1
+        assert step["with"]["default_nas_mounts"] == "none"
+        assert step["with"]["image"] == "${{ steps.runtime-image.outputs.image }}"
+        assert step["with"]["log_dir"] == f"${{{{ steps.runtime.outputs.{log} }}}}"
+        assert (
+            step["env"]["SAIL_K8S_ART_NONCE"]
+            == f"${{{{ steps.runtime.outputs.{nonce} }}}}"
+        )
+    assert (
+        "steps.classify_smoke.outputs.allow_bisect == 'true'"
+        in steps["prepare-bisect"]["if"]
+    )
+    assert (
+        "steps.upstream.outputs.can_bisect == 'true'" in steps["prepare-bisect"]["if"]
+    )
+    assert (
+        steps["bisect"]["if"] == "always() && steps.prepare-bisect.outcome == 'success'"
+    )
+    assert all(
+        s not in wf_raw
+        for s in (
+            "rc-ops-select",
+            "rc-ops-tests",
+            "_ppu-ops-tests.yaml",
+            "ops_image",
+            "8-ppu-m890p",
+        )
+    )
     assert "!cancelled()" in jobs["ppu-probe-smoke"]["if"]
     assert jobs["ppu-probe-smoke"]["concurrency"] == {
         "group": "upstream-post-merge-ppu-slot",
         "cancel-in-progress": False,
     }
-    assert wf["concurrency"] == {
-        "group": "upstream-post-merge-state",
-        "cancel-in-progress": False,
-    }
+    assert wf["concurrency"]["cancel-in-progress"] is False
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in wf["concurrency"]["group"]
+    assert "upstream-post-merge-state" in wf["concurrency"]["group"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["route"]["if"]
+    assert "PPU_UPSTREAM_CANARY_SCHEDULE_DISABLED" in jobs["publish-and-triage"]["if"]
     assert jobs["build"]["with"]["diagnostics_mode"] == "public"
     assert jobs["build"]["with"]["resolve_native_donors"] is True
     assert "ppu-build-and-test.yaml" not in wf_raw
-    for rc_job in ("rc-pin-ut", "rc-fast-sanity", "rc-model-sanity", "rc-ops-tests"):
+    for rc_job in ("rc-pin-ut", "rc-fast-sanity", "rc-model-sanity"):
         assert "rc_qualify" in jobs[rc_job]["if"]
     route_run = next(s["run"] for s in jobs["route"]["steps"] if s.get("id") == "route")
     assert (
@@ -1183,47 +1244,46 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
     if shutil.which("dash"):
         shells.append("dash")
 
-    for wf_name in ("_ppu-build.yaml", "ppu-ops-tests.yaml"):
-        jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / wf_name).read_text())[
-            "jobs"
-        ]
-        job = next(
-            j
-            for j in jobs.values()
-            if any(
-                "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
-                for s in j.get("steps", [])
-            )
+    jobs = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/_ppu-build.yaml").read_text()
+    )["jobs"]
+    job = next(
+        j
+        for j in jobs.values()
+        if any(
+            "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+            for s in j.get("steps", [])
         )
-        step = next(
-            s
-            for s in job["steps"]
-            if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+    )
+    step = next(
+        s
+        for s in job["steps"]
+        if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
+    )
+    assert step.get("shell") == "bash"
+    snippet = step["run"].replace(
+        "bash scripts/ci/build_ppu_wheels.sh",
+        'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
+    )
+    for sh in shells:
+        proc = subprocess.run(
+            [sh, "-e", "-c", snippet],
+            cwd=REPO_ROOT,
+            env={**os.environ, "VLLM_REF": candidate},
+            text=True,
+            capture_output=True,
+            check=True,
         )
-        assert step.get("shell") == "bash"
-        snippet = step["run"].replace(
-            "bash scripts/ci/build_ppu_wheels.sh",
-            'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
+        assert proc.stdout == candidate
+        pin_proc = subprocess.run(
+            [sh, "-e", "-c", snippet],
+            cwd=REPO_ROOT,
+            env={**os.environ, "VLLM_REF": VERIFIED_PIN},
+            text=True,
+            capture_output=True,
+            check=True,
         )
-        for sh in shells:
-            proc = subprocess.run(
-                [sh, "-e", "-c", snippet],
-                cwd=REPO_ROOT,
-                env={**os.environ, "VLLM_REF": candidate},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            assert proc.stdout == candidate
-            pin_proc = subprocess.run(
-                [sh, "-e", "-c", snippet],
-                cwd=REPO_ROOT,
-                env={**os.environ, "VLLM_REF": VERIFIED_PIN},
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            assert pin_proc.stdout == "unset"
+        assert pin_proc.stdout == "unset"
 
 
 def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_diff(
@@ -1277,8 +1337,12 @@ def test_review_r2_real_patch_baseline_opaque_fingerprints_pass_redaction_and_di
     post_merge.assert_zero_sensitive_leaks(cursor_text)
     cursor_file.write_text(cursor_text, encoding="utf-8")
 
-    # Simulate a known soft drift recorded in cursor.json followed by an incremental drift on a step5 target!
-    step5_key = next(k for k in real_baseline if "step5" in k.lower())
+    # Exercise a real model symbol that must be redacted, regardless of
+    # which public warmup aliases sort ahead of it in the baseline.
+    step5_key = "vllm.models.step5.common.ops.indexer_norm_rope._indexer_norm_rope"
+    assert step5_key in real_baseline
+    with pytest.raises(post_merge.RedactionViolationError):
+        post_merge.assert_zero_sensitive_leaks(step5_key)
     prev_sources = {**base_sources, step5_key: "soft-drifted-body-v1"}
     prev_opaque = check_patch_drift.evaluate_drift(_to_records(prev_sources), recorded)[
         "opaque_fingerprints"
@@ -1967,7 +2031,7 @@ def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
     assert upload_public_diag["with"]["path"].strip() == "artifacts/build-manifest.txt"
 
     # 3. Counterexample 3: Both raw and sanitized build-manifest.txt are accepted by
-    #    ppu_ops_select.build_fingerprint (used by both rc-ops-select and ppu_ops_runner)!
+    #    ppu_ops_select.build_fingerprint (also used by ppu_ops_runner)!
     sail_sha = _sha(810)
     vllm_sha = _sha(811)
     img_digest = "7" * 64
@@ -5973,11 +6037,6 @@ def test_review_6057527910_partial_rerun_cursor_exact_sha_rc_ancestry_and_infra_
     assert "cpu_artifact_name" in wf["cpu-fast-check"]["outputs"]
     assert "has_ppu_artifact" in wf["ppu-probe-smoke"]["outputs"]
     assert "ppu_artifact_name" in wf["ppu-probe-smoke"]["outputs"]
-    assert "selection_artifact" in wf["rc-ops-select"]["outputs"]
-    assert (
-        wf["rc-ops-tests"]["with"]["selection_artifact"]
-        == "${{ needs.rc-ops-select.outputs.selection_artifact }}"
-    )
 
     pub_downloads = [
         s
@@ -8536,7 +8595,7 @@ PY
   printf '%s\\n' "$*" >> "{pip_log}"
   exit 0
 fi
-exec {sys.executable} "$@"
+exec {sys.executable} -S "$@"
 """,
         encoding="utf-8",
     )
@@ -8642,11 +8701,9 @@ exec {sys.executable} "$@"
     monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
     assert post_merge.DEFAULT_PPU_SMOKE_TIMEOUT_SEC >= 3900
 
-    ppu_step = next(
-        s["run"] for s in wf_jobs["ppu-probe-smoke"]["steps"] if s.get("id") == "smoke"
-    )
-    assert "--tags" in ppu_step
-    assert "ppu-bisect-probe" in ppu_step
+    ppu_steps = {s.get("id"): s for s in wf_jobs["ppu-probe-smoke"]["steps"]}
+    assert "--tags" in ppu_steps["prepare-bisect"]["run"]
+    assert "ppu-probe-bisect" in ppu_steps["bisect"]["with"]["command"]
 
     sail_stub = tmp_path / "sail-stub"
     (sail_stub / "scripts" / "ci").mkdir(parents=True)
@@ -8918,485 +8975,313 @@ with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") a
     assert not list(bisect_work.glob("art.*"))
 
 
-def test_ppu_probe_smoke_outer_cancellation_reclaims_only_owned_containers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Outer job cancellation reclaims run/attempt-owned containers without touching foreign ones."""
+@pytest.fixture(scope="module")
+def fetched_bisect_repo(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("upstream")
+    candidate = _make_mock_vllm_git_repo(repo)["good"]
+    # The pod receives a fetched git database, not a checked-out worktree.
+    for path in repo.iterdir():
+        if path.name != ".git":
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+    return repo, candidate
+
+
+@pytest.mark.parametrize(
+    "case,rc,status,stage",
+    [
+        ("pass", 0, "pass", "ppu_probe_smoke"),
+        ("smoke-fail", 1, "fail", "ppu_probe_smoke"),
+        ("build-fail", 1, "fail", "wheel_build"),
+        ("build-timeout", 2, "infra_error", "wheel_build"),
+        ("smoke-timeout", 2, "infra_error", "ppu_probe_smoke"),
+        ("smoke-sigterm", 143, "infra_error", "ppu_probe_smoke"),
+    ],
+)
+def test_ppu_bisect_probe_in_container(
+    tmp_path, monkeypatch, fetched_bisect_repo, case, rc, status, stage
+):
     import signal
-    import time
-    import zipfile
 
-    wf = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
-            encoding="utf-8"
+    from tests.ut.test_ppu_wheel_manifest import make_native_source, make_wheels
+
+    repo, candidate = fetched_bisect_repo
+    sail = make_native_source(
+        tmp_path / "staged-sail"
+    )  # no .git: use runner-verified SHA
+    ci = sail / "scripts/ci"
+    (sail / "tests/ppu/recipes").mkdir(parents=True)
+    (sail / "tests/ppu/recipes/probe.yaml").write_text("schema: 1\n")
+    shutil.copy2(REPO_ROOT / "scripts/ci/ppu_recipe.py", ci)
+    shutil.copy2(REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py", ci)
+    donor = tmp_path / "donor"
+    donor.mkdir()
+    built = make_wheels(donor)
+    work = tmp_path / "bisect"
+    work.mkdir()
+    output = tmp_path / "probe-result.json"
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    # Refuse online/container tools. Stand in only for pip/venv and the GPU
+    # workload; run the actual checkout, manifest, process groups and finalizer.
+    for tool in ("docker", "curl", "rustup"):
+        exe = shim / tool
+        exe.write_text('#!/bin/sh\ntouch "$FORBIDDEN"\nexit 90\n')
+        exe.chmod(0o755)
+    (shim / "python3").write_text("""#!/bin/bash
+set -eu
+case "$1 $2" in
+  '-m venv') mkdir -p "$VIRTUAL_ENV/bin" ;;
+  '-m pip')
+    test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+    test "$PWD" = "$BUILD_WORK/src"
+    if [[ "$3" == wheel ]]; then
+      case "$CASE" in
+        build-timeout) wait-for-signal ;;
+        build-fail) exit 1 ;;
+      esac
+      cp "$BUILT" "$OUT_DIR/"
+    fi ;;
+  *) exit 91 ;;
+esac
+""")
+    (shim / "python3").chmod(0o755)
+    (ci / "ppu_e2e_recipe_sanity.sh").write_text("""set -eu
+test "$PPU_CI_SOURCE_ROOT" = "$SAIL"
+test "$EXPECTED_SAIL_COMMIT" = "$PPU_RECIPE_SOURCE_SHA"
+test "$EXPECTED_VLLM_COMMIT" = "$VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"
+test "$EXPECTED_SAIL_COMMIT" = "$PPU_CI_SOURCE_SHA"
+test "$REQUIRE_PR_ARTIFACT:$PPU_CI_DEVICE_COUNT:$PPU_CI_RECIPE_HARDWARE" = false:1:zhenwu_m890
+test "$MODEL_ID:$TIER" = Qwen/Qwen3.8-27B:fast_sanity
+test "$RECIPE_PATH" = tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml
+test "$POLICY_PATH" = tests/ppu/policy/probes/qwen3.8-27b-tp1.yaml
+test "$CUDA_VISIBLE_DEVICES:$NVIDIA_VISIBLE_DEVICES" = 3:void
+test "$HF_HOME:$DG_JIT_CACHE_DIR:$DG_CACHE_DIR" = hf:dg:dg
+test -d "$RESULTS_DIR"
+cp "$WHEELS_DIR/wheel-manifest.json" "$MANIFEST_COPY"
+case "$CASE" in smoke-sigterm|smoke-timeout) wait-for-signal ;; smoke-fail) exit 1 ;; esac
+""")
+    (shim / "wait-for-signal").write_text(
+        f'#!{sys.executable}\nimport signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint("ready", flush=True)\ntime.sleep(20)\n'
+    )
+    (shim / "wait-for-signal").chmod(0o755)
+    for key, value in {
+        "CASE": case,
+        "BUILT": str(built),
+        "SAIL": str(sail),
+        "MANIFEST_COPY": str(tmp_path / "manifest"),
+        "PATH": f"{shim}:{os.environ['PATH']}",
+        "FORBIDDEN": str(tmp_path / "forbidden-tool"),
+        "PPU_CI_SOURCE_SHA": _sha(42),
+        "CUDA_VISIBLE_DEVICES": "3",
+        "HF_HOME": "hf",
+        "DG_JIT_CACHE_DIR": "dg",
+        "DG_CACHE_DIR": "dg",
+        "GIT_CEILING_DIRECTORIES": str(tmp_path),
+    }.items():
+        monkeypatch.setenv(key, value)
+    interrupted = "timeout" in case or "sigterm" in case
+    real_popen, real_killpg = subprocess.Popen, os.killpg
+    killed = []
+
+    def popen(args, *a, **kw):
+        proc = real_popen(args, *a, **kw)
+        if args[0] != "bash":
+            return proc
+        assert kw["start_new_session"] is True
+        build = args[1] == "-ceu"
+        if interrupted and build == case.startswith("build-"):
+            # Do not race a wall clock: first wait until a TERM-resistant group
+            # member is alive, then trigger the real timeout/cancellation path.
+            original = proc.communicate
+
+            def interrupt(*args, **kwargs):
+                proc.communicate = original
+                assert proc.stdout.readline() == "ready\n"
+                if case.endswith("sigterm"):
+                    signal.raise_signal(signal.SIGTERM)
+                return original(timeout=0)
+
+            proc.communicate = interrupt
+        return proc
+
+    def killpg(pid, sig):
+        if sig:
+            killed.append((pid, sig))
+        real_killpg(pid, sig)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "killpg", killpg)
+    args = dict(
+        vllm_repo=repo,
+        sail_root=sail,
+        sail_wheels_dir=donor / "vllm_sail",
+        bisect_dir=work,
+        candidate_sha=candidate,
+        verified_pin=VERIFIED_PIN,
+        output_json=output,
+    )
+    with pytest.raises(ValueError, match="--build-image"):
+        post_merge.run_ppu_bisect_probe(**args)
+    assert (
+        post_merge.run_ppu_bisect_probe(
+            **args, in_container=True, terminate_grace_sec=0.1
         )
+        == rc
     )
-    ppu_job = wf["jobs"]["ppu-probe-smoke"]
-    runtime_step = next(s for s in ppu_job["steps"] if s.get("id") == "runtime")
-    cleanup_step = next(
-        s
-        for s in ppu_job["steps"]
-        if s.get("name") == "Remove temporary runner directories"
-    )
-    cleanup_script = cleanup_step["run"]
-    assert runtime_step.get("id") == "runtime"
+    assert json.loads(output.read_text()) == {
+        "status": status,
+        "stage": stage,
+        "is_public_plugin_interface": stage == "wheel_build",
+        "target_signature": "VLLM_TARGET_DEVICE=empty"
+        if stage == "wheel_build"
+        else "Qwen/Qwen3.8-27B",
+    }
+    if stage != "wheel_build":
+        assert json.loads((tmp_path / "manifest").read_text())["commits"] == {
+            "vllm": candidate,
+            "vllm-sail": _sha(42),
+        }
+    if interrupted:
+        assert [sig for _, sig in killed] == [signal.SIGTERM, signal.SIGKILL]
+        assert killed[0][0] == killed[1][0]
+    assert list(work.iterdir()) == [work / "build-cache"]
+    assert not (tmp_path / "forbidden-tool").exists()
 
-    # Build minimal upstream git repo & stub SAIL repo for real ppu-bisect-probe launch.
-    git_env = {
+
+def _canary_runtime(tmp_path, steps, run_id="100"):
+    workspace = tmp_path / "workspace"
+    runner_temp = tmp_path / "runner-temp"
+    workspace.mkdir()
+    runner_temp.mkdir()
+    output = tmp_path / "runtime.out"
+    env = {
         **os.environ,
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.org",
-        "GIT_COMMITTER_EMAIL": "test@example.org",
-        "GIT_CONFIG_NOSYSTEM": "1",
+        "GITHUB_RUN_ID": run_id,
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(workspace),
     }
-    cpu_repo = tmp_path / "cpu-vllm"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(cpu_repo)], check=True)
-    (cpu_repo / "requirements" / "build").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "tools").mkdir(parents=True, exist_ok=True)
-    (cpu_repo / "requirements" / "common.txt").write_text("wheel\n", encoding="utf-8")
-    (cpu_repo / "requirements" / "build" / "cuda.txt").write_text(
-        "ninja\n", encoding="utf-8"
-    )
-    (cpu_repo / "tools" / "use_existing_torch.py").write_text(
-        "pass\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "-C", str(cpu_repo), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(cpu_repo), "commit", "-qm", "pin"], check=True, env=git_env
-    )
-    pin_sha = subprocess.check_output(
-        ["git", "-C", str(cpu_repo), "rev-parse", "HEAD"], text=True
-    ).strip()
-
-    sail_stub = tmp_path / "sail-stub"
-    (sail_stub / "scripts" / "ci").mkdir(parents=True)
-    (sail_stub / ".github").mkdir(parents=True)
-    (sail_stub / "requirements").mkdir(parents=True)
-    (sail_stub / "requirements" / "build.txt").write_text("wheel\n", encoding="utf-8")
-    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
-        pin_sha + "\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py",
-        sail_stub / "scripts/ci/ppu_wheel_manifest.py",
-    )
-    for rel in (
-        ".github/workflows/_ppu-build.yaml",
-        "CMakeLists.txt",
-        "pyproject.toml",
-        "scripts/ci/build_ppu_wheels.sh",
-        "scripts/ci/ppu_image_stack.py",
-        "scripts/ci/ppu_native_fingerprint_compat.json",
-        "setup.py",
-        "vllm_sail/native/manifest.py",
-        "vllm_sail/native/plugin_manifest.py",
-        "vllm_sail/native/resources.py",
-        "vllm_sail/native/toolchain.py",
-        "cmake/stub.cmake",
-        "csrc/stub.cpp",
-    ):
-        p = sail_stub / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("stub\n", encoding="utf-8")
-    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
-    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
-        "schema_version: ppu-serving/v1\n", encoding="utf-8"
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_recipe.py",
-        sail_stub / "scripts/ci/ppu_recipe.py",
-    )
-    (sail_stub / "scripts/ci/ppu_runtime_container.sh").write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-run_id_tag="${GITHUB_RUN_ID:-local}"
-run_attempt_tag="${GITHUB_RUN_ATTEMPT:-1}"
-container="vllm-sail-${run_id_tag}-${run_attempt_tag}-$1"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker create --name "${container}" \\
-  --label "io.vllm-sail.managed=true" \\
-  --label "io.vllm-sail.run-id=${run_id_tag}" \\
-  --label "io.vllm-sail.run-attempt=${run_attempt_tag}" \\
-  --label "io.vllm-sail.mode=$1" \\
-  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
-  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker start --attach "${container}"
-""",
-        encoding="utf-8",
-    )
-    (sail_stub / "scripts/ci/ppu_runtime_container.sh").chmod(0o755)
-    subprocess.run(["git", "init", "-q", str(sail_stub)], check=True)
-    subprocess.run(["git", "-C", str(sail_stub), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(sail_stub), "commit", "-qm", "sail"], check=True, env=git_env
-    )
-
-    sail_wheels_dir = tmp_path / "sail-wheels"
-    sail_wheels_dir.mkdir()
-    with zipfile.ZipFile(
-        sail_wheels_dir / "vllm_sail-0.1.0-cp312-cp312-linux_x86_64.whl", "w"
-    ) as zf:
-        zf.writestr(
-            "vllm_sail-0.1.0.dist-info/METADATA",
-            "Metadata-Version: 2.1\nName: vllm-sail\nVersion: 0.1.0\n",
-        )
-        for mod in wheel_manifest.NATIVE_MODULES:
-            zf.writestr(f"vllm_sail/{mod}.cpython-312-x86_64-linux-gnu.so", b"\x7fELF")
-
-    live_containers_dir = tmp_path / "live-containers"
-    live_containers_dir.mkdir()
-    docker_calls = tmp_path / "docker-calls.log"
-    fake_docker = tmp_path / "bin" / "docker"
-    fake_docker.parent.mkdir(parents=True)
-    fake_docker.write_text(
-        f"""#!/usr/bin/env python3
-import hashlib, json, os, re, signal, sys, time, zipfile
-from pathlib import Path
-
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_containers_dir}")
-with open("{docker_calls}", "a", encoding="utf-8") as f:
-    f.write(" ".join(args) + "\\n")
-
-def _load_all():
-    out = []
-    for p in sorted(live_dir.iterdir()):
-        if not p.is_file():
-            continue
-        raw = p.read_text(encoding="utf-8").strip()
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            doc = {{"name": p.name, "cid": raw, "labels": {{}}}}
-        out.append((p, doc))
-    return out
-
-def _find_by_target(target):
-    hits = []
-    for p, doc in _load_all():
-        if p.name == target or doc.get("name") == target or doc.get("cid") == target:
-            hits.append((p, doc))
-    return hits
-
-if sub in ("stop", "rm"):
-    target = args[-1]
-    for p, _ in _find_by_target(target):
-        p.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "ps":
-    if os.environ.get("TEST_DOCKER_NO_PS") == "1":
-        raise SystemExit(1)
-    filters = []
-    idx = 1
-    while idx < len(args):
-        if args[idx] == "--filter" and idx + 1 < len(args):
-            filters.append(args[idx + 1])
-            idx += 2
-        elif args[idx].startswith("--filter="):
-            filters.append(args[idx].split("=", 1)[1])
-            idx += 1
-        else:
-            idx += 1
-    for _, doc in _load_all():
-        ok = True
-        for flt in filters:
-            if flt.startswith("label="):
-                kv = flt[len("label="):]
-                k, _, v = kv.partition("=")
-                if doc.get("labels", {{}}).get(k) != v:
-                    ok = False
-                    break
-            elif flt.startswith("name="):
-                pat = flt[len("name="):]
-                if not re.search(pat, "/" + doc.get("name", "")):
-                    ok = False
-                    break
-        if ok:
-            print(doc["cid"])
-    raise SystemExit(0)
-
-if sub == "inspect":
-    if os.environ.get("TEST_DOCKER_NO_PS") == "1":
-        raise SystemExit(1)
-    target = args[-1]
-    hits = _find_by_target(target)
-    if not hits:
-        raise SystemExit(1)
-    _, doc = hits[0]
-    labels = doc.get("labels", {{}})
-    print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
-    raise SystemExit(0)
-
-if sub == "create":
-    idx = args.index("--name")
-    name = args[idx + 1]
-    labels = {{}}
-    i = 1
-    while i < len(args):
-        if args[i] == "--label" and i + 1 < len(args):
-            k, _, v = args[i + 1].partition("=")
-            labels[k] = v
-            i += 2
-        else:
-            i += 1
-    if os.environ.get("TEST_DOCKER_HEX_CID") == "1":
-        cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    else:
-        cid = f"cid-{{name}}"
-    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    hang_mode = os.environ.get("TEST_RUNTIME_HANG_MODE", "none")
-    if hang_mode == "sigterm":
-        time.sleep(30)
-    raise SystemExit(0)
-
-assert sub == "run", args
-script = args[-1]
-if "tools/build_rust.py" in script:
-    out_mount = next(a for a in args if a.endswith(":/out"))
-    out_dir = Path(out_mount[:-5])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") as zf:
-        zf.writestr("vllm-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: vllm\\nVersion: 0.1.0\\n")
-        zf.writestr("vllm/vllm-rs", b"rustbin")
-raise SystemExit(0)
-""",
-        encoding="utf-8",
-    )
-    fake_docker.chmod(0o755)
-
-    def _seed_container(name: str, cid: str, labels: dict[str, str]) -> None:
-        (live_containers_dir / name).write_text(
-            json.dumps({"name": name, "cid": cid, "labels": labels}), encoding="utf-8"
-        )
-
-    # Foreign / unrelated containers that MUST NOT be stopped or removed.
-    foreign_containers = {
-        "vllm-sail-otherrun-1-recipe-sanity": (
-            "1111" * 16,
-            {
-                "io.vllm-sail.managed": "true",
-                "io.vllm-sail.run-id": "otherrun",
-                "io.vllm-sail.run-attempt": "1",
-            },
-        ),
-        "vllm-sail-cancelcheck-2-recipe-sanity": (
-            "2222" * 16,
-            {
-                "io.vllm-sail.managed": "true",
-                "io.vllm-sail.run-id": "cancelcheck",
-                "io.vllm-sail.run-attempt": "2",
-            },
-        ),
-        "monitoring-agent": ("deadbeef" * 8, {}),
-    }
-    for fname, (fcid, flabels) in foreign_containers.items():
-        _seed_container(fname, fcid, flabels)
-
-    # Subcase A: outer-step SIGINT -> SIGTERM -> SIGKILL cancellation during smoke wait + bisect build ledger + tampered container-id.txt
-    job_tmp = tmp_path / "runner-job-a"
-    job_tmp.mkdir()
-    wheels_dir = job_tmp / "wheels"
-    art_dir = job_tmp / "artifacts"
-    bisect_dir = job_tmp / "bisect"
-    source_dir = job_tmp / "source"
-    git_cfg_temp = job_tmp / "git-config"
-    owned_file = job_tmp / "owned-containers.txt"
-    for d in (wheels_dir, art_dir, bisect_dir, source_dir):
-        d.mkdir()
-    git_cfg_temp.write_text("", encoding="utf-8")
-    owned_file.write_text("", encoding="utf-8")
-
-    # Seed surviving owned build container and tampered artifact container-id pointing to foreign CID.
-    owned_build_name = "vllm-sail-cancelcheck-1-bisect-build-99999-abcdef012345"
-    _seed_container(
-        owned_build_name,
-        "3333" * 16,
-        {
-            "io.vllm-sail.managed": "true",
-            "io.vllm-sail.run-id": "cancelcheck",
-            "io.vllm-sail.run-attempt": "1",
-        },
-    )
-    (bisect_dir / "owned-containers.txt").write_text(
-        owned_build_name + "\n", encoding="utf-8"
-    )
-    (art_dir / "container-id.txt").write_text("deadbeef" * 8 + "\n", encoding="utf-8")
-
-    probe_out = tmp_path / "cancel-probe.json"
-    step_env = {
-        **os.environ,
-        "PATH": f"{fake_docker.parent}:{os.environ['PATH']}",
-        "GITHUB_RUN_ID": "cancelcheck",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "TEST_RUNTIME_HANG_MODE": "sigterm",
-        "TEST_DOCKER_HEX_CID": "1",
-        "PPU_CI_OWNED_CONTAINERS_FILE": str(owned_file),
-    }
-    probe_cmd = [
-        sys.executable,
-        str(REPO_ROOT / "scripts/ci/ppu_upstream_post_merge.py"),
-        "ppu-bisect-probe",
-        "--vllm-repo",
-        str(cpu_repo),
-        "--sail-root",
-        str(sail_stub),
-        "--sail-wheels-dir",
-        str(sail_wheels_dir),
-        "--bisect-dir",
-        str(bisect_dir),
-        "--candidate-sha",
-        pin_sha,
-        "--build-image",
-        "download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
-        "--verified-pin-file",
-        str(sail_stub / ".github/vllm-main-verified.commit"),
-        "--output-json",
-        str(probe_out),
-    ]
-    outer_proc = subprocess.Popen(
-        ["bash", "-c", 'set -e; "$@"; exit $?', "workflow-step", *probe_cmd],
-        env=step_env,
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    def _descendants(root_pid: int) -> set[int]:
-        rows = subprocess.check_output(
-            ["ps", "-axo", "pid=,ppid="], text=True
-        ).splitlines()
-        pairs = [tuple(map(int, row.split())) for row in rows if len(row.split()) == 2]
-        found = {root_pid}
-        for _ in range(10):
-            found |= {pid for pid, ppid in pairs if ppid in found}
-        return found
-
-    owned_smoke_marker = live_containers_dir / "vllm-sail-cancelcheck-1-recipe-sanity"
-    owned_pids = {outer_proc.pid}
-    try:
-        for _ in range(200):
-            if owned_smoke_marker.is_file():
-                break
-            assert outer_proc.poll() is None, "probe exited before smoke start"
-            time.sleep(0.05)
-        assert owned_smoke_marker.is_file(), "mock smoke container did not start"
-        time.sleep(0.1)
-        owned_pids = _descendants(outer_proc.pid)
-        outer_proc.send_signal(signal.SIGINT)
-        try:
-            outer_proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            outer_proc.terminate()
-            try:
-                outer_proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        for pid in owned_pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        outer_proc.wait(timeout=5)
-    finally:
-        for pid in owned_pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    cleanup_env = {
-        **step_env,
-        "WHEELS_DIR": str(wheels_dir),
-        "ARTIFACT_DIR": str(art_dir),
-        "BISECT_DIR": str(bisect_dir),
-        "SOURCE_DIR": str(source_dir),
-        "GIT_CONFIG_TEMP": str(git_cfg_temp),
-        "OWNED_CONTAINERS_FILE": str(owned_file),
-    }
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env=cleanup_env,
+    result = subprocess.run(
+        ["bash", "-eu", "-c", steps["runtime"]["run"]],
+        env=env,
+        text=True,
+        capture_output=True,
         check=True,
-        timeout=20,
     )
-    assert not owned_smoke_marker.exists()
-    assert not (live_containers_dir / owned_build_name).exists()
-    for fname in foreign_containers:
-        assert (live_containers_dir / fname).is_file(), (
-            f"foreign container {fname} was wrongly removed"
-        )
-    for path in (wheels_dir, art_dir, bisect_dir, source_dir, git_cfg_temp, owned_file):
-        assert not path.exists()
-
-    # Subcase B: fresh empty directories + no `docker ps`/`inspect` fallback still reclaims owned container by run/attempt prefix.
-    _seed_container(
-        "vllm-sail-cancelcheck-1-recipe-sanity",
-        "cid-vllm-sail-cancelcheck-1-recipe-sanity",
-        {},
-    )
-    job_tmp_b = tmp_path / "runner-job-b"
-    job_tmp_b.mkdir()
-    b_paths = {
-        "WHEELS_DIR": str(job_tmp_b / "wheels"),
-        "ARTIFACT_DIR": str(job_tmp_b / "artifacts"),
-        "BISECT_DIR": str(job_tmp_b / "bisect"),
-        "SOURCE_DIR": str(job_tmp_b / "source"),
-        "GIT_CONFIG_TEMP": str(job_tmp_b / "git-config"),
+    paths = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert set(result.stdout.splitlines()) == {
+        f"::add-mask::{paths[k]}"
+        for k in ("art_nonce", "bisect_art_nonce", "log_dir", "bisect_log_dir")
     }
-    for k, p_str in b_paths.items():
-        if k == "GIT_CONFIG_TEMP":
-            Path(p_str).write_text("", encoding="utf-8")
-        else:
-            Path(p_str).mkdir()
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
+    assert (
+        paths["log_dir"] != paths["bisect_log_dir"]
+        and paths["art_nonce"] != paths["bisect_art_nonce"]
+    )
+    for k in ("log_dir", "bisect_log_dir"):
+        assert Path(paths[k]).stat().st_mode & 0o777 == 0o700
+    for k, expr in steps["cleanup"]["env"].items():
+        if expr.startswith("${{ steps.runtime.outputs."):
+            env[k] = paths[
+                expr.removeprefix("${{ steps.runtime.outputs.").removesuffix(" }}")
+            ]
+    env.setdefault("RUNTIME_OUTCOME", "success")
+    env.setdefault("SMOKE_OUTCOME", "skipped")
+    env.setdefault("SMOKE_JOB_NAME", "")
+    env.setdefault("BISECT_OUTCOME", "skipped")
+    env.setdefault("BISECT_JOB_NAME", "")
+    return paths, env
+
+
+@pytest.mark.parametrize(
+    "invalid", ["", "SOURCE_REL", "ARTIFACT_DIR", "other-run", "rm"]
+)
+def test_ppu_probe_cleanup_is_scoped_and_fails_closed(tmp_path, invalid):
+    job = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text()
+    )["jobs"]["ppu-probe-smoke"]
+    steps = {s.get("id"): s for s in job["steps"]}
+    cleanup = steps["cleanup"]["run"]
+    assert "docker" not in cleanup
+    assert r"^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$" in cleanup
+    paths, env = _canary_runtime(tmp_path, steps)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "keep").touch()
+    for k in ("source", "trusted", "upstream"):
+        Path(paths[k]).mkdir(mode=0o500)
+    Path(paths["cursor"]).symlink_to(foreign, target_is_directory=True)
+    if invalid == "rm":
+        stub = tmp_path / "rm"
+        stub.write_text("#!/bin/sh\nexit 0\n")  # success without removing anything
+        stub.chmod(0o755)
+        env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    elif invalid == "other-run":
+        sibling = Path(env["GITHUB_WORKSPACE"]) / ".ppu-probe-wheels-101-1"
+        sibling.mkdir()
+        env["SOURCE_REL"] = sibling.name
+    elif invalid:
+        env[invalid] = "../foreign" if invalid == "SOURCE_REL" else str(foreign)
+    rc = subprocess.run(["bash", "-eu", "-c", cleanup], env=env).returncode
+    assert rc == (1 if invalid else 0)
+    assert (foreign / "keep").is_file()
+    if invalid == "other-run":
+        assert sibling.is_dir()
+    if not invalid:
+        assert list(Path(env["GITHUB_WORKSPACE"]).iterdir()) == []
+        assert list(Path(env["RUNNER_TEMP"]).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "target,last_green,fallback,can_bisect",
+    [
+        (VERIFIED_PIN, "", "", "false"),
+        (_sha(7), _sha(7), "", "false"),
+        (_sha(7), _sha(6), "", "true"),
+        (_sha(7), "", _sha(6), "true"),
+        ("not-a-sha", "", "", None),
+    ],
+)
+def test_canary_probe_resolves_immutable_targets(
+    tmp_path, target, last_green, fallback, can_bisect
+):
+    job = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text()
+    )["jobs"]["ppu-probe-smoke"]
+    command = next(s["run"] for s in job["steps"] if s.get("id") == "upstream")
+    out = tmp_path / "out"
+    proc = subprocess.run(
+        ["bash", "-eu", "-c", command],
         env={
             **os.environ,
-            "PATH": f"{fake_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "cancelcheck",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "TEST_DOCKER_NO_PS": "1",
-            **b_paths,
+            "SOURCE_DIR": str(REPO_ROOT),
+            "GITHUB_OUTPUT": str(out),
+            "TARGET_SHA": target,
+            "LAST_GREEN_SHA": last_green,
+            "FALLBACK_GREEN_SHAS": fallback,
         },
-        check=True,
-        timeout=20,
     )
-    assert not (live_containers_dir / "vllm-sail-cancelcheck-1-recipe-sanity").exists()
-    for fname in foreign_containers:
-        assert (live_containers_dir / fname).is_file()
-    for p_str in b_paths.values():
-        assert not Path(p_str).exists()
+    if can_bisect is None:
+        assert proc.returncode != 0 and not out.exists()
+        return
+    assert proc.returncode == 0
+    assert dict(line.split("=", 1) for line in out.read_text().splitlines()) == {
+        "expected": target,
+        "candidate": "" if target == VERIFIED_PIN else target,
+        "verified": VERIFIED_PIN,
+        "control_sha": last_green or VERIFIED_PIN,
+        "can_bisect": can_bisect,
+    }
 
 
-def test_ppu_probe_signal_exit_ownership_and_finalizer_failure_propagation(
+def test_host_ppu_probe_signal_exit_verifies_container_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify P1 #1 (Python signal-exit inspects CID ownership) and P1 #2 (fail-closed finalizer)."""
+    """Legacy host callers still reclaim only their own containers after a signal."""
     import zipfile
-
-    wf = yaml.safe_load(
-        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
-            encoding="utf-8"
-        )
-    )
-    cleanup_step = next(
-        s
-        for s in wf["jobs"]["ppu-probe-smoke"]["steps"]
-        if s.get("name") == "Remove temporary runner directories"
-    )
-    cleanup_script = cleanup_step["run"]
 
     git_env = {
         **os.environ,
@@ -9713,114 +9598,9 @@ with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") a
     assert any(line.startswith("rm --force ") and own_cid_2 in line for line in calls_2)
     assert not (live_containers_dir / "vllm-sail-374001-1-recipe-sanity").exists()
 
-    # Subcase 3: Daemon rejects stop/rm while owned container persists -> non-zero exit & ledger kept.
-    fail_bin = tmp_path / "fail-bin"
-    fail_bin.mkdir()
-    err_docker = fail_bin / "docker"
-    err_docker.write_text(
-        f"""#!/usr/bin/env bash
-case "${{1:-}}" in
-  stop|rm)
-    echo "daemon unavailable" >&2
-    exit 1
-    ;;
-esac
-exec "{real_docker}" "$@"
-""",
-        encoding="utf-8",
-    )
-    err_docker.chmod(0o755)
-    owned_name_3 = "vllm-sail-374002-1-recipe-sanity"
-    _seed(
-        owned_name_3,
-        hashlib.sha256(owned_name_3.encode("utf-8")).hexdigest(),
-        {"io.vllm-sail.run-id": "374002", "io.vllm-sail.run-attempt": "1"},
-    )
-    job_3 = tmp_path / "job-3"
-    job_3.mkdir()
-    paths_3 = {
-        "WHEELS_DIR": str(job_3 / "wheels"),
-        "ARTIFACT_DIR": str(job_3 / "artifacts"),
-        "BISECT_DIR": str(job_3 / "bisect"),
-        "SOURCE_DIR": str(job_3 / "source"),
-        "GIT_CONFIG_TEMP": str(job_3 / "git-config"),
-        "OWNED_CONTAINERS_FILE": str(job_3 / "owned-containers.txt"),
-    }
-    for k, p_str in paths_3.items():
-        if k in ("GIT_CONFIG_TEMP", "OWNED_CONTAINERS_FILE"):
-            Path(p_str).write_text(
-                owned_name_3 + "\n" if k == "OWNED_CONTAINERS_FILE" else "",
-                encoding="utf-8",
-            )
-        else:
-            Path(p_str).mkdir()
-    res_3 = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env={
-            **os.environ,
-            "PATH": f"{fail_bin}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "374002",
-            "GITHUB_RUN_ATTEMPT": "1",
-            **paths_3,
-        },
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    assert res_3.returncode != 0
-    assert (live_containers_dir / owned_name_3).is_file()
-    assert Path(paths_3["OWNED_CONTAINERS_FILE"]).is_file()
-    assert owned_name_3 in Path(paths_3["OWNED_CONTAINERS_FILE"]).read_text(
-        encoding="utf-8"
-    )
-    for k in (
-        "WHEELS_DIR",
-        "ARTIFACT_DIR",
-        "BISECT_DIR",
-        "SOURCE_DIR",
-        "GIT_CONFIG_TEMP",
-    ):
-        assert not Path(paths_3[k]).exists()
-
-    # Subcase 4: Already-absent container returning `No such container` exits 0 and removes ledger.
-    job_4 = tmp_path / "job-4"
-    job_4.mkdir()
-    paths_4 = {
-        "WHEELS_DIR": str(job_4 / "wheels"),
-        "ARTIFACT_DIR": str(job_4 / "artifacts"),
-        "BISECT_DIR": str(job_4 / "bisect"),
-        "SOURCE_DIR": str(job_4 / "source"),
-        "GIT_CONFIG_TEMP": str(job_4 / "git-config"),
-        "OWNED_CONTAINERS_FILE": str(job_4 / "owned-containers.txt"),
-    }
-    for k, p_str in paths_4.items():
-        if k in ("GIT_CONFIG_TEMP", "OWNED_CONTAINERS_FILE"):
-            Path(p_str).write_text(
-                "vllm-sail-374003-1-recipe-sanity\n"
-                if k == "OWNED_CONTAINERS_FILE"
-                else "",
-                encoding="utf-8",
-            )
-        else:
-            Path(p_str).mkdir()
-    subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", cleanup_script],
-        env={
-            **os.environ,
-            "PATH": f"{real_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": "374003",
-            "GITHUB_RUN_ATTEMPT": "1",
-            **paths_4,
-        },
-        check=True,
-        timeout=20,
-    )
-    for p_str in paths_4.values():
-        assert not Path(p_str).exists()
-
 
 def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """Smoke and cleanup outcomes are attributed independently through resolve-outcome and publish."""
     from typing import Any
@@ -9839,8 +9619,12 @@ def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
         if s.get("name") == "Remove temporary runner directories"
     )
     assert ppu_steps["smoke"]["id"] == "smoke"
+    assert ppu_steps["classify_smoke"]["id"] == "classify_smoke"
     assert cleanup_step.get("id") == "cleanup"
-    assert ppu_job["outputs"]["smoke_outcome"] == "${{ steps.smoke.outcome }}"
+    assert (
+        ppu_job["outputs"]["smoke_outcome"]
+        == "${{ steps.classify_smoke.outputs.smoke_outcome }}"
+    )
     assert ppu_job["outputs"]["cleanup_outcome"] == "${{ steps.cleanup.outcome }}"
 
     publish_step = next(s for s in publish_job["steps"] if s.get("id") == "publish")
@@ -9873,206 +9657,81 @@ def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
     sail_sha = "c" * 40
     docs_sha = "d" * 40
 
-    sail_stub = tmp_path / "sail-stub"
-    (sail_stub / "scripts" / "ci").mkdir(parents=True)
-    (sail_stub / ".github").mkdir(parents=True)
-    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
-        real_pin + "\n", encoding="utf-8"
-    )
-    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-container="vllm-sail-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$1"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker create --name "${container}" \\
-  --label "io.vllm-sail.managed=true" \\
-  --label "io.vllm-sail.run-id=${GITHUB_RUN_ID:-local}" \\
-  --label "io.vllm-sail.run-attempt=${GITHUB_RUN_ATTEMPT:-1}" \\
-  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
-if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
-  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
-  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
-fi
-docker start --attach "${container}"
-if [[ "${TEST_SMOKE_FAIL:-0}" == "1" ]]; then
-  exit 1
-fi
-""",
-        encoding="utf-8",
-    )
-    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").chmod(0o755)
-    shutil.copy2(
-        REPO_ROOT / "scripts/ci/ppu_upstream_post_merge.py",
-        sail_stub / "scripts/ci/ppu_upstream_post_merge.py",
-    )
-
-    live_dir = tmp_path / "live-containers"
-    live_dir.mkdir()
-    mock_docker = tmp_path / "bin" / "docker"
-    mock_docker.parent.mkdir(parents=True)
-    mock_docker.write_text(
-        f"""#!/usr/bin/env python3
-import hashlib, json, os, re, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-sub = args[0]
-live_dir = Path("{live_dir}")
-
-def _load_all():
-    out = []
-    for p in sorted(live_dir.iterdir()):
-        if p.is_file():
-            out.append((p, json.loads(p.read_text(encoding="utf-8"))))
-    return out
-
-if sub in ("stop", "rm"):
-    if os.environ.get("TEST_FAIL_CLEANUP") == "1":
-        raise SystemExit(1)
-    target = args[-1]
-    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
-    if not hits:
-        print(f"Error response from daemon: No such container: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    for p, _ in hits:
-        p.unlink(missing_ok=True)
-    raise SystemExit(0)
-
-if sub == "ps":
-    filters = []
-    idx = 1
-    while idx < len(args):
-        if args[idx] == "--filter" and idx + 1 < len(args):
-            filters.append(args[idx + 1])
-            idx += 2
-        else:
-            idx += 1
-    for _, doc in _load_all():
-        ok = True
-        for flt in filters:
-            if flt.startswith("label="):
-                k, _, v = flt[len("label="):].partition("=")
-                if doc.get("labels", {{}}).get(k) != v:
-                    ok = False
-                    break
-            elif flt.startswith("name="):
-                if not re.search(flt[len("name="):], "/" + doc.get("name", "")):
-                    ok = False
-                    break
-        if ok:
-            print(doc["cid"])
-    raise SystemExit(0)
-
-if sub == "inspect":
-    target = args[-1]
-    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
-    if not hits:
-        print(f"Error: No such object: {{target}}", file=sys.stderr)
-        raise SystemExit(1)
-    _, doc = hits[0]
-    labels = doc.get("labels", {{}})
-    print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
-    raise SystemExit(0)
-
-if sub == "create":
-    name = args[args.index("--name") + 1]
-    labels = {{}}
-    i = 1
-    while i < len(args):
-        if args[i] == "--label" and i + 1 < len(args):
-            k, _, v = args[i + 1].partition("=")
-            labels[k] = v
-            i += 2
-        else:
-            i += 1
-    cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
-    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
-    print(cid)
-    raise SystemExit(0)
-
-if sub == "start":
-    raise SystemExit(0)
-raise SystemExit(0)
-""",
-        encoding="utf-8",
-    )
-    mock_docker.chmod(0o755)
-
     def _run_case(
         label: str, *, run_id: str, smoke_fail: bool, cleanup_fail: bool
     ) -> dict[str, Any]:
         case_dir = tmp_path / label
         case_dir.mkdir()
-        runner_temp = case_dir / "runner-temp"
-        runner_temp.mkdir()
-        job_ws = case_dir / "ws"
-        job_ws.mkdir()
-        rt_out = case_dir / "rt.out"
-        rt_env = case_dir / "rt.env"
-        rt_out.write_text("", encoding="utf-8")
-        rt_env.write_text("", encoding="utf-8")
-        base_env = {
-            **os.environ,
-            "PATH": f"{mock_docker.parent}:{os.environ['PATH']}",
-            "GITHUB_RUN_ID": run_id,
-            "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_WORKSPACE": str(job_ws),
-            "RUNNER_TEMP": str(runner_temp),
-            "GITHUB_ENV": str(rt_env),
-            "GITHUB_OUTPUT": str(rt_out),
-            "TEST_SMOKE_FAIL": "1" if smoke_fail else "0",
-            "TEST_FAIL_CLEANUP": "1" if cleanup_fail else "0",
-        }
-        subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["runtime"]["run"]],
-            env=base_env,
-            check=True,
-            timeout=20,
+        paths, job_env = _canary_runtime(case_dir, ppu_steps, run_id)
+        # Simulate the worker's exit at the action boundary; run the actual
+        # workflow command, cleanup, resolver, publisher, and final gate.
+        entrypoint = Path(paths["trusted"]) / "scripts/ci/ppu_k8s_pod_entrypoint.sh"
+        entrypoint.parent.mkdir(parents=True)
+        entrypoint.write_text('test "$1" = recipe-sanity || exit 2\nexit "$SMOKE_RC"\n')
+        job_env.update(
+            SOURCE_DIR=job_env["GITHUB_WORKSPACE"],
+            SAIL_K8S_TRUSTED_REL=paths["trusted_rel"],
+            SMOKE_RC=str(int(smoke_fail)),
         )
-        rt_outputs = dict(
-            line.split("=", 1)
-            for line in rt_out.read_text(encoding="utf-8").splitlines()
-        )
-        rt_envs = dict(
-            line.split("=", 1)
-            for line in rt_env.read_text(encoding="utf-8").splitlines()
-        )
-        shutil.copytree(sail_stub, rt_outputs["source"])
-        job_env = {
-            **base_env,
-            **rt_envs,
-            "TARGET_SHA": target_sha,
-            "LAST_GREEN_SHA": "",
-            "FALLBACK_GREEN_SHAS": "",
-            "PPU_CI_SOURCE_DIR": rt_outputs["source"],
-            "PPU_CI_SOURCE_SHA": sail_sha,
-            "PPU_CI_WHEELS_DIR": rt_outputs["wheels"],
-            "PPU_CI_ARTIFACT_DIR": rt_outputs["artifacts"],
-            "BISECT_DIR": rt_outputs["bisect_dir"],
-            "WHEELS_DIR": rt_outputs["wheels"],
-            "ARTIFACT_DIR": rt_outputs["artifacts"],
-            "SOURCE_DIR": rt_outputs["source"],
-            "GIT_CONFIG_TEMP": rt_outputs["GIT_CONFIG_GLOBAL"],
-            "OWNED_CONTAINERS_FILE": rt_outputs["owned_containers"],
-        }
         smoke_proc = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["smoke"]["run"]],
-            env=job_env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+            ["bash", "-eu", "-c", ppu_steps["smoke"]["with"]["command"]], env=job_env
+        )
+        smoke_job_name = f"ppu-vllm-project-{run_id}-2-probe-smoke-abc123"
+        job_log_dir = Path(paths["log_dir"]) / smoke_job_name
+        job_log_dir.mkdir(parents=True, exist_ok=True)
+        (job_log_dir / "cleanup.log").write_text(
+            f"Cleanup complete: {smoke_job_name}\n", encoding="utf-8"
+        )
+        art_dir = Path(paths["artifacts"])
+        (art_dir / "results").mkdir(parents=True, exist_ok=True)
+        (art_dir / "results" / "summary.json").write_text(
+            json.dumps({"status": "fail" if smoke_fail else "pass"}),
+            encoding="utf-8",
+        )
+        cls_out = case_dir / "classify.out"
+        subprocess.run(
+            ["bash", "-eu", "-c", ppu_steps["classify_smoke"]["run"]],
+            env={
+                **job_env,
+                "PPU_CI_SOURCE_DIR": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(cls_out),
+                "RUNTIME_OUTCOME": "success",
+                "TRUSTED_OUTCOME": "success",
+                "IMAGE_OUTCOME": "success",
+                "SMOKE_STEP_OUTCOME": "success"
+                if smoke_proc.returncode == 0
+                else "failure",
+                "SMOKE_JOB_STATUS": "succeeded"
+                if smoke_proc.returncode == 0
+                else "failed",
+                "SMOKE_TASK_PODS": f"{smoke_job_name}-worker-0",
+                "COLLECT_OUTCOME": "success",
+                "ARTIFACT_DIR": str(art_dir),
+            },
+            check=True,
+        )
+        cls_outputs = dict(
+            line.split("=", 1) for line in cls_out.read_text().splitlines()
+        )
+        if cleanup_fail:
+            stub = case_dir / "rm"
+            stub.write_text("#!/bin/sh\nexit 1\n")
+            stub.chmod(0o755)
+            job_env["PATH"] = f"{case_dir}:{job_env['PATH']}"
+        job_env.update(
+            {
+                "RUNTIME_OUTCOME": "success",
+                "SMOKE_OUTCOME": "success" if smoke_proc.returncode == 0 else "failure",
+                "SMOKE_JOB_NAME": smoke_job_name,
+                "BISECT_OUTCOME": "skipped",
+                "BISECT_JOB_NAME": "",
+            }
         )
         cleanup_proc = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", cleanup_step["run"]],
-            env=job_env,
-            capture_output=True,
-            text=True,
-            timeout=20,
+            ["bash", "-eu", "-c", cleanup_step["run"]], env=job_env
         )
 
-        smoke_outcome = "success" if smoke_proc.returncode == 0 else "failure"
+        smoke_outcome = cls_outputs["smoke_outcome"]
         cleanup_outcome = "success" if cleanup_proc.returncode == 0 else "failure"
         ppu_job_result = (
             "success"
@@ -10108,7 +9767,6 @@ raise SystemExit(0)
             "PPU_SKIP_REASON": "none",
             "HAS_ROUTE_CURSOR": "false",
             "HAS_NEWER_EXTERNAL_CURSOR": "false",
-            "OPS_IMAGE": "",
             "BUILD_IMAGE": "",
             "ROUTE_RESULT": "success",
             "BUILD_RESULT": "success",
@@ -10119,8 +9777,6 @@ raise SystemExit(0)
             "RC_PIN_RESULT": "skipped",
             "RC_FAST_RESULT": "skipped",
             "RC_MODEL_RESULT": "skipped",
-            "RC_OPS_SELECT_RESULT": "skipped",
-            "RC_OPS_RESULT": "skipped",
             "BUMP_RESULT": "skipped",
             "RUN_URL": "https://github.com/vllm-project/vllm-sail/actions/runs/999",
             "GITHUB_TOKEN": "dummy",
@@ -10148,7 +9804,6 @@ raise SystemExit(0)
             "smoke_rc": smoke_proc.returncode,
             "cleanup_rc": cleanup_proc.returncode,
             "ppu_job_result": ppu_job_result,
-            "ledger_exists": Path(rt_outputs["owned_containers"]).is_file(),
             "final_gate_rc": final_proc.returncode,
             "final_status": pub_outputs["final_status"],
             "public_summary": json.loads(
@@ -10162,14 +9817,13 @@ raise SystemExit(0)
             ),
         }
 
-    # Case 1: Smoke passes, Docker cleanup fails -> job remains red, infra_error, no compat failure / no SAIL issue.
+    # Case 1: Smoke passes, runner cleanup fails -> job remains red, infra_error, no compat failure / no SAIL issue.
     c1 = _run_case(
         "smoke-pass-cleanup-fail", run_id="374501", smoke_fail=False, cleanup_fail=True
     )
     assert c1["smoke_rc"] == 0
     assert c1["cleanup_rc"] != 0
     assert c1["ppu_job_result"] == "failure"
-    assert c1["ledger_exists"] is True
     assert c1["final_gate_rc"] != 0
     assert c1["final_status"] == "infra_error"
     assert c1["public_summary"]["status"] == "infra_error"
@@ -10187,9 +9841,6 @@ raise SystemExit(0)
     assert c1["issue_payload"]["should_file_sail_issue"] is False
     assert c1["issue_payload"]["should_file_upstream_issue"] is False
     assert c1["issue_payload"]["title"] == ""
-
-    # Clean up intentionally leaked mock container from live_dir before Case 2.
-    (live_dir / "vllm-sail-374501-1-recipe-sanity").unlink(missing_ok=True)
 
     # Downstream consumers on Case 1 cursor: re-polling target_sha cannot skip as already_tested,
     # real code diff from last_ppu_green_sha (real_pin) runs PPU, and pin bump returns None.
@@ -10228,7 +9879,6 @@ raise SystemExit(0)
     )
     assert c2["smoke_rc"] == 0
     assert c2["cleanup_rc"] == 0
-    assert c2["ledger_exists"] is False
     assert c2["final_gate_rc"] == 0
     assert c2["final_status"] == "pass"
     assert c2["public_summary"]["status"] == "pass"
@@ -10277,7 +9927,6 @@ raise SystemExit(0)
     assert c3b["public_summary"]["checks"]["ppu_smoke"] == "fail"
     assert c3b["cursor"]["last_ppu_status"] == "fail"
     assert c3b["issue_payload"]["should_file_sail_issue"] is True
-    (live_dir / "vllm-sail-374504-1-recipe-sanity").unlink(missing_ok=True)
 
     # Edge cases: pre-smoke job failure & split-run deferred CPU preservation & forced green rerun infra_error.
     pre_smoke_fail = post_merge.evaluate_workflow_outcome(
@@ -10392,3 +10041,2629 @@ raise SystemExit(0)
     assert ctrl_sum["checks"]["ppu_smoke"] == "infra_error"
     assert ctrl_cur["last_ppu_status"] == "pass"
     assert ctrl_iss["should_file_sail_issue"] is False
+
+
+def test_canary_cpu_runtime_deps_contract_across_fast_check_bisect_and_repro(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run #47555948513 regression: SDK container CPU checks must install vLLM runtime deps."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    # 1. `install_cpu_fast_check_deps` / CLI `install-cpu-deps`:
+    #    installs sail dev.txt FIRST, then strips torch in a staged copy of vllm_src/requirements
+    #    and installs common.txt without dirtying vllm_src while preserving PIP_CONSTRAINT.
+    vllm_src = tmp_path / "vllm-src"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(vllm_src)], check=True)
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "tools").mkdir(parents=True)
+    (vllm_src / "requirements" / "base-inc.txt").write_text(
+        "torch==99.0.0\nfake-nested-dep==1.0.0\n", encoding="utf-8"
+    )
+    (vllm_src / "requirements" / "common.txt").write_text(
+        "-r base-inc.txt\ntorch==99.0.0\nfake-async-dep==1.0.0\n",
+        encoding="utf-8",
+    )
+    (vllm_src / "tools" / "use_existing_torch.py").write_text(
+        "from pathlib import Path\n"
+        "for p in sorted(Path('requirements').glob('*.txt')):\n"
+        "    kept = [l for l in p.read_text().splitlines() if not l.lstrip().startswith('torch')]\n"
+        "    p.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(vllm_src), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(vllm_src), "commit", "-qm", "init"], check=True, env=git_env
+    )
+
+    sail_root = tmp_path / "sail-root"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text(
+        "pytest\ntransformers>=5.16.1,<5.20.0\n", encoding="utf-8"
+    )
+
+    constraint_file = tmp_path / "image-constraints.txt"
+    constraint_file.write_text("torch==2.13.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(constraint_file))
+    monkeypatch.setenv("SAIL_PIP_INDEX_URL", "https://mirrors.example/simple")
+
+    pip_log = tmp_path / "install-deps-pip.log"
+    state_file = tmp_path / "pip-mode.txt"
+    state_file.write_text("ok\n", encoding="utf-8")
+    attempt_counter = tmp_path / "pip-attempts.txt"
+
+    fake_py = tmp_path / "fake-deps-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  mode="$(tr -d '[:space:]' < "{state_file}")"
+  count_file="{attempt_counter}"
+  cnt=0
+  if [[ -f "$count_file" ]]; then
+    cnt="$(cat "$count_file")"
+  fi
+  cnt=$((cnt + 1))
+  printf '%s' "$cnt" > "$count_file"
+  {sys.executable} - "$@" <<'PY'
+import os, pathlib, sys
+assert os.environ.get("PIP_CONSTRAINT") == "{constraint_file}"
+args = sys.argv[1:]
+for idx, tok in enumerate(args):
+    if tok == "-r" and idx + 1 < len(args):
+        req_path = pathlib.Path(args[idx + 1])
+        text = req_path.read_text(encoding="utf-8")
+        if "torch==" in text:
+            sys.stderr.write("ERROR: torch pin was not stripped before pip install\\n")
+            raise SystemExit(1)
+        inc = req_path.parent / "base-inc.txt"
+        if inc.is_file() and "torch==" in inc.read_text(encoding="utf-8"):
+            sys.stderr.write("ERROR: nested torch pin was not stripped\\n")
+            raise SystemExit(1)
+PY
+  if [[ "$mode" == "transient_503" && "$cnt" -eq 1 ]]; then
+    echo "ERROR: HTTPError: 503 Service Unavailable" >&2
+    exit 1
+  fi
+  if [[ "$mode" == "persistent_enospc" ]]; then
+    echo "ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device" >&2
+    exit 1
+  fi
+  if [[ "$mode" == "resolution_impossible" && "$*" == *"common.txt"* ]]; then
+    echo "ERROR: Cannot install requirements due to conflicting dependencies: ResolutionImpossible" >&2
+    exit 1
+  fi
+  printf '%s\\n' "$*" >> "{pip_log}"
+  exit 0
+fi
+exec {sys.executable} -S "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    out_ok = tmp_path / "deps-ok.json"
+    rc_ok = post_merge.install_cpu_fast_check_deps(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        output_json=out_ok,
+        python_exe=str(fake_py),
+    )
+    assert rc_ok == 0
+    assert not out_ok.exists()
+    pip_calls = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(pip_calls) == 2
+    assert str(sail_root / "requirements" / "dev.txt") in pip_calls[0]
+    assert pip_calls[1].endswith("requirements/common.txt")
+    assert str(vllm_src) not in pip_calls[1]
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(vllm_src), "status", "--porcelain"], text=True
+        ).strip()
+        == ""
+    )
+
+    # CLI subcommand `install-cpu-deps` parses and forwards args cleanly.
+    cli_out = tmp_path / "deps-cli.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", str(fake_py))
+        assert (
+            post_merge.main(
+                [
+                    "install-cpu-deps",
+                    "--vllm-src",
+                    str(vllm_src),
+                    "--sail-root",
+                    str(sail_root),
+                    "--pip-index-url",
+                    "https://mirrors.example/simple",
+                    "--output-json",
+                    str(cli_out),
+                ]
+            )
+            == 0
+        )
+
+    # Transient HTTPError retries and recovers without failing the run.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("transient_503\n", encoding="utf-8")
+    out_retry = tmp_path / "deps-retry.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_retry,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    assert int(attempt_counter.read_text(encoding="utf-8")) == 3
+
+    # Persistent infra failure returns rc=2 and writes status=infra_error.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("persistent_enospc\n", encoding="utf-8")
+    out_infra = tmp_path / "deps-infra.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_infra,
+            python_exe=str(fake_py),
+        )
+        == 2
+    )
+    infra_payload = json.loads(out_infra.read_text(encoding="utf-8"))
+    assert infra_payload["status"] == "infra_error"
+
+    # Staging copytree / temp-dir OSError(28) must return rc=2, emit infra_error JSON,
+    # skip bisection, and publish status=infra_error with should_file_sail_issue=False.
+    state_file.write_text("ok\n", encoding="utf-8")
+    out_copy_infra = tmp_path / "deps-copy-infra.json"
+    with monkeypatch.context() as mp:
+
+        def _fail_copytree(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", str(tmp_path / "stage"))
+
+        mp.setattr(post_merge.shutil, "copytree", _fail_copytree)
+        assert (
+            post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                output_json=out_copy_infra,
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+    copy_infra_payload = json.loads(out_copy_infra.read_text(encoding="utf-8"))
+    assert copy_infra_payload["status"] == "infra_error"
+    assert copy_infra_payload["stage"] == "wheel_build"
+
+    pub_copy_infra = tmp_path / "pub-copy-infra"
+    assert (
+        post_merge.main(
+            [
+                "publish",
+                "--gear",
+                "probe",
+                "--status",
+                "fail",
+                "--sail-sha",
+                _sha(950),
+                "--upstream-sha",
+                _sha(951),
+                "--cpu-status",
+                "fail",
+                "--ppu-status",
+                "skipped",
+                "--ppu-skip-reason",
+                "cpu_fast_check_failed",
+                "--failure-stage",
+                "plugin_registration",
+                "--cpu-result-json",
+                str(out_copy_infra),
+                "--public-dir",
+                str(pub_copy_infra),
+            ]
+        )
+        == 0
+    )
+    pub_copy_sum = json.loads(
+        (pub_copy_infra / "public-summary.json").read_text(encoding="utf-8")
+    )
+    pub_copy_iss = json.loads(
+        (pub_copy_infra / "issue-payload.json").read_text(encoding="utf-8")
+    )
+    assert pub_copy_sum["status"] == "infra_error"
+    assert pub_copy_sum["triage"]["classification"] == "infra_error"
+    assert pub_copy_iss["should_file_sail_issue"] is False
+
+    # Even if TemporaryDirectory AND output_json write both fail on full disk, rc=2 is preserved.
+    with monkeypatch.context() as mp:
+
+        def _fail_tmpdir(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", "/tmp")
+
+        def _fail_write(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", str(tmp_path / "full"))
+
+        mp.setattr(post_merge.tempfile, "TemporaryDirectory", _fail_tmpdir)
+        mp.setattr(post_merge, "_write_probe_result", _fail_write)
+        assert (
+            post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                output_json=tmp_path / "unwritable-dir" / "deps-full.json",
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+
+    # Non-infra ResolutionImpossible in common.txt returns rc=1 and writes status=fail.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("resolution_impossible\n", encoding="utf-8")
+    out_fail = tmp_path / "deps-fail.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_fail,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    fail_payload = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert fail_payload["status"] == "fail"
+    assert fail_payload["stage"] == "wheel_build"
+    assert fail_payload["is_public_plugin_interface"] is True
+
+    # 2. `run_cpu_bisect_probe` must install BOTH `requirements/common.txt` and
+    #    `requirements/build/cuda.txt` after `use_existing_torch.py`.
+    bisect_repo = tmp_path / "bisect-vllm"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements" / "build").mkdir(parents=True)
+    (bisect_repo / "tools").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "torch==2.13.0\nfake-async-dep==1.0.0\n", encoding="utf-8"
+    )
+    (bisect_repo / "requirements" / "build" / "cuda.txt").write_text(
+        "torch==2.13.0\nninja\n", encoding="utf-8"
+    )
+    (bisect_repo / "tools" / "use_existing_torch.py").write_text(
+        "from pathlib import Path\n"
+        "for rel in ('requirements/common.txt', 'requirements/build/cuda.txt'):\n"
+        "    p = Path(rel)\n"
+        "    kept = [l for l in p.read_text().splitlines() if not l.lstrip().startswith('torch')]\n"
+        "    p.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "good"],
+        check=True,
+        env=git_env,
+    )
+    good_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "torch==2.13.0\nbroken-common-dep==0.0.1\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "bad-common"],
+        check=True,
+        env=git_env,
+    )
+    bad_common_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    bisect_pip_log = tmp_path / "bisect-pip.log"
+    fake_bisect_py = tmp_path / "fake-bisect-py.sh"
+    fake_bisect_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  {sys.executable} - "$@" <<'PY'
+import pathlib, sys
+args = sys.argv[1:]
+for idx, tok in enumerate(args):
+    if tok == "-r" and idx + 1 < len(args):
+        text = pathlib.Path(args[idx + 1]).read_text(encoding="utf-8")
+        if "torch==" in text or "broken-common-dep==" in text:
+            sys.stderr.write("ERROR: Cannot install requirements due to conflicting dependencies: ResolutionImpossible\\n")
+            raise SystemExit(1)
+PY
+  printf '%s\\n' "$*" >> "{bisect_pip_log}"
+  exit 0
+fi
+exec {sys.executable} -S "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_bisect_py.chmod(0o755)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "run_sdk_cpu_fast_check",
+            lambda **kw: (
+                Path(kw["output_json"]).write_text(
+                    json.dumps(
+                        {
+                            "status": "pass",
+                            "stage": "none",
+                            "target_signature": "none",
+                            "is_public_plugin_interface": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                ),
+                0,
+            )[1],
+        )
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=good_sha,
+                verified_pin=good_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=tmp_path / "bisect-good.json",
+                python_exe=str(fake_bisect_py),
+            )
+            == 0
+        )
+        bisect_calls = bisect_pip_log.read_text(encoding="utf-8").splitlines()
+        assert any("requirements/common.txt" in c for c in bisect_calls)
+        assert any("requirements/build/cuda.txt" in c for c in bisect_calls)
+
+        bad_common_out = tmp_path / "bisect-bad-common.json"
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=bad_common_sha,
+                verified_pin=good_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=bad_common_out,
+                python_exe=str(fake_bisect_py),
+            )
+            == 1
+        )
+        bad_common_data = json.loads(bad_common_out.read_text(encoding="utf-8"))
+        assert bad_common_data["status"] == "fail"
+        assert bad_common_data["stage"] == "wheel_build"
+
+    # 3. `_execute_vllm_worktree_build`: installs `requirements/common.txt` when
+    #    index URL is configured (both `stub_plugin_cpu` and `cpu_empty_build`),
+    #    and leaves offline behavior unchanged when index URL is unset.
+    repro_calls: list[list[str]] = []
+
+    def _fake_repro_run(cmd, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        repro_calls.append(cmd_list)
+        if (
+            cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+            and cmd_list[4] == "add"
+        ):
+            wt = Path(cmd_list[7])
+            (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+            (wt / "requirements" / "common.txt").write_text(
+                "fake-async-dep==1.0.0\n", encoding="utf-8"
+            )
+            (wt / "requirements" / "build" / "cuda.txt").write_text(
+                "ninja\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(post_merge.subprocess, "run", _fake_repro_run)
+        stub_site, check_script = post_merge.materialize_stub_plugin(
+            "load_general_plugins", tmp_path / "repro-work"
+        )
+        repro_calls.clear()
+        rc_stub, *_ = post_merge._execute_vllm_worktree_build(
+            vllm_repo=bisect_repo,
+            sha=good_sha,
+            workdir=tmp_path / "repro-stub",
+            step_tag="stub",
+            mode="stub_plugin_cpu",
+            base_env={"SAIL_PIP_INDEX_URL": "https://mirrors.example/simple"},
+            stub_site=stub_site,
+            check_script=check_script,
+            python_exe=sys.executable,
+            timeout_sec=60,
+        )
+        assert rc_stub == 0
+        assert any(
+            "pip" in c and any("requirements/common.txt" in arg for arg in c)
+            for c in repro_calls
+        )
+
+        repro_calls.clear()
+        rc_offline, *_ = post_merge._execute_vllm_worktree_build(
+            vllm_repo=bisect_repo,
+            sha=good_sha,
+            workdir=tmp_path / "repro-offline",
+            step_tag="offline",
+            mode="stub_plugin_cpu",
+            base_env={},
+            stub_site=stub_site,
+            check_script=check_script,
+            python_exe=sys.executable,
+            timeout_sec=60,
+        )
+        assert rc_offline == 0
+        assert not any(
+            "pip" in c and any("requirements/common.txt" in arg for arg in c)
+            for c in repro_calls
+        )
+
+    # 4. `upstream-canary.yaml` `cpu-fast-check` wiring contract.
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    cpu_step = next(
+        s["run"]
+        for s in wf["jobs"]["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    assert "ppu_upstream_post_merge.py install-cpu-deps" in cpu_step
+    assert 'if [[ "$rc" -eq 0 ]]; then' in cpu_step
+    assert 'if [[ "$rc" -ne 0 && "$rc" -ne 2' in cpu_step
+    assert "-f /tmp/post-merge-cpu/cpu-result.json" in cpu_step
+    assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in cpu_step
+    assert cpu_step.index("install-cpu-deps") < cpu_step.index(
+        "/tmp/post-merge-wheels/vllm/*.whl"
+    )
+    assert cpu_step.index("/tmp/post-merge-wheels/vllm/*.whl") < cpu_step.index(
+        "ppu_upstream_post_merge.py cpu-check"
+    )
+
+
+def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unsatisfiable pip version ranges fail fast as candidate errors and CPU bisect installs SAIL wheel."""
+    import yaml
+
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0)
+
+    # 1. `_is_infra_process_failure`: treat all unavailable-version pip diagnostics
+    #    (including valid floor bumps against a stale mirror) as infra errors while
+    #    preserving `ResolutionImpossible` dependency conflicts as candidate failures.
+    stale_mirror_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "example>=2.0 (from versions: 1.0)\n"
+        "ERROR: No matching distribution found for example>=2.0\n"
+    )
+    none_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "ghostpkg==9.9.9 (from versions: none)\n"
+        "ERROR: No matching distribution found for ghostpkg==9.9.9\n"
+    )
+    omitted_versions_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "ghostpkg==9.9.9\n"
+    )
+    mixed_timeout_msg = (
+        "WARNING: Retrying (Retry(total=4)) after connection broken by 'ReadTimeoutError': /simple/numpy/\n"
+        "ERROR: Could not find a version that satisfies the requirement "
+        "example>=2.0 (from versions: 1.0)\n"
+    )
+    resolution_conflict_msg = (
+        "ERROR: Cannot install example>=2.0 because these package versions have conflicting dependencies.\n"
+        "ERROR: ResolutionImpossible: for help visit "
+        "https://pip.pypa.io/en/latest/topics/dependency-resolution/#dealing-with-dependency-conflicts\n"
+    )
+    assert post_merge._is_infra_process_failure(1, stale_mirror_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, none_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, omitted_versions_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, mixed_timeout_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, resolution_conflict_msg, "") is False
+
+    # 2. End-to-end classification through `install_cpu_fast_check_deps` and `run_cpu_bisect_probe`.
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    vllm_src = tmp_path / "vllm-range-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text(
+        "example>=2.0\n", encoding="utf-8"
+    )
+    sail_root = tmp_path / "sail-range"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+
+    pip_cases = [
+        ("stale_mirror_floor_bump", stale_mirror_msg, 2, "infra_error", 3),
+        ("none_versions", none_msg, 2, "infra_error", 3),
+        ("omitted_versions", omitted_versions_msg, 2, "infra_error", 3),
+        ("mixed_timeout", mixed_timeout_msg, 2, "infra_error", 3),
+        ("resolution_conflict", resolution_conflict_msg, 1, "fail", 1),
+    ]
+    for label, err_txt, exp_rc, exp_status, exp_common_attempts in pip_cases:
+        common_attempts = 0
+
+        def _fake_pip_case(cmd, *, _err=err_txt, **kwargs):
+            nonlocal common_attempts
+            cmd_list = [str(c) for c in cmd]
+            if "common.txt" in " ".join(cmd_list):
+                common_attempts += 1
+                return subprocess.CompletedProcess(cmd_list, 1, "", _err)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        out_json = tmp_path / f"deps-{label}.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(post_merge.subprocess, "run", _fake_pip_case)
+            rc = post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=out_json,
+                python_exe=sys.executable,
+            )
+        assert rc == exp_rc, label
+        assert common_attempts == exp_common_attempts, label
+        assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == exp_status
+
+    bisect_repo = tmp_path / "bisect-range-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements" / "build").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy<2,>=2\n", encoding="utf-8"
+    )
+    (bisect_repo / "requirements" / "build" / "cuda.txt").write_text(
+        "ninja\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "cand"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    for label, err_txt, exp_rc, exp_status, exp_common_attempts in pip_cases:
+        common_attempts = 0
+
+        def _fake_bisect_pip(cmd, *, _err=err_txt, **kwargs):
+            nonlocal common_attempts
+            cmd_list = [str(c) for c in cmd]
+            if (
+                cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+                and cmd_list[4] == "add"
+            ):
+                wt = Path(cmd_list[7])
+                (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+                (wt / "requirements" / "common.txt").write_text(
+                    "numpy<2,>=2\n", encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(cmd_list, 0, "", "")
+            if "pip" in cmd_list and "common.txt" in " ".join(cmd_list):
+                common_attempts += 1
+                return subprocess.CompletedProcess(cmd_list, 1, "", _err)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        out_json = tmp_path / f"bisect-{label}.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(post_merge.subprocess, "run", _fake_bisect_pip)
+            rc = post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=cand_sha,
+                verified_pin=cand_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=out_json,
+                python_exe=sys.executable,
+            )
+        assert rc == exp_rc, label
+        assert common_attempts == exp_common_attempts, label
+        assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == exp_status
+
+    # 3. `run_cpu_bisect_probe` & CLI `cpu-bisect-probe` with `--sail-wheels-dir`.
+    sail_wheels = tmp_path / "sail-wheels"
+    sail_wheels.mkdir()
+    sail_whl = sail_wheels / "vllm_sail-0.1.0-py3-none-any.whl"
+    sail_whl.write_text("dummy-wheel", encoding="utf-8")
+    pin_file = tmp_path / "pin.commit"
+    pin_file.write_text(cand_sha + "\n", encoding="utf-8")
+
+    observed_cmds: list[list[str]] = []
+    check_calls: list[Path] = []
+
+    def _fake_probe_exec(cmd, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        observed_cmds.append(cmd_list)
+        if post_merge._NUMPY_BINARY_PROBE_CODE in cmd_list:
+            report = dict(
+                ok=True,
+                upgrade_specs=[],
+                protected_failures=[],
+                diagnostics=[],
+                protected_versions={},
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, json.dumps(report), "")
+        if (
+            cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+            and cmd_list[4] == "add"
+        ):
+            wt = Path(cmd_list[7])
+            (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+            (wt / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+            (wt / "requirements" / "build" / "cuda.txt").write_text(
+                "ninja\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    def _fake_cpu_fast_check(**kw):
+        check_calls.append(Path(kw["vllm_src"]))
+        Path(kw["output_json"]).write_text(
+            json.dumps(
+                {
+                    "status": "pass",
+                    "stage": "none",
+                    "target_signature": "none",
+                    "is_public_plugin_interface": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(post_merge.subprocess, "run", _fake_probe_exec)
+        mp.setattr(post_merge, "run_sdk_cpu_fast_check", _fake_cpu_fast_check)
+        cli_out = tmp_path / "cli-sail-wheel.json"
+        rc_cli = post_merge.main(
+            [
+                "cpu-bisect-probe",
+                "--vllm-repo",
+                str(bisect_repo),
+                "--sail-root",
+                str(sail_root),
+                "--sail-wheels-dir",
+                str(sail_wheels),
+                "--candidate-sha",
+                cand_sha,
+                "--verified-pin-file",
+                str(pin_file),
+                "--pip-index-url",
+                "https://mirrors.example/simple",
+                "--output-json",
+                str(cli_out),
+            ]
+        )
+        assert rc_cli == 0
+        assert len(check_calls) == 1
+        pip_cmds = [c for c in observed_cmds if "pip" in c]
+        vllm_idx = next(i for i, c in enumerate(pip_cmds) if "." in c)
+        sail_idx = next(i for i, c in enumerate(pip_cmds) if str(sail_whl) in c)
+        assert vllm_idx < sail_idx
+        assert "--no-deps" in pip_cmds[sail_idx]
+        assert "--force-reinstall" in pip_cmds[sail_idx]
+
+        # Empty sail-wheels-dir -> infra_error (rc=2) without calling cpu check.
+        empty_wheels = tmp_path / "empty-sail-wheels"
+        empty_wheels.mkdir()
+        empty_out = tmp_path / "empty-sail-wheel.json"
+        check_calls.clear()
+        rc_empty = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            sail_wheels_dir=empty_wheels,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=empty_out,
+            python_exe=sys.executable,
+        )
+        assert rc_empty == 2
+        assert not check_calls
+        assert (
+            json.loads(empty_out.read_text(encoding="utf-8"))["status"] == "infra_error"
+        )
+
+        # Failed sail wheel pip install -> infra_error (rc=2) without calling cpu check.
+        def _fail_sail_install(cmd, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            if str(sail_whl) in cmd_list:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "wheel unpack error"
+                )
+            return _fake_probe_exec(cmd, **kwargs)
+
+        mp.setattr(post_merge.subprocess, "run", _fail_sail_install)
+        fail_out = tmp_path / "fail-sail-wheel.json"
+        check_calls.clear()
+        rc_fail = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            sail_wheels_dir=sail_wheels,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=fail_out,
+            python_exe=sys.executable,
+        )
+        assert rc_fail == 2
+        assert not check_calls
+        assert (
+            json.loads(fail_out.read_text(encoding="utf-8"))["status"] == "infra_error"
+        )
+
+    # 4. Replay the extracted `upstream-canary.yaml` `cpu-fast-check` bash branch logic.
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    cpu_step = next(
+        s["run"]
+        for s in wf["jobs"]["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    start_idx = cpu_step.index("set +e\n")
+    end_idx = cpu_step.index('\nexit "$rc"') + len('\nexit "$rc"')
+    branch_snippet = cpu_step[start_idx:end_idx]
+
+    replay_root = tmp_path / "bash-replay"
+    cpu_dir = replay_root / "cpu"
+    whl_dir = replay_root / "wheels"
+    (whl_dir / "vllm").mkdir(parents=True)
+    (whl_dir / "vllm-sail").mkdir(parents=True)
+    (whl_dir / "vllm" / "vllm-0.1.0-py3-none-any.whl").write_text("x", encoding="utf-8")
+    (whl_dir / "vllm-sail" / "vllm_sail-0.1.0-py3-none-any.whl").write_text(
+        "y", encoding="utf-8"
+    )
+    req_build = replay_root / "requirements"
+    req_build.mkdir(parents=True)
+    (req_build / "build.txt").write_text("pytest\n", encoding="utf-8")
+
+    # Preserve `--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail` in probe_cmd while redirecting
+    # live paths in bash to `tmp_path` so real execution writes only inside `tmp_path`.
+    rewritten_snippet = (
+        branch_snippet.replace("/tmp/post-merge-cpu", str(cpu_dir))
+        .replace("/tmp/post-merge-wheels/vllm/", f"{whl_dir}/vllm/")
+        .replace(
+            "  /tmp/post-merge-wheels/vllm-sail/*.whl",
+            f"  {whl_dir}/vllm-sail/*.whl",
+        )
+    )
+
+    shim_bin = replay_root / "bin"
+    shim_bin.mkdir()
+    py_shim = shim_bin / "python3"
+    py_shim.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+
+log_path = pathlib.Path(os.environ["REPLAY_LOG"])
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+mode = os.environ["REPLAY_MODE"]
+if args and args[0] == "-":
+    exec(compile(sys.stdin.read(), "<stdin>", "exec"))
+if "install-cpu-deps" in args:
+    out = pathlib.Path(args[args.index("--output-json") + 1])
+    if mode == "deps_fail":
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({{"status": "fail", "stage": "wheel_build"}}), encoding="utf-8")
+        raise SystemExit(1)
+    if mode == "stale_mirror_infra":
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({{"status": "infra_error", "stage": "wheel_build"}}), encoding="utf-8")
+        raise SystemExit(2)
+    raise SystemExit(0)
+if args[:2] == ["-m", "pip"] and any("vllm-0.1.0" in a for a in args):
+    raise SystemExit(1 if mode == "wheel_fail" else 0)
+if "cpu-check" in args:
+    out = pathlib.Path(args[args.index("--output-json") + 1])
+    out.write_text(json.dumps({{"status": "fail", "stage": "plugin_registration"}}), encoding="utf-8")
+    raise SystemExit(1)
+raise SystemExit(0)
+""",
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+
+    for mode_name, exp_rc, exp_bisect, exp_cpu_check in (
+        ("stale_mirror_infra", 2, False, False),
+        ("wheel_fail", 2, False, False),
+        ("deps_fail", 1, True, False),
+    ):
+        for p in cpu_dir.glob("*.json"):
+            p.unlink()
+        cpu_dir.mkdir(parents=True, exist_ok=True)
+        rlog = replay_root / f"replay-{mode_name}.jsonl"
+        rlog.unlink(missing_ok=True)
+        env_replay = {
+            **os.environ,
+            "PATH": f"{shim_bin}:{os.environ.get('PATH', '')}",
+            "REPLAY_LOG": str(rlog),
+            "REPLAY_MODE": mode_name,
+            "SAIL_PIP_INDEX_URL": "https://mirrors.example/simple",
+            "TARGET_SHA": "b" * 40,
+            "LAST_GREEN_SHA": "a" * 40,
+            "FALLBACK_GREEN_SHAS": "",
+            "RC_TAG": "",
+            "control_sha": "a" * 40,
+        }
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -euo pipefail\nbaseline_arg=()\ncursor_arg=(--cursor-file dummy)\n"
+                + rewritten_snippet,
+            ],
+            cwd=str(replay_root),
+            env=env_replay,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == exp_rc, (mode_name, proc.stderr, proc.stdout)
+        calls = [json.loads(ln) for ln in rlog.read_text(encoding="utf-8").splitlines()]
+        assert any("cpu-check" in c for c in calls) is exp_cpu_check
+        bisect_calls = [c for c in calls if "bisect" in c]
+        assert bool(bisect_calls) is exp_bisect
+        if exp_bisect:
+            probe_cmd_val = bisect_calls[0][bisect_calls[0].index("--probe-cmd") + 1]
+            assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in probe_cmd_val
+        if mode_name in ("wheel_fail", "stale_mirror_infra"):
+            res_meta = json.loads(
+                (cpu_dir / "cpu-result.json").read_text(encoding="utf-8")
+            )
+            assert res_meta["status"] == "infra_error"
+            assert res_meta["stage"] == "wheel_build"
+
+
+@pytest.mark.parametrize(
+    "username", ["ciuser", "alice%40alibaba-inc.com", "alice%40ci.alibaba-inc.com"]
+)
+def test_install_cpu_deps_timeout_redacts_index_userinfo(
+    tmp_path, capsys, monkeypatch, username
+):
+    (tmp_path / "requirements").mkdir()
+    (tmp_path / "requirements" / "dev.txt").touch()
+    output = tmp_path / "deps-timeout.json"
+
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(post_merge.subprocess, "run", timeout)
+    rc = post_merge.install_cpu_fast_check_deps(
+        vllm_src=tmp_path,
+        sail_root=tmp_path,
+        output_json=output,
+        pip_index_url=f"https://{username}:supersecret@pypi.example.com/simple",
+        python_exe="python3",
+    )
+    assert rc == 2
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    for text in (
+        capsys.readouterr().err,
+        payload["error_summary"],
+        payload["traceback_excerpt"],
+    ):
+        assert "TimeoutExpired" in text
+        assert "'<redacted:credential_or_token>pypi.example.com/simple'" in text
+        assert "supersecret" not in text
+        assert username not in text
+        post_merge.assert_zero_sensitive_leaks(text)
+
+
+@pytest.mark.parametrize("option", ["-u", "--user"])
+def test_curl_quoted_user_redacts_entire_comma_password(option):
+    argv = ["curl", option, "build:curlsecret,tailsecret"]
+    text = post_merge._sanitize_diagnostic_text(
+        f"{argv} ['python3', '-u', 'script.py']"
+    )
+    assert "<redacted:credential_or_token>" in text
+    assert "curlsecret" not in text
+    assert "tailsecret" not in text
+    assert "['python3', '-u', 'script.py']" in text
+
+
+def test_cpu_checks_emit_sanitized_tracebacks_and_keep_pass_schema(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CPU fast check, deps install, bisect probe, and bisect forward sanitized tracebacks cleanly."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    (sail_root / "tools").mkdir(parents=True)
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+
+    pin_sha = "a" * 40
+    cand_sha = "b" * 40
+
+    # 1. Step 1 failure in `run_sdk_cpu_fast_check`: sanitized traceback in stderr & JSON
+    fake_reg_py = tmp_path / "fake-reg-py.sh"
+    fake_reg_py.write_text(
+        """#!/usr/bin/env bash
+cat >&2 <<'EOF'
+Traceback (most recent call last):
+  File "/home/runner/work/vllm-sail/vllm-sail/vllm_sail/patch/bugfix/async_llm_shutdown.py", line 40, in install
+    from vllm.v1.engine.async_llm import AsyncLLM
+  File "/tmp/post-merge-wheels/site-packages/vllm/v1/engine/async_llm.py", line 31, in <module>
+    import missing_internal_pkg
+ModuleNotFoundError: No module named 'missing_internal_pkg' from internal.t-head.cn and /tmp/secret-cache
+EOF
+exit 1
+""",
+        encoding="utf-8",
+    )
+    fake_reg_py.chmod(0o755)
+    cpu_fail_out = tmp_path / "cpu-step1-fail.json"
+    capsys.readouterr()
+    rc_step1 = post_merge.run_sdk_cpu_fast_check(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        target_sha=cand_sha,
+        verified_pin=pin_sha,
+        output_json=cpu_fail_out,
+        python_exe=str(fake_reg_py),
+    )
+    assert rc_step1 == 1
+    step1_err = capsys.readouterr().err
+    assert "[cpu-fast-check]" in step1_err
+    assert "Traceback (most recent call last):" in step1_err
+    assert "ModuleNotFoundError: No module named 'missing_internal_pkg'" in step1_err
+    assert 'File "vllm_sail/patch/bugfix/async_llm_shutdown.py"' in step1_err
+    assert 'File "<site-packages>/vllm/v1/engine/async_llm.py"' in step1_err
+    assert "t-head.cn" not in step1_err
+    assert "/home/runner" not in step1_err
+    assert "/tmp/secret-cache" not in step1_err
+    post_merge.assert_zero_sensitive_leaks(step1_err)
+
+    step1_raw = cpu_fail_out.read_text(encoding="utf-8")
+    post_merge.assert_zero_sensitive_leaks(step1_raw)
+    step1_payload = json.loads(step1_raw)
+    assert step1_payload["status"] == "fail"
+    assert step1_payload["stage"] == "plugin_registration"
+    assert step1_payload["target_signature"] == "vllm.v1.engine.async_llm"
+    assert step1_payload["error_summary"].startswith(
+        "ModuleNotFoundError: No module named 'missing_internal_pkg'"
+    )
+    assert "Traceback (most recent call last):" in step1_payload["traceback_excerpt"]
+
+    # 2. `status == "pass"` keeps schema free of error_summary / traceback_excerpt
+    pass_out = tmp_path / "cpu-pass.json"
+    (sail_root / "tools" / "check_patch_drift.py").write_text(
+        "import json, sys; from pathlib import Path\n"
+        "p = Path(sys.argv[sys.argv.index('--json-output') + 1])\n"
+        "p.write_text(json.dumps({'known_soft_drifted': [], 'opaque_fingerprints': {}}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_pass_py = tmp_path / "fake-pass-py.sh"
+    fake_pass_py.write_text(
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == "import sailify" ]]; then
+  exit 1
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exit 0
+fi
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pytest" ]]; then
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_pass_py.chmod(0o755)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge, "check_kernel_manifest_compatibility", lambda *_a, **_kw: []
+        )
+        rc_pass = post_merge.run_sdk_cpu_fast_check(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            target_sha=pin_sha,
+            verified_pin=pin_sha,
+            output_json=pass_out,
+            python_exe=str(fake_pass_py),
+        )
+    assert rc_pass == 0
+    pass_payload = json.loads(pass_out.read_text(encoding="utf-8"))
+    assert pass_payload["status"] == "pass"
+    assert "error_summary" not in pass_payload
+    assert "traceback_excerpt" not in pass_payload
+
+    # 3. `install_cpu_fast_check_deps` and `run_cpu_bisect_probe` failures emit diagnostics
+    bad_pip_py = tmp_path / "fake-bad-pip.sh"
+    bad_pip_py.write_text(
+        """#!/usr/bin/env bash
+echo "ERROR: No matching distribution found for ghostpkg from host.t-head.cn" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    bad_pip_py.chmod(0o755)
+    deps_fail_out = tmp_path / "deps-fail.json"
+    capsys.readouterr()
+    rc_deps = post_merge.install_cpu_fast_check_deps(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        output_json=deps_fail_out,
+        python_exe=str(bad_pip_py),
+    )
+    assert rc_deps == 2
+    assert (
+        "ERROR: No matching distribution found for ghostpkg" in capsys.readouterr().err
+    )
+    deps_payload = json.loads(deps_fail_out.read_text(encoding="utf-8"))
+    assert deps_payload["error_summary"].startswith(
+        "ERROR: No matching distribution found for ghostpkg"
+    )
+    post_merge.assert_zero_sensitive_leaks(deps_fail_out.read_text(encoding="utf-8"))
+
+    # Init small git repo for `run_cpu_bisect_probe` and CLI `bisect`
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "base"],
+        check=True,
+        env=git_env,
+    )
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    (bisect_repo / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "red"],
+        check=True,
+        env=git_env,
+    )
+    red_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    probe_out = tmp_path / "probe-fail.json"
+    capsys.readouterr()
+    rc_probe = post_merge.run_cpu_bisect_probe(
+        vllm_repo=bisect_repo,
+        sail_root=sail_root,
+        candidate_sha=base_sha,
+        verified_pin=base_sha,
+        pip_index_url="https://mirrors.example/simple",
+        output_json=probe_out,
+        python_exe=str(bad_pip_py),
+    )
+    assert rc_probe == 1
+    assert (
+        "ERROR: No matching distribution found for ghostpkg" in capsys.readouterr().err
+    )
+    probe_payload = json.loads(probe_out.read_text(encoding="utf-8"))
+    assert "ghostpkg" in probe_payload["error_summary"]
+
+    # 4. `bisect` CLI `_shell_probe` forwards sanitized stderr when probe fails
+    init_red = tmp_path / "init-red.json"
+    init_red.write_text(
+        json.dumps(
+            {
+                "status": "fail",
+                "stage": "plugin_registration",
+                "target_signature": "vllm.v1.engine.async_llm",
+                "is_public_plugin_interface": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bisect_out = tmp_path / "bisect-res.json"
+    probe_script = (
+        "python3 -c 'import json, os, sys; from pathlib import Path; "
+        'sys.stderr.write("Traceback (most recent call last):\\n  File \\"/home/runner/vllm_sail/x.py\\", line 1, in <module>\\nImportError: missing boom from a.t-head.cn\\n"); '
+        'Path(os.environ["PROBE_RESULT_JSON"]).write_text(json.dumps({"status": "fail", "stage": "plugin_registration", "target_signature": "vllm.v1.engine.async_llm"})); '
+        "raise SystemExit(1)'"
+    )
+    capsys.readouterr()
+    rc_bisect = post_merge.main(
+        [
+            "bisect",
+            "--vllm-repo",
+            str(bisect_repo),
+            "--last-green-sha",
+            base_sha,
+            "--red-sha",
+            red_sha,
+            "--probe-cmd",
+            probe_script,
+            "--initial-red-json",
+            str(init_red),
+            "--output-json",
+            str(bisect_out),
+        ]
+    )
+    assert rc_bisect == 0
+    bisect_err = capsys.readouterr().err
+    assert f"[bisect-probe sha={base_sha[:12]}]" in bisect_err
+    assert "ImportError: missing boom" in bisect_err
+    assert "t-head.cn" not in bisect_err
+    assert "/home/runner" not in bisect_err
+
+    # 5. Redaction completeness (URL userinfo, Basic auth, token in target_signature/header)
+    fake_tok = "ghp_" + "AbCdEf0123456789AbCd"
+    leak_reg_py = tmp_path / "fake-leak-reg.sh"
+    leak_reg_py.write_text(
+        f"""#!/usr/bin/env python3
+import sys
+sys.stderr.buffer.write(
+    b"Traceback (most recent call last):\\n"
+    b"  File \\"vllm_sail/patch/x.py\\", line 1\\n"
+    b"RuntimeError: Authorization: Basic dXNlcjpwYXNzMTIz and Basic YWxpY2U6c2VjcmV0 vllm.{fake_tok.encode().decode()} "
+    b"['curl', '-u', 'build:curlsecret123'] ['python3', '-u', 'script.py'] "
+    b"and trailing invalid utf8: \\xff\\n"
+)
+raise SystemExit(1)
+""",
+        encoding="utf-8",
+    )
+    leak_reg_py.chmod(0o755)
+    leak_out = tmp_path / "cpu-leak-check.json"
+    capsys.readouterr()
+    rc_leak = post_merge.run_sdk_cpu_fast_check(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        target_sha=cand_sha,
+        verified_pin=pin_sha,
+        output_json=leak_out,
+        python_exe=str(leak_reg_py),
+    )
+    assert rc_leak == 1
+    leak_err = capsys.readouterr().err
+    leak_json_raw = leak_out.read_text(encoding="utf-8")
+    assert "dXNlcjpwYXNzMTIz" not in leak_err
+    assert "dXNlcjpwYXNzMTIz" not in leak_json_raw
+    assert "YWxpY2U6c2VjcmV0" not in leak_err
+    assert "YWxpY2U6c2VjcmV0" not in leak_json_raw
+    assert "curlsecret123" not in leak_err
+    assert "curlsecret123" not in leak_json_raw
+    assert "python3" in leak_err and "script.py" in leak_err
+    assert fake_tok not in leak_err
+    assert fake_tok not in leak_json_raw
+    assert "target_signature=unspecified" in leak_err
+    assert "\ufffd" in json.loads(leak_json_raw)["error_summary"]
+    post_merge.assert_zero_sensitive_leaks(leak_err)
+    post_merge.assert_zero_sensitive_leaks(leak_json_raw)
+
+    # Non-UTF-8 byte in deps install
+    bad_utf8_out = tmp_path / "deps-bad-utf8.json"
+    bad_utf8_pip = tmp_path / "fake-bad-utf8-pip.sh"
+    bad_utf8_pip.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "sys.stderr.buffer.write(b'pip broken bytes \\xff\\n')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    bad_utf8_pip.chmod(0o755)
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=bad_utf8_out,
+            python_exe=str(bad_utf8_pip),
+        )
+        == 2
+    )
+    assert "\ufffd" in capsys.readouterr().err
+    assert bad_utf8_out.is_file()
+
+    # 6. Previously silent failure paths now emit stderr + diagnostics
+    manifest_fail_out = tmp_path / "cpu-manifest-fail.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "check_kernel_manifest_compatibility",
+            lambda *_a, **_kw: ["missing_tier_a_file:csrc/torch_bindings.cpp"],
+        )
+        capsys.readouterr()
+        rc_manifest = post_merge.run_sdk_cpu_fast_check(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            target_sha=pin_sha,
+            verified_pin=pin_sha,
+            output_json=manifest_fail_out,
+            python_exe=str(fake_pass_py),
+        )
+    assert rc_manifest == 1
+    manifest_err = capsys.readouterr().err
+    assert "missing_tier_a_file:csrc/torch_bindings.cpp" in manifest_err
+    manifest_payload = json.loads(manifest_fail_out.read_text(encoding="utf-8"))
+    assert (
+        manifest_payload["error_summary"]
+        == "missing_tier_a_file:csrc/torch_bindings.cpp"
+    )
+
+    empty_wheels_dir = tmp_path / "empty-wheels"
+    empty_wheels_dir.mkdir()
+    missing_whl_py = tmp_path / "fake-ok-pip-py.sh"
+    missing_whl_py.write_text(
+        f'#!/usr/bin/env bash\nif [[ "$1" == "-c" ]]; then exec "{sys.executable}" -S "$@"; fi\n',
+        encoding="utf-8",
+    )
+    missing_whl_py.chmod(0o755)
+    missing_whl_out = tmp_path / "probe-missing-whl.json"
+    capsys.readouterr()
+    assert (
+        post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            candidate_sha=base_sha,
+            verified_pin=base_sha,
+            sail_wheels_dir=empty_wheels_dir,
+            output_json=missing_whl_out,
+            python_exe=str(missing_whl_py),
+        )
+        == 2
+    )
+    whl_err = capsys.readouterr().err
+    assert "No SAIL wheel" in whl_err
+    assert (
+        "No SAIL wheel"
+        in json.loads(missing_whl_out.read_text(encoding="utf-8"))["error_summary"]
+    )
+
+    # Silent subprocess writing only JSON diagnostic + host path target_signature is forwarded & sanitized
+    silent_probe_cmd = (
+        "python3 -c 'import json, os; from pathlib import Path; "
+        'Path(os.environ["PROBE_RESULT_JSON"]).write_text(json.dumps({'
+        '"status": "fail", "stage": "plugin_registration", '
+        '"target_signature": "/home/runner/secret/mod.py", '
+        '"error_summary": "RuntimeError: silent json diagnostic", '
+        '"traceback_excerpt": "Traceback (most recent call last):\\nRuntimeError: silent json diagnostic"})); '
+        "raise SystemExit(1)'"
+    )
+    capsys.readouterr()
+    assert (
+        post_merge.main(
+            [
+                "bisect",
+                "--vllm-repo",
+                str(bisect_repo),
+                "--last-green-sha",
+                base_sha,
+                "--red-sha",
+                red_sha,
+                "--probe-cmd",
+                silent_probe_cmd,
+                "--initial-red-json",
+                str(init_red),
+                "--output-json",
+                str(bisect_out),
+            ]
+        )
+        == 0
+    )
+    silent_err = capsys.readouterr().err
+    assert "RuntimeError: silent json diagnostic" in silent_err
+    assert "/home/runner" not in silent_err
+    assert "target_signature=unspecified" in silent_err
+
+
+@pytest.mark.parametrize("nvml_present", [False, True])
+def test_run_sdk_cpu_fast_check_nvml_shim_handles_missing_library_and_preserves_working_nvml(
+    tmp_path: Path, nvml_present: bool
+) -> None:
+    """Scoped NVML shim supplies stub device metadata only when NVML is unavailable."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    pkg = fake_site / "vllm" / "third_party"
+    pkg.mkdir(parents=True)
+    (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    if nvml_present:
+        pynvml_src = (
+            "def nvmlInit(): return None\n"
+            "def nvmlShutdown(): return None\n"
+            "def nvmlDeviceGetHandleByIndex(i): return i\n"
+            "def nvmlDeviceGetName(h): return 'Real-PPU-890P'\n"
+            "def nvmlDeviceGetCudaComputeCapability(h): return (9, 0)\n"
+        )
+    else:
+        pynvml_src = (
+            "class NVMLError_LibraryNotFound(Exception): pass\n"
+            "def nvmlInit(): raise NVMLError_LibraryNotFound('NVML Shared Library Not Found')\n"
+            "def nvmlShutdown(): raise RuntimeError('should be shimmed')\n"
+        )
+    (pkg / "pynvml.py").write_text(pynvml_src, encoding="utf-8")
+
+    check_code = (
+        "import json\n"
+        "from vllm.third_party import pynvml\n"
+        "pynvml.nvmlInit()\n"
+        "h = pynvml.nvmlDeviceGetHandleByIndex(0)\n"
+        "name = pynvml.nvmlDeviceGetName(h)\n"
+        "cap = pynvml.nvmlDeviceGetCudaComputeCapability(h)\n"
+        "is_hopper = ('NVIDIA H' in name) or (cap[0] >= 9)\n"
+        "pynvml.nvmlShutdown()\n"
+        "print(json.dumps({'name': name, 'cap': list(cap), 'is_hopper': is_hopper}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if nvml_present:
+        assert result == {"name": "Real-PPU-890P", "cap": [9, 0], "is_hopper": True}
+    else:
+        assert result == {"name": "PPU-CPU-Probe", "cap": [8, 9], "is_hopper": False}
+
+
+@pytest.mark.parametrize("torchvision_present", [False, True])
+def test_run_sdk_cpu_fast_check_companion_shim_handles_absent_torchvision_and_preserves_installed(
+    tmp_path: Path, torchvision_present: bool
+) -> None:
+    """Companion shim stubs absent torchvision/torchaudio without masking real installs."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    fake_site.mkdir()
+    if torchvision_present:
+        tv_pkg = fake_site / "torchvision"
+        tv_pkg.mkdir()
+        (tv_pkg / "__init__.py").write_text(
+            "__version__ = '0.28.0-real'\n", encoding="utf-8"
+        )
+        (tv_pkg / "transforms.py").write_text(
+            "InterpolationMode = 'REAL_MODE'\n", encoding="utf-8"
+        )
+        check_code = (
+            "import json\n"
+            "import torchvision\n"
+            "from torchvision.transforms import InterpolationMode\n"
+            "missing_raised = False\n"
+            "try:\n"
+            "    import torchvision.nonexistent_submod  # noqa: F401\n"
+            "except ModuleNotFoundError:\n"
+            "    missing_raised = True\n"
+            "print(json.dumps({\n"
+            "    'version': torchvision.__version__,\n"
+            "    'mode': InterpolationMode,\n"
+            "    'missing_raised': missing_raised,\n"
+            "}))\n"
+        )
+    else:
+        check_code = (
+            "import json\n"
+            "import torchaudio\n"
+            "import torchvision\n"
+            "import torchvision.transforms.v2.functional as tv_v2_f\n"
+            "from torchvision.transforms import InterpolationMode\n"
+            "other_missing_raised = False\n"
+            "try:\n"
+            "    import totally_nonexistent_pkg_for_test  # noqa: F401\n"
+            "except ModuleNotFoundError:\n"
+            "    other_missing_raised = True\n"
+            "print(json.dumps({\n"
+            "    'version': torchvision.__version__,\n"
+            "    'ta_version': torchaudio.__version__,\n"
+            "    'mode': InterpolationMode.BICUBIC.value,\n"
+            "    'v2_mode': tv_v2_f.InterpolationMode.NEAREST.value,\n"
+            "    'other_missing_raised': other_missing_raised,\n"
+            "}))\n"
+        )
+
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout)
+    if torchvision_present:
+        assert result == {
+            "version": "0.28.0-real",
+            "mode": "REAL_MODE",
+            "missing_raised": True,
+        }
+    else:
+        assert result == {
+            "version": "0.0.0+cpu-stub",
+            "ta_version": "0.0.0+cpu-stub",
+            "mode": "bicubic",
+            "v2_mode": "nearest",
+            "other_missing_raised": True,
+        }
+
+
+@pytest.mark.parametrize("triton_importable", [False, True])
+def test_run_sdk_cpu_fast_check_triton_shim_enables_has_triton_only_when_triton_importable(
+    tmp_path: Path, triton_importable: bool
+) -> None:
+    """Triton shim keeps HAS_TRITON enabled on CPU SDK pods only when Triton imports."""
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(
+        post_merge._CPU_FAST_CHECK_NVML_SHIM, encoding="utf-8"
+    )
+    fake_site = tmp_path / "site"
+    triton_utils_dir = fake_site / "vllm" / "triton_utils"
+    triton_utils_dir.mkdir(parents=True)
+    (fake_site / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+    (triton_utils_dir / "__init__.py").write_text("", encoding="utf-8")
+    (triton_utils_dir / "importing.py").write_text(
+        "HAS_TRITON = False\n", encoding="utf-8"
+    )
+    if triton_importable:
+        for rel, content in (
+            ("triton/__init__.py", ""),
+            ("triton/language/__init__.py", ""),
+            ("triton/language/core.py", "_aggregate = object()\n"),
+            ("triton/language/extra/__init__.py", ""),
+            ("triton/language/extra/libdevice.py", ""),
+            ("triton/experimental/__init__.py", ""),
+            ("triton/experimental/gluon/__init__.py", ""),
+            ("triton/experimental/gluon/language.py", ""),
+        ):
+            target = fake_site / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+    check_code = (
+        "import json\n"
+        "from vllm.triton_utils import importing\n"
+        "print(json.dumps({'has_triton': importing.HAS_TRITON}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", check_code],
+        cwd="/tmp",
+        env={
+            **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": f"{shim_dir}{os.pathsep}{fake_site}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(proc.stdout) == {"has_triton": triton_importable}
+
+
+def _install_fake_dist(site, name, version, module, source=""):
+    normalized = name.replace("-", "_")
+    for old in site.glob(f"{normalized}-*.dist-info"):
+        shutil.rmtree(old)
+    info = site / f"{normalized}-{version}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
+    )
+    path = site.joinpath(*module.split(".")).with_suffix(".py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return info
+
+
+@pytest.fixture
+def numpy_probe_site(tmp_path):
+    """Run the real probe with only the synthetic site and the standard library."""
+    site = tmp_path / "site"
+    site.mkdir()
+    python = tmp_path / "probe-python"
+    python.write_text(
+        '#!/bin/bash\nset -eu\n[[ "$1" == -c && "$PWD" -ef /tmp && -z "${PYTHONPATH+x}" ]]\n'
+        f'exec env PYTHONPATH="{site}" "{sys.executable}" -BS "$@"\n'
+    )
+    python.chmod(0o755)
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("# Image constraints\n")
+
+    def ensure():
+        return post_merge._ensure_numpy_binary_compat(
+            py_exe=str(python),
+            cwd=tmp_path,
+            base_env={
+                **os.environ,
+                "PIP_CONSTRAINT": str(constraints),
+                "PYTHONPATH": ".",
+            },
+            eff_idx="https://mirror.example/simple",
+            output_json=tmp_path / "result.json",
+            timeout_sec=321,
+        )
+
+    return site, ensure
+
+
+def test_numpy_guard_batches_all_installed_floor_upgrades(
+    numpy_probe_site, tmp_path, monkeypatch
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy")
+    packages = [
+        ("scipy", "1.11.3", "1.14.1", "scipy.optimize"),
+        ("scikit-learn", "1.3.2", "1.5.0", "sklearn.metrics"),
+        ("joblib", "1.1.1", "1.2.0", "joblib"),
+        ("numba", "0.59.1", "0.60.0", "numba"),
+        ("llvmlite", "0.42.0", "0.43.0", "llvmlite.binding"),
+        ("resampy", "0.4.2", "0.4.3", "resampy"),
+        ("tifffile", "2022.10.10", "2024.5.10", "tifffile"),
+    ]
+    for name, old, _, module in packages:
+        body = (
+            'raise ValueError("numpy.dtype size changed")'
+            if name == "scikit-learn"
+            else ""
+        )
+        _install_fake_dist(site, name, old, module, body)
+
+    calls = []
+    guard_texts = []
+
+    def upgrade(cmd, *, cwd, env, timeout_sec):
+        calls.append(cmd[1:])
+        assert cwd == str(tmp_path) and timeout_sec == 321
+        assert env["PIP_CONSTRAINT"] == str(tmp_path / "constraints.txt")
+        c_idx = cmd.index("-c")
+        guard_texts.append(Path(cmd[c_idx + 1]).read_text(encoding="utf-8"))
+        for name, _, floor, module in packages:
+            _install_fake_dist(site, name, floor, module, 'print("import chatter")')
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    assert ensure() == 0
+    specs = sorted(f"{name}>={floor}" for name, _, floor, _ in packages)
+    assert len(calls) == 1
+    assert calls[0][:6] == [
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "--index-url",
+        "https://mirror.example/simple",
+    ]
+    assert calls[0][6] == "-c"
+    assert calls[0][8:] == ["--upgrade", *specs]
+    assert guard_texts == ["numpy===2.4.0\n"]
+
+
+@pytest.mark.parametrize(
+    ("np_ver", "sklearn_ver", "broken_import", "expected_rc"),
+    [
+        (None, "1.3.2", True, 0),
+        ("2.4.0", "1.5.0", False, 0),
+        ("1.26.4", "1.3.2", False, 0),
+        ("2.4.0", "1.3.2", False, 1),
+        ("2.4.0", "1.5.0", True, 1),
+        ("1.26.4", "1.3.2", True, 1),
+    ],
+)
+def test_numpy_guard_respects_installed_versions_imports_and_constraints(
+    numpy_probe_site, tmp_path, np_ver, sklearn_ver, broken_import, expected_rc
+):
+    site, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text(
+        "# Comment\n\n-r ignored.txt\n--no-index\n  Scikit_LEARN <2  # keep\n"
+    )
+    if np_ver:
+        _install_fake_dist(site, "numpy", np_ver, "numpy")
+    _install_fake_dist(
+        site,
+        "scikit-learn",
+        sklearn_ver,
+        "sklearn.metrics",
+        'raise ValueError("import failed")' if broken_import else "",
+    )
+    # The fixture's interpreter rejects any pip call.
+    assert ensure() == expected_rc
+    if expected_rc:
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "scikit-learn==" in result["error_summary"]
+
+
+@pytest.mark.parametrize("name, expected_rc", [("mystery-ext", 0), ("deep-gemm", 1)])
+def test_numpy_guard_detects_unlisted_binary_abi_failure(
+    numpy_probe_site, tmp_path, monkeypatch, name, expected_rc
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy")
+    package = name.replace("-", "_")
+    info = _install_fake_dist(
+        site,
+        name,
+        "0.1.0",
+        f"{package}.__init__",
+        'raise ValueError("numpy.dtype size changed, may indicate binary incompatibility. '
+        'Expected 96 from C header, got 88 from PyObject")',
+    )
+    native = f"{package}/_native.cpython-312-x86_64-linux-gnu.so"
+    (site / native).write_bytes(b"\x00numpy.dtype size changed\x00")
+    (info / "RECORD").write_text(f"{native},,\n")
+    calls = []
+
+    def upgrade(cmd, **kwargs):
+        calls.append(cmd[cmd.index("--upgrade") + 1 :])
+        (site / native).unlink()
+        _install_fake_dist(site, name, "0.2.0", f"{package}.__init__")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    assert ensure() == expected_rc
+    assert calls == ([[name]] if expected_rc == 0 else [])
+    if expected_rc:
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "numpy.dtype size changed" in result["error_summary"]
+
+
+def test_numpy_guard_never_upgrades_broken_torch_interop(numpy_probe_site, tmp_path):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(
+        site,
+        "numpy",
+        "2.4.0",
+        "numpy",
+        "float32 = float\ndef zeros(n, dtype): return []",
+    )
+    _install_fake_dist(
+        site,
+        "torch",
+        "2.13.0",
+        "torch",
+        "def from_numpy(a): raise RuntimeError('no bridge')",
+    )
+    _install_fake_dist(site, "joblib", "1.1.1", "joblib")
+    assert ensure() == 1
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "fail"
+    assert "torch==2.13.0 interop" in result["error_summary"]
+
+
+def test_numpy_scanner_filters_files_and_scans_all_modules_past_16mib(
+    tmp_path, monkeypatch
+):
+    info = _install_fake_dist(tmp_path, "codec", "1.0", "codec.__init__")
+    records = [
+        "codec/bundled.libs/lib.so",
+        "codec/tests/fixture.so",
+        "codec/test/fixture.so",
+        "codec/__pycache__/fixture.so",
+        "codec/non-package/lib.so",
+        "codec/not-python.so",
+        "codec/plugin.pyd",
+        "codec/no_marker.so",
+        "codec/plugins/boundary.abi3.so",
+        *(f"codec/plugins/mod{i}.abi3.so" for i in range(10)),
+    ]
+    for record in records:
+        path = tmp_path / record
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if "no_marker" in record:
+            content = b""
+        elif record.endswith("boundary.abi3.so"):
+            # Straddle the 1 MiB chunk read boundary.
+            content = b"\x00" * (1024 * 1024 - 10) + b"numpy.core._multiarray_umath"
+        elif record.endswith("mod9.abi3.so"):
+            # Regression: markers beyond 16 MiB must still be detected.
+            content = b"\x00" * (17 * 1024 * 1024) + b"numpy.core._multiarray_umath"
+        else:
+            content = b"numpy.core.multiarray"
+        path.write_bytes(content)
+    (info / "RECORD").write_text("".join(f"{record},,\n" for record in records))
+    probed = []
+    fail_on_mod9 = False
+
+    def import_ext(mod):
+        probed.append(mod)
+        if fail_on_mod9 and mod == "codec.plugins.mod9":
+            raise ValueError("numpy.dtype size changed")
+        if mod.startswith("codec.plugins."):
+            raise ImportError("unrelated missing codec library")
+
+    monkeypatch.setattr(post_merge, "import_module", import_ext)
+    dist = importlib.metadata.PathDistribution(info)
+    assert post_merge._numpy_abi_failure(dist) == ""
+    assert set(probed) == {
+        "codec",
+        "codec.plugins",
+        "codec.plugins.boundary",
+        *(f"codec.plugins.mod{i}" for i in range(10)),
+    }
+
+    fail_on_mod9 = True
+    err = post_merge._numpy_abi_failure(dist)
+    assert "codec.plugins.mod9" in err and "numpy.dtype size changed" in err
+
+
+def test_numpy_guard_fails_closed_when_torch_interop_missing_zeros(
+    numpy_probe_site, tmp_path
+):
+    site, ensure = numpy_probe_site
+    _install_fake_dist(site, "numpy", "2.4.0", "numpy", "")
+    _install_fake_dist(site, "torch", "2.13.0", "torch", "def from_numpy(a): return a")
+    assert ensure() == 1
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "fail"
+    assert "torch==2.13.0 interop" in result["error_summary"]
+
+
+@pytest.mark.parametrize("directive", ["-c", "-r", "--constraint="])
+def test_numpy_guard_respects_nested_and_cyclic_constraints_in_both_entrypoints(
+    tmp_path, monkeypatch, directive
+):
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+
+    inner = tmp_path / "inner.txt"
+    inner.write_text("joblib < 2\n-c cycle.txt\n", encoding="utf-8")
+    cycle = tmp_path / "cycle.txt"
+    cycle.write_text("-c inner.txt\n", encoding="utf-8")
+    outer = tmp_path / "constraints.txt"
+    if directive.endswith("="):
+        outer.write_text(f"{directive}inner.txt\n", encoding="utf-8")
+    else:
+        outer.write_text(f"{directive} inner.txt\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(outer))
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("numpy\n", encoding="utf-8")
+
+    fake_site = tmp_path / "fake-site"
+    fake_site.mkdir()
+    _install_fake_dist(fake_site, "numpy", "2.4.0", "numpy", "")
+    _install_fake_dist(fake_site, "joblib", "1.1.1", "joblib", "")
+
+    pip_log = tmp_path / "pip-calls.log"
+    fake_py = tmp_path / "fake-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  printf '%s\\n' "$*" >> "{pip_log}"
+  exit 0
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exec env PYTHONPATH="{fake_site}" {sys.executable} -BS "$@"
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    deps_out = tmp_path / "deps-nested.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=deps_out,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    assert not any("--upgrade" in ln for ln in pip_log.read_text().splitlines())
+    assert "joblib==" in json.loads(deps_out.read_text())["error_summary"]
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "init"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    pip_log.unlink(missing_ok=True)
+    sdk_calls = []
+    bisect_out = tmp_path / "bisect-nested.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "run_sdk_cpu_fast_check",
+            lambda **kw: sdk_calls.append(kw["target_sha"]) or 0,
+        )
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=cand_sha,
+                verified_pin=cand_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=bisect_out,
+                python_exe=str(fake_py),
+            )
+            == 1
+        )
+    assert sdk_calls == []
+    assert not any("--upgrade" in ln for ln in pip_log.read_text().splitlines())
+    assert "joblib==" in json.loads(bisect_out.read_text())["error_summary"]
+
+
+@pytest.mark.parametrize("mutate_numpy", [False, True])
+def test_numpy_guard_pins_protected_versions_and_rejects_transitive_drift(
+    numpy_probe_site, tmp_path, monkeypatch, mutate_numpy
+):
+    site, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text("torch===2.13.0\n", encoding="utf-8")
+    _install_fake_dist(
+        site,
+        "numpy",
+        "1.26.4",
+        "numpy",
+        "float32 = float\ndef zeros(n, dtype): return []",
+    )
+    _install_fake_dist(
+        site, "torch", "2.13.0", "torch", "def from_numpy(a): return a\n"
+    )
+    _install_fake_dist(
+        site, "scipy", "1.11.3", "scipy.optimize", 'raise ValueError("broken")'
+    )
+    # Attach numpy-like numpy() method expectation cleanly.
+    (site / "torch.py").write_text(
+        "class _T:\n    def numpy(self): return []\ndef from_numpy(a): return _T()\n",
+        encoding="utf-8",
+    )
+
+    guard_contents = []
+
+    def upgrade(cmd, *, cwd, env, timeout_sec):
+        assert env["PIP_CONSTRAINT"] == str(tmp_path / "constraints.txt")
+        c_idx = cmd.index("-c")
+        guard_contents.append(Path(cmd[c_idx + 1]).read_text(encoding="utf-8"))
+        _install_fake_dist(site, "scipy", "1.17.0", "scipy.optimize", "")
+        if mutate_numpy:
+            _install_fake_dist(
+                site,
+                "numpy",
+                "2.4.6",
+                "numpy",
+                "float32 = float\ndef zeros(n, dtype): return []",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge, "_run_pip_install_with_retry", upgrade)
+    rc = ensure()
+    assert guard_contents == ["numpy===1.26.4\ntorch===2.13.0\n"]
+    if mutate_numpy:
+        assert rc == 1
+        result = json.loads((tmp_path / "result.json").read_text())
+        assert result["status"] == "fail"
+        assert "numpy: 1.26.4 -> 2.4.6" in result["error_summary"]
+    else:
+        assert rc == 0
+
+
+@pytest.mark.parametrize("reprobe", [False, True])
+@pytest.mark.parametrize(
+    "rc,ok,specs",
+    [
+        (0, None, []),  # No JSON on stdout
+        (10, None, []),
+        (0, False, []),
+        (0, True, ["joblib"]),
+        (10, False, []),
+        (10, False, ["--no-deps"]),
+        (10, False, ["FLASH_Attn.3>=1"]),
+        (10, False, ["Custom__Pkg"]),
+    ],
+)
+def test_numpy_guard_rejects_invalid_reports_and_upgrade_specs(
+    numpy_probe_site, tmp_path, monkeypatch, rc, ok, specs, reprobe
+):
+    _, ensure = numpy_probe_site
+    (tmp_path / "constraints.txt").write_text("custom-pkg===1.0\n")
+    valid = dict(
+        ok=False,
+        upgrade_specs=["joblib"],
+        protected_failures=[],
+        diagnostics=[],
+        protected_versions={"numpy": "2.4.0"},
+    )
+    replies = [(10, json.dumps(valid))] if reprobe else []
+    payload = {**valid, "ok": ok, "upgrade_specs": specs}
+    replies.append((rc, "" if ok is None else json.dumps(payload)))
+    installs = []
+
+    def run(cmd, **kwargs):
+        if "--upgrade" in cmd:
+            installs.append(cmd[cmd.index("--upgrade") + 1 :])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert kwargs["cwd"] == "/tmp" and kwargs["timeout"] == 120
+        status, stdout = replies.pop(0)
+        return subprocess.CompletedProcess(cmd, status, stdout, "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    assert ensure() == 1
+    assert installs == ([["joblib"]] if reprobe else [])
+    assert not replies
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert (result["status"], result["stage"]) == ("fail", "wheel_build")
+
+
+@pytest.mark.parametrize("timeout_at", ["probe", "upgrade", "reprobe"])
+def test_numpy_guard_timeout_is_infra_error(
+    numpy_probe_site, tmp_path, monkeypatch, timeout_at
+):
+    _, ensure = numpy_probe_site
+    phases = []
+
+    def run(cmd, **kwargs):
+        phase = "upgrade" if "--upgrade" in cmd else "reprobe" if phases else "probe"
+        phases.append(phase)
+        if phase == timeout_at:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if phase == "upgrade":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        report = dict(
+            ok=False,
+            upgrade_specs=["joblib"],
+            protected_failures=[],
+            diagnostics=[],
+            protected_versions={"numpy": "2.4.0"},
+        )
+        return subprocess.CompletedProcess(cmd, 10, json.dumps(report), "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    assert ensure() == 2
+    assert phases[-1] == timeout_at
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "infra_error"
+    assert "timed out" in result["error_summary"]
+
+
+def test_cpu_deps_and_bisect_probe_upgrade_incompatible_scipy_after_numpy2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Upgrade stale scipy via real Python metadata/import probe when NumPy 2 breaks scipy.optimize, and fail closed on probe crashes."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+    constraint_file = tmp_path / "image-constraints.txt"
+    constraint_file.write_text("torch===2.13.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(constraint_file))
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("numpy\n", encoding="utf-8")
+
+    fake_site = tmp_path / "fake-site"
+    fake_site.mkdir()
+
+    def _set_fake_packages(
+        *, numpy_ver: str | None, scipy_ver: str | None, scipy_mode: str
+    ) -> None:
+        shutil.rmtree(fake_site)
+        fake_site.mkdir()
+        if numpy_ver is not None:
+            _install_fake_dist(
+                fake_site, "numpy", numpy_ver, "numpy", "inf = float('inf')\n"
+            )
+        if scipy_ver is not None:
+            if scipy_mode == "ok":
+                body = "from numpy import inf\n"
+            elif scipy_mode == "inf_error":
+                body = "from numpy import Inf\n"
+            elif scipy_mode == "sigterm":
+                body = "import os, signal\nos.kill(os.getpid(), signal.SIGTERM)\n"
+            else:
+                body = "raise RuntimeError('post-upgrade still broken at internal.t-head.cn')\n"
+            _install_fake_dist(fake_site, "scipy", scipy_ver, "scipy.optimize", body)
+
+    pip_log = tmp_path / "pip-calls.log"
+    state_file = tmp_path / "scipy-state.txt"
+    fake_py = tmp_path / "fake-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+mode="$(cat "{state_file}")"
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  if [[ "${{PIP_CONSTRAINT:-}}" != "{constraint_file}" ]]; then
+    echo "PIP_CONSTRAINT mismatch: ${{PIP_CONSTRAINT:-unset}}" >&2
+    exit 1
+  fi
+  printf '%s\\n' "$*" >> "{pip_log}"
+  if [[ "$mode" == "broken_upgrade_infra" && "$*" == *"scipy>=1.14.1"* ]]; then
+    echo "ERROR: Could not install packages due to an OSError: Temporary failure in name resolution" >&2
+    exit 1
+  fi
+  if [[ "$*" == *"scipy>=1.14.1"* ]]; then
+    if [[ "$mode" == "broken_fixable" ]]; then
+      {sys.executable} -c "from pathlib import Path; fs=Path('{fake_site}'); (fs/'scipy'/'optimize.py').write_text('from numpy import inf\\n')"
+      mv "{fake_site}"/scipy-*.dist-info "{fake_site}/scipy-1.14.1.dist-info"
+      printf 'Metadata-Version: 2.1\\nName: scipy\\nVersion: 1.14.1\\n' > "{fake_site}/scipy-1.14.1.dist-info/METADATA"
+      printf 'upgraded' > "{state_file}"
+    elif [[ "$mode" == "reprobe_sigterm" ]]; then
+      {sys.executable} -c "from pathlib import Path; fs=Path('{fake_site}'); (fs/'scipy'/'optimize.py').write_text('import os, signal\\nos.kill(os.getpid(), signal.SIGTERM)\\n')"
+    elif [[ "$mode" == "still_broken_reprobe" ]]; then
+      cat <<'PYEOF' > "{fake_site}/scipy/optimize.py"
+raise ImportError("cannot import name 'Inf' from 'numpy' at internal.t-head.cn")
+PYEOF
+    fi
+  fi
+  exit 0
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exec env PYTHONPATH="{fake_site}" {sys.executable} -BS "$@"
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    # 1. Missing scipy -> real probe exits 0 with zero extra pip calls.
+    _set_fake_packages(numpy_ver="2.4.0", scipy_ver=None, scipy_mode="ok")
+    state_file.write_text("ok", encoding="utf-8")
+    out_ok = tmp_path / "deps-ok.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_ok,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    assert len(pip_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    # 2. Stale scipy + numpy>=2 -> real Python probe hits ImportError(Inf) rc=10, upgrades scipy with exact PIP_CONSTRAINT, reprobes -> 0
+    pip_log.unlink()
+    _set_fake_packages(numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error")
+    state_file.write_text("broken_fixable", encoding="utf-8")
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_ok,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    calls_fixed = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls_fixed) == 3
+    assert calls_fixed[-1].startswith(
+        "-m pip install -q --index-url https://mirrors.example/simple -c "
+    )
+    assert calls_fixed[-1].endswith(" --upgrade scipy>=1.14.1")
+    assert state_file.read_text(encoding="utf-8") == "upgraded"
+
+    # 3. Init git repo for run_cpu_bisect_probe: verifies exact call order + both passing & fail-closed signal paths
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-scipy-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "init"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    pip_log.unlink()
+    _set_fake_packages(numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error")
+    state_file.write_text("broken_fixable", encoding="utf-8")
+    bisect_out = tmp_path / "bisect-scipy-ok.json"
+    sdk_calls: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "run_sdk_cpu_fast_check",
+            lambda **kw: sdk_calls.append(kw["target_sha"]) or 0,
+        )
+        rc_bisect = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=bisect_out,
+            python_exe=str(fake_py),
+        )
+    assert rc_bisect == 0 and sdk_calls == [cand_sha]
+    calls_bisect = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls_bisect) == 3
+    assert "common.txt" in calls_bisect[0]
+    assert "--upgrade scipy>=1.14.1" in calls_bisect[1]
+    assert calls_bisect[2].endswith("--force-reinstall .")
+
+    # 3b. P1 regression: SIGTERM (-15) during initial probe OR reprobe MUST fail closed (rc=2, infra_error) & NEVER proceed to pip install . or SDK check
+    for crash_case in ("initial_sigterm", "reprobe_sigterm"):
+        pip_log.unlink(missing_ok=True)
+        sdk_calls.clear()
+        if crash_case == "initial_sigterm":
+            _set_fake_packages(
+                numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="sigterm"
+            )
+        else:
+            _set_fake_packages(
+                numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error"
+            )
+        state_file.write_text(crash_case, encoding="utf-8")
+
+        deps_crash_out = tmp_path / f"deps-{crash_case}.json"
+        capsys.readouterr()
+        assert (
+            post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=deps_crash_out,
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+        crash_payload = json.loads(deps_crash_out.read_text(encoding="utf-8"))
+        assert crash_payload["status"] == "infra_error"
+        assert "-15" in crash_payload["error_summary"]
+        assert "-15" in capsys.readouterr().err
+
+        if crash_case == "reprobe_sigterm":
+            _set_fake_packages(
+                numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error"
+            )
+        pip_log.unlink(missing_ok=True)
+        bisect_crash_out = tmp_path / f"bisect-{crash_case}.json"
+        capsys.readouterr()
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=cand_sha,
+                verified_pin=cand_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=bisect_crash_out,
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+        assert sdk_calls == []
+        bisect_pip_lines = pip_log.read_text(encoding="utf-8").splitlines()
+        assert not any(ln.endswith("--force-reinstall .") for ln in bisect_pip_lines)
+        assert (
+            json.loads(bisect_crash_out.read_text(encoding="utf-8"))["status"]
+            == "infra_error"
+        )
+
+    # 4a. Failed scipy upgrade classifies infra_error & emits sanitized stderr + JSON
+    _set_fake_packages(numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error")
+    state_file.write_text("broken_upgrade_infra", encoding="utf-8")
+    out_infra = tmp_path / "deps-scipy-infra.json"
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_infra,
+            python_exe=str(fake_py),
+        )
+        == 2
+    )
+    infra_err = capsys.readouterr().err
+    infra_payload = json.loads(out_infra.read_text(encoding="utf-8"))
+    assert infra_payload["status"] == "infra_error"
+    assert infra_payload["stage"] == "wheel_build"
+    assert "Temporary failure in name resolution" in infra_err
+    assert "Temporary failure in name resolution" in infra_payload["error_summary"]
+
+    # 4b. Post-upgrade probe still failing returns rc=1 & redacted diagnostics
+    _set_fake_packages(numpy_ver="2.4.0", scipy_ver="1.11.4", scipy_mode="inf_error")
+    state_file.write_text("still_broken_reprobe", encoding="utf-8")
+    out_reprobe = tmp_path / "deps-scipy-reprobe-fail.json"
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_reprobe,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    reprobe_err = capsys.readouterr().err
+    reprobe_raw = out_reprobe.read_text(encoding="utf-8")
+    reprobe_payload = json.loads(reprobe_raw)
+    assert reprobe_payload["status"] == "fail"
+    assert "t-head.cn" not in reprobe_err and "t-head.cn" not in reprobe_raw
+    assert (
+        "ImportError: cannot import name 'Inf' from 'numpy'"
+        in reprobe_payload["error_summary"]
+    )
+    post_merge.assert_zero_sensitive_leaks(reprobe_err)
+    post_merge.assert_zero_sensitive_leaks(reprobe_raw)
+
+
+def test_canary_smoke_scheduling_timeout_does_not_bisect_or_advance_cursor(
+    tmp_path: Path,
+) -> None:
+    """Pre-model failures must classify as infra_error, block bisect, and preserve the cursor."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+    assert "classify_smoke" in steps
+    classify = steps["classify_smoke"]
+    assert wf["jobs"]["ppu-probe-smoke"]["outputs"]["smoke_outcome"] == (
+        "${{ steps.classify_smoke.outputs.smoke_outcome }}"
+    )
+    assert (
+        "steps.classify_smoke.outputs.allow_bisect == 'true'"
+        in (steps["prepare-bisect"]["if"])
+    )
+
+    def _run_classify(
+        name: str,
+        *,
+        smoke_step_outcome: str,
+        job_status: str,
+        task_pods: str,
+        collect_outcome: str,
+        summary_status: str | None,
+        phase: str | None,
+    ) -> dict[str, str]:
+        art = tmp_path / name
+        art.mkdir(parents=True, exist_ok=True)
+        if summary_status is not None:
+            (art / "results").mkdir(exist_ok=True)
+            (art / "results" / "summary.json").write_text(
+                json.dumps({"status": summary_status}), encoding="utf-8"
+            )
+        if phase is not None:
+            (art / "recipe-phase.txt").write_text(phase + "\n", encoding="utf-8")
+        out = tmp_path / f"{name}.out"
+        res = subprocess.run(
+            ["bash", "-eu", "-c", classify["run"]],
+            env={
+                **os.environ,
+                "PPU_CI_SOURCE_DIR": str(REPO_ROOT),
+                "GITHUB_OUTPUT": str(out),
+                "RUNTIME_OUTCOME": "success",
+                "TRUSTED_OUTCOME": "success",
+                "IMAGE_OUTCOME": "success",
+                "SMOKE_STEP_OUTCOME": smoke_step_outcome,
+                "SMOKE_JOB_STATUS": job_status,
+                "SMOKE_TASK_PODS": task_pods,
+                "COLLECT_OUTCOME": collect_outcome,
+                "ARTIFACT_DIR": str(art),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _ = res
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+    for job_status, task_pods, phase in (
+        ("timeout", "", None),
+        ("failed", "ppu-job-worker-0", "platform_check"),
+    ):
+        infra_out = _run_classify(
+            phase or "sched_timeout",
+            smoke_step_outcome="failure",
+            job_status=job_status,
+            task_pods=task_pods,
+            collect_outcome="success",
+            summary_status=None,
+            phase=phase,
+        )
+        assert infra_out["smoke_outcome"] == "infra_error"
+        assert infra_out["allow_bisect"] == "false"
+
+        resolved = post_merge.evaluate_workflow_outcome(
+            selected_gear="probe",
+            target_sha=_sha(901),
+            run_cpu=True,
+            run_ppu=True,
+            ppu_skip_reason="none",
+            route_result="success",
+            build_result="success",
+            cpu_result="success",
+            ppu_job_result="failure",
+            ppu_smoke_result=infra_out["smoke_outcome"],
+            ppu_cleanup_result="success",
+        )
+        assert resolved["status"] == "infra_error"
+        assert resolved["ppu_status"] == "infra_error"
+        cursor = post_merge.advance_cursor(
+            None,
+            verified_pin=VERIFIED_PIN,
+            selected_gear="probe",
+            target_sha=_sha(901),
+            status=resolved["status"],
+            cpu_status=resolved["cpu_status"],
+            ppu_status=resolved["ppu_status"],
+        )
+        assert cursor["last_ppu_tested_sha"] == VERIFIED_PIN
+
+    # A failing summary or a later recipe phase is still evidence for bisect.
+    for summary_status, phase in (
+        ("fail", None),
+        (None, "recipe_validation"),
+        (None, "recipe_execution"),
+    ):
+        fail_out = _run_classify(
+            phase or "failed_summary",
+            smoke_step_outcome="failure",
+            job_status="failed",
+            task_pods="ppu-job-worker-0",
+            collect_outcome="success",
+            summary_status=summary_status,
+            phase=phase,
+        )
+        assert fail_out["smoke_outcome"] == "failure"
+        assert fail_out["allow_bisect"] == "true"
+
+
+def test_canary_cleanup_rejects_unconfirmed_pod_removal_and_cleans_partial_runtime(
+    tmp_path: Path,
+) -> None:
+    """cleanup must fail if pod removal was unconfirmed and still remove partial runtime dirs."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+
+    # 1. Unconfirmed cluster-run pod cleanup in cleanup.log causes cleanup exit 1
+    (tmp_path / "unconfirmed").mkdir()
+    paths, env = _canary_runtime(tmp_path / "unconfirmed", steps, run_id="200")
+    smoke_job = "ppu-vllm-project-200-2-probe-smoke-abc123"
+    (Path(paths["log_dir"]) / smoke_job).mkdir(parents=True)
+    (Path(paths["log_dir"]) / smoke_job / "cleanup.log").write_text(
+        f"Cleanup ended without confirmed cluster resource removal: {smoke_job}\n",
+        encoding="utf-8",
+    )
+    env.update(
+        {
+            "RUNTIME_OUTCOME": "success",
+            "SMOKE_OUTCOME": "failure",
+            "SMOKE_JOB_NAME": smoke_job,
+            "BISECT_OUTCOME": "skipped",
+            "BISECT_JOB_NAME": "",
+        }
+    )
+    rc_unconfirmed = subprocess.run(
+        ["bash", "-eu", "-c", steps["cleanup"]["run"]], env=env
+    ).returncode
+    assert rc_unconfirmed != 0
+    # Temp dirs are still deleted even when pod cleanup confirmation fails
+    assert list(Path(env["RUNNER_TEMP"]).iterdir()) == []
+
+    # 2. Mid-step runtime allocation failure: partially created dirs are still removed
+    partial_ws = tmp_path / "partial" / "workspace"
+    partial_tmp = tmp_path / "partial" / "runner-temp"
+    partial_ws.mkdir(parents=True)
+    partial_tmp.mkdir(parents=True)
+    partial_out = tmp_path / "partial" / "out"
+    partial_bin = tmp_path / "partial" / "bin"
+    partial_bin.mkdir(parents=True)
+    count_file = tmp_path / "partial" / "mktemp-count"
+    count_file.write_text("0", encoding="utf-8")
+    (partial_bin / "mktemp").write_text(
+        "#!/usr/bin/env bash\n"
+        'n=$(cat "$MKTEMP_COUNT")\n'
+        "n=$((n + 1))\n"
+        'printf "%s" "$n" > "$MKTEMP_COUNT"\n'
+        'if [ "$n" -ge 2 ]; then exit 1; fi\n'
+        'exec /usr/bin/mktemp "$@"\n',
+        encoding="utf-8",
+    )
+    (partial_bin / "mktemp").chmod(0o755)
+    partial_env = {
+        **os.environ,
+        "PATH": f"{partial_bin}:{os.environ['PATH']}",
+        "MKTEMP_COUNT": str(count_file),
+        "GITHUB_RUN_ID": "300",
+        "GITHUB_RUN_ATTEMPT": "4",
+        "GITHUB_OUTPUT": str(partial_out),
+        "RUNNER_TEMP": str(partial_tmp),
+        "GITHUB_WORKSPACE": str(partial_ws),
+        "RUNTIME_OUTCOME": "failure",
+        "SMOKE_OUTCOME": "skipped",
+        "SMOKE_JOB_NAME": "",
+        "BISECT_OUTCOME": "skipped",
+        "BISECT_JOB_NAME": "",
+    }
+    rt_proc = subprocess.run(
+        ["bash", "-eu", "-c", steps["runtime"]["run"]],
+        env=partial_env,
+        capture_output=True,
+        text=True,
+    )
+    assert rt_proc.returncode != 0
+    # At least one log dir was created before the 3rd allocation failed
+    assert len(list(partial_tmp.iterdir())) >= 1
+    for k in (
+        "WHEELS_DIR",
+        "ARTIFACT_DIR",
+        "BISECT_DIR",
+        "LOG_DIR",
+        "BISECT_LOG_DIR",
+        "SOURCE_REL",
+        "TRUSTED_REL",
+        "WHEELS_REL",
+        "UPSTREAM_REL",
+        "CURSOR_REL",
+    ):
+        partial_env[k] = ""
+    cl_proc = subprocess.run(
+        ["bash", "-eu", "-c", steps["cleanup"]["run"]],
+        env=partial_env,
+        capture_output=True,
+        text=True,
+    )
+    assert cl_proc.returncode == 0, cl_proc.stderr
+    assert list(partial_tmp.iterdir()) == []
+    assert list(partial_ws.iterdir()) == []
+
+
+def test_canary_prepare_bisect_materializes_history_beyond_shallow_boundary(
+    tmp_path: Path,
+) -> None:
+    """prepare-bisect + pod entrypoint must resolve control commits >250 commits behind target."""
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = {s.get("id"): s for s in wf["jobs"]["ppu-probe-smoke"]["steps"]}
+    prep_run = steps["prepare-bisect"]["run"]
+    assert "resolve_verified_bisect_control" in prep_run
+
+    # Build a 260-commit upstream git repo so depth=250 does NOT reach commit #0
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    origin = tmp_path / "origin"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)
+    shas = []
+    for i in range(260):
+        (origin / "f.txt").write_text(f"step {i}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(origin), "add", "f.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(origin), "commit", "-qm", f"c{i}"],
+            check=True,
+            env=git_env,
+        )
+        shas.append(
+            subprocess.check_output(
+                ["git", "-C", str(origin), "rev-parse", "HEAD"], text=True
+            ).strip()
+        )
+    control_sha, target_sha = shas[0], shas[-1]
+
+    upstream_dir = tmp_path / "upstream"
+    bisect_dir = tmp_path / "bisect"
+    cursor_dir = tmp_path / "cursor"
+    bisect_dir.mkdir()
+    prep_cmd = prep_run.replace("https://github.com/vllm-project/vllm.git", str(origin))
+    out = tmp_path / "prep.out"
+    res = subprocess.run(
+        ["bash", "-eu", "-c", prep_cmd],
+        env={
+            **os.environ,
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GITHUB_OUTPUT": str(out),
+            "SOURCE_DIR": str(REPO_ROOT),
+            "TARGET_SHA": target_sha,
+            "CONTROL_SHA": control_sha,
+            "FALLBACK_GREEN_SHAS": "",
+            "UPSTREAM_DIR": str(upstream_dir),
+            "BISECT_DIR": str(bisect_dir),
+            "CURSOR_DIR": str(cursor_dir),
+            "CURSOR_REL": ".ppu-probe-cursor-1-1",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    # Simulate cluster-run stage-source.sh stripping .git/config
+    (upstream_dir / ".git" / "config").unlink(missing_ok=True)
+    resolved_ctrl, rng = post_merge.resolve_verified_bisect_control(
+        upstream_dir, primary_green=control_sha, red_sha=target_sha
+    )
+    assert resolved_ctrl == control_sha
+    assert rng is not None and len(rng) == 259

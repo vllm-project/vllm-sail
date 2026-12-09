@@ -91,7 +91,11 @@ def context(modules, resident, source_root=None, copied=True, functional=False):
         ),
         "tl": NS(float32="f32", float16="f16", bfloat16="bf16"),
         "functools": functools,
-        "current_platform": NS(is_ppu=lambda: True, is_rocm=lambda: False),
+        "current_platform": NS(
+            is_ppu=lambda: True,
+            is_rocm=lambda: False,
+            is_integrated_gpu=lambda _: False,
+        ),
         "kInt8StaticTensorSym": "static_int8",
         "try_get_optimal_moe_config": lambda *a, **kw: config,
         "_get_config_quant_dtype": lambda **kw: None,
@@ -183,7 +187,7 @@ def check_assignment(ctx, resident, actual, sorted_index):
         assert all(call[0][sorted_index] is ctx.aligned[0] for call in ctx.calls)
 
 
-def check_apply(modules, resident, router, source_root=None, copied=True):
+def check_apply(modules, resident, router, source_root=None, copied=True, defer=False):
     ctx = context(modules, resident, source_root, copied)
 
     def route(value):
@@ -213,6 +217,7 @@ def check_apply(modules, resident, router, source_root=None, copied=True):
         _lora_context=None,
         # This fixture exercises legacy host assignment, with no tail consumer.
         _uses_post_gemm2_hook=lambda tokens: False,
+        defer_finalize=defer,
         moe_problem_size=lambda *a: (32, 2, 8, 4, 2),
         adjust_N_for_activation=lambda n, a: n // 2,
         activation_config=NS(clamp_limit=None),
@@ -230,7 +235,8 @@ def check_apply(modules, resident, router, source_root=None, copied=True):
     path, name = (
         (PATCH, "apply") if copied else (source_root / EXPERTS, "TritonExperts.apply")
     )
-    function(path, name, ctx.namespace)(
+    ctx.namespace["route_major_moe_output"] = lambda *args: args
+    result = function(path, name, ctx.namespace)(
         layer,
         ctx.output,
         ctx.hidden,
@@ -250,6 +256,14 @@ def check_apply(modules, resident, router, source_root=None, copied=True):
     )
     check_assignment(ctx, resident, source_root is not None, 6)
     assert len(ctx.calls) == 2
+    if defer:
+        cache, weights, ids, expert_map = result
+        assert cache.shape == (2, 2, 4)
+        assert weights is ctx.weights and ids is ctx.ids and expert_map is None
+        assert ctx.calls[1][0][9] is False
+        assert [event[0] for event in ctx.events] == ["activation"]
+        return
+    assert result is None
     assert ctx.calls[0][0][9] is False and ctx.calls[1][0][9] is router
     assert [event[0] for event in ctx.events] == ["activation", "route", "finalize"]
     assert ctx.events[1] == ("route", router)
@@ -260,6 +274,10 @@ def check_apply(modules, resident, router, source_root=None, copied=True):
         assert ctx.calls[0][0][11] is ctx.config["UP"]
         assert ctx.calls[1][0][11] is ctx.config["DOWN"]
         assert all(call[1]["use_valu"] is True for call in ctx.calls)
+
+
+def test_deferred_finalize_returns_unweighted_expert_rows(modules):
+    check_apply(modules, resident=None, router=False, defer=True)
 
 
 @pytest.mark.parametrize("quantize", [False, True])
@@ -303,7 +321,11 @@ def test_empty_expert_batch_does_not_prepare_or_launch(
     experts.TritonExperts = type("TritonExperts", (), {"apply": unexpected})
     modules(
         "vllm.platforms",
-        current_platform=NS(is_ppu=lambda: True, is_rocm=lambda: False),
+        current_platform=NS(
+            is_ppu=lambda: True,
+            is_rocm=lambda: False,
+            is_integrated_gpu=lambda _: False,
+        ),
     )
     registry = patch_utils_module.PATCH_REGISTRY
     before = len(registry)

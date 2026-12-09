@@ -9,6 +9,13 @@ on:
         required: false
         default: glm-5.3,deepseek-v4-flash
         type: string
+      hardware:
+        description: Hardware target
+        type: choice
+        options:
+          - zhenwu_m890
+          - zhenwu_810e
+        default: zhenwu_m890
 
 permissions:
   contents: read
@@ -20,9 +27,6 @@ jobs:
     name: Build PPU wheels
     if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
     uses: ./.github/workflows/_ppu-build.yaml
-    secrets:
-      ci_registry_username: ${{ secrets.RELEASE_USERNAME }}
-      ci_registry_token: ${{ secrets.RELEASE_TOKEN }}
     with:
       pr_head_sha: ${{ github.sha }}
 
@@ -42,3 +46,4 @@ jobs:
       wheel_source_sha: ${{ github.sha }}
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
+      hardware: ${{ inputs.hardware }}

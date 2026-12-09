@@ -68,15 +68,19 @@ _STRAY_SCAN_PRUNE_DIRS = frozenset(
         "venv",
     }
 )
-POLICY_TIERS = frozenset({"fast_sanity", "model_sanity", "nightly", "release"})
+POLICY_TIERS = frozenset(
+    {"fast_sanity", "model_sanity", "light_perf", "nightly", "release"}
+)
 SUPPORTED_HARDWARE = frozenset({"zhenwu_m890", "zhenwu_810e"})
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 _M890_PRECISION_RE = re.compile(
     r"^(?:(?:mx)?fp4(?:_fp8)?|fp8(?:_[a-z0-9]+)?|w4a4_mxfp4|w8a8_fp8)$"
 )
-_810E_PRECISION_RE = re.compile(r"^(?:int8|w[48]a8_int8(?:_[a-z0-9]+)?)$")
+_810E_PRECISION_RE = re.compile(r"^(?:int8|(?:w[48]a8_int8|w4a16)(?:_[a-z0-9]+)?)$")
+_MULTI_NODE_KINDS = frozenset({"multi_node", "multi_node_ep"})
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--data-parallel-address",
@@ -98,6 +102,7 @@ ALLOWED_ENV_PREFIXES = (
     "TORCH_",
     "OMP_",
     "DG_",
+    "DEEPEP_",
     "HGGC_",
     "MC_",
     "MOONCAKE_",
@@ -121,7 +126,7 @@ FORBIDDEN_RECIPE_ENV = frozenset(
         "VLLM_USE_RUST_FRONTEND",
     }
 )
-EXTERNAL_ENV_PREFIXES = ("DG_", "HGGC_")
+EXTERNAL_ENV_PREFIXES = ("DG_", "DEEPEP_", "HGGC_")
 EXTERNAL_ENV_EXACT = frozenset({"SGLANG_NSA_DUAL_STREAM"})
 JSON_FLAGS = frozenset(
     {
@@ -129,6 +134,7 @@ JSON_FLAGS = frozenset(
         "--compilation-config",
         "--engram-config",
         "--hf-overrides",
+        "--kernel-config",
         "--kv-transfer-config",
         "--limit-mm-per-prompt",
         "--override-generation-config",
@@ -188,6 +194,11 @@ ALLOWED_PRESET_SLOTS = frozenset(
     }
 )
 LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
+_PRESET_SETTINGS = frozenset(
+    {"topology", "tp", "select", "args", "env", "remove_args", "json_args"}
+)
+ASSET_PLACEHOLDERS = frozenset({"draft_model"})
+DRAFT_MODEL_PLACEHOLDER = "{draft_model}"
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -447,7 +458,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential",
         re.compile(
-            r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_|AKIA[0-9A-Z]{8,}|QODER_PAT\b"
         ),
     ),
     (
@@ -486,6 +497,8 @@ def _check_keys(
         raise ValidationError(
             f"{context}: expected mapping, got {type(mapping).__name__}"
         )
+    if any(not isinstance(key, str) for key in mapping):
+        raise ValidationError(f"{context}: mapping keys must be strings")
     unknown = sorted(set(mapping) - set(allowed))
     if unknown:
         raise ValidationError(f"{context}: unknown key(s): {', '.join(unknown)}")
@@ -1322,6 +1335,7 @@ def _validate_hardware_precision(
     hardware: str,
     precision: Any,
     context: str,
+    explicit_hardware: str | None = None,
 ) -> None:
     if hardware not in SUPPORTED_HARDWARE:
         raise ValidationError(
@@ -1338,10 +1352,14 @@ def _validate_hardware_precision(
                 f"precision variants, got {prec!r}"
             )
     elif hardware == "zhenwu_810e":
-        if not _810E_PRECISION_RE.fullmatch(prec):
+        explicit_mxfp4 = explicit_hardware == hardware and prec in {
+            "mxfp4",
+            "mxfp4_fp8",
+        }
+        if not _810E_PRECISION_RE.fullmatch(prec) and not explicit_mxfp4:
             raise ValidationError(
                 f"{context}: hardware 'zhenwu_810e' only allows bf16 or int8 precision "
-                f"variants (e.g. w8a8_int8, w4a8_int8), got {prec!r}"
+                f"variants, w4a16 variants, or explicitly bound mxfp4/mxfp4_fp8, got {prec!r}"
             )
 
 
@@ -1392,7 +1410,10 @@ def _validate_topology_block(
         context=context,
     )
     kind = checked["kind"]
-    if kind not in {"single_node", "multi_node_ep", "pd_disagg"}:
+    if (
+        not isinstance(kind, str)
+        or kind not in {"single_node", "pd_disagg"} | _MULTI_NODE_KINDS
+    ):
         raise ValidationError(f"{context}.kind invalid: {kind!r}")
     nodes = checked["nodes"]
     devices = checked["devices_per_node"]
@@ -1404,9 +1425,9 @@ def _validate_topology_block(
         raise ValidationError(
             f"{context}: single_node topology requires nodes=1, got {nodes}"
         )
-    if kind == "multi_node_ep" and nodes < 2:
+    if kind in _MULTI_NODE_KINDS and nodes < 2:
         raise ValidationError(
-            f"{context}: multi_node_ep topology requires nodes >= 2, got {nodes}"
+            f"{context}: {kind} topology requires nodes >= 2, got {nodes}"
         )
     if "role" in checked:
         if kind != "pd_disagg":
@@ -1728,16 +1749,16 @@ def _validate_topology_flag_and_placeholder_wiring(
                 f"{context}: single_node topology must not set --kv-transfer-config; "
                 f"declare paired pd_disagg presets instead"
             )
-    elif topo_kind == "multi_node_ep":
+    elif topo_kind in _MULTI_NODE_KINDS:
         if "--kv-transfer-config" in flag_names:
             raise ValidationError(
-                f"{context}: multi_node_ep topology must not set --kv-transfer-config; "
+                f"{context}: {topo_kind} topology must not set --kv-transfer-config; "
                 f"use paired pd_disagg presets instead"
             )
         bad_pd_ph = sorted(placeholders & _PD_DISAGG_PLACEHOLDERS)
         if bad_pd_ph:
             raise ValidationError(
-                f"{context}: multi_node_ep topology must not contain pd_disagg placeholder(s): "
+                f"{context}: {topo_kind} topology must not contain pd_disagg placeholder(s): "
                 f"{', '.join(bad_pd_ph)}"
             )
     elif topo_kind == "pd_disagg" and topo_nodes == 1:
@@ -1797,9 +1818,7 @@ def _validate_topology_flag_and_placeholder_wiring(
             )
 
     if topo_nodes > 1:
-        topo_label = (
-            "multi-node pd_disagg" if topo_kind == "pd_disagg" else "multi_node_ep"
-        )
+        topo_label = "multi-node pd_disagg" if topo_kind == "pd_disagg" else topo_kind
         missing = sorted(MULTI_NODE_REQUIRED_PLACEHOLDERS - placeholders)
         if missing:
             raise ValidationError(
@@ -3282,6 +3301,19 @@ def _validate_resolved_topology_and_placeholders(
 ) -> tuple[list[str], dict[str, str]]:
     """Validate topology/placeholder invariants and return dummy-substituted flags/env."""
     flags = list(resolved["flags"])
+    # An asset map can supply a local draft path just like the main checkpoint.
+    # Validate the authored public reference and keep the mapped path in argv.
+    if draft_hf_model_id := resolved.get("draft_hf_model_id"):
+        draft_entries = _parse_flag_entries(flags)
+        spec = _flag_value(draft_entries, "--speculative-config")
+        if spec and json.loads(spec).get("model") == resolved.get(
+            "resolved_draft_model"
+        ):
+            flags = _render_entries(
+                _merge_json_flag(
+                    draft_entries, "--speculative-config", {"model": draft_hf_model_id}
+                )
+            )
     server_env = dict(resolved["server_env"])
     topo = resolved["topology"]
     topo_kind = topo["kind"]
@@ -3337,12 +3369,12 @@ def _validate_resolved_topology_and_placeholders(
             f"vLLM world size ({ppu_count})"
         )
 
+    if topo_kind in _MULTI_NODE_KINDS and ppu_count != topo_capacity:
+        raise ValidationError(
+            f"{context}: {topo_kind} parallelism ({ppu_count}) must match "
+            f"declared topology capacity ({topo_nodes}x{topo['devices_per_node']}={topo_capacity})"
+        )
     if topo_kind == "multi_node_ep":
-        if ppu_count != topo_capacity:
-            raise ValidationError(
-                f"{context}: multi_node_ep parallelism ({ppu_count}) must match "
-                f"declared topology capacity ({topo_nodes}x{topo['devices_per_node']}={topo_capacity})"
-            )
         ep_enabled = _effective_bool_flag(
             entries,
             "--enable-expert-parallel",
@@ -3718,10 +3750,21 @@ def _resolve_recipe_from_doc(
         hardware=eff_hardware,
         precision=var_blk["precision"],
         context=f"{recipe_label}.variants.{eff_variant}",
+        explicit_hardware=var_blk.get("hardware"),
     )
+
+    if tier == "light_perf":
+        eff_cache = "disabled"
+        eff_dummy = True
+        eff_layers = None
 
     ordered: list[tuple[str, str | None, bool]] = []
     server_env: dict[str, str] = {}
+    preset_layers = (
+        preset_blk,
+        preset_blk.get("hardware_overrides", {}).get(eff_hardware, {}),
+        preset_blk.get("variant_overrides", {}).get(eff_variant, {}),
+    )
 
     # 1. base_args / base_env
     model_blk = recipe["model"]
@@ -3738,10 +3781,11 @@ def _resolve_recipe_from_doc(
     server_env.update(hw_blk.get("extra_env", {}))
 
     # 4. enabled features (ppu.default_features overridden by preset.select.features)
-    enabled_features = {name: True for name in ppu_blk.get("default_features", [])}
-    select_features = preset_blk.get("select", {}).get("features", {})
-    for feat_name, flag_on in select_features.items():
-        enabled_features[feat_name] = bool(flag_on)
+    enabled_features: dict[str, bool | str] = dict.fromkeys(
+        ppu_blk.get("default_features", []), True
+    )
+    for layer in preset_layers:
+        enabled_features.update(layer.get("select", {}).get("features", {}))
 
     features_blk = recipe.get("features", {})
     active_features: list[str] = []
@@ -3753,30 +3797,38 @@ def _resolve_recipe_from_doc(
         active_features.append(feat_name)
         feat = features_blk[feat_name]
         if "modes" in feat:
-            mode_name = feat.get("default_mode") or next(iter(feat["modes"]))
-            mode_cfg = feat["modes"][mode_name]
-            ordered = _apply_flag_entries(ordered, list(mode_cfg.get("args", [])))
-            server_env.update(mode_cfg.get("env", {}))
-        else:
-            ordered = _apply_flag_entries(ordered, list(feat.get("args", [])))
-            server_env.update(feat.get("env", {}))
-
-    # 5. presets.<slot>
-    if preset_blk:
-        if preset_blk.get("remove_args"):
-            ordered = _remove_flag_entries(ordered, list(preset_blk["remove_args"]))
-        if preset_blk.get("tp") is not None:
-            ordered = _apply_flag_entries(
-                ordered, ["--tensor-parallel-size", str(preset_blk["tp"])]
+            mode_name = (
+                is_enabled
+                if isinstance(is_enabled, str)
+                else feat.get("default_mode") or next(iter(feat["modes"]))
             )
-        for json_flag, json_patch in preset_blk.get("json_args", {}).items():
-            ordered = _merge_json_flag(ordered, json_flag, json_patch)
-        ordered = _apply_flag_entries(ordered, list(preset_blk.get("args", [])))
-        server_env.update(preset_blk.get("env", {}))
+            feat = feat["modes"][mode_name]
+        ordered = _apply_flag_entries(ordered, list(feat.get("args", [])))
+        server_env.update(feat.get("env", {}))
 
-    eff_topology = copy.deepcopy(
-        preset_blk.get("topology") or var_blk.get("topology") or ppu_blk["topology"]
-    )
+    # 5. preset, then its matching hardware and variant overrides
+    topology = var_blk.get("topology") or ppu_blk["topology"]
+    for layer in preset_layers:
+        if layer.get("remove_args"):
+            ordered = _remove_flag_entries(ordered, list(layer["remove_args"]))
+        if layer.get("tp") is not None:
+            ordered = _apply_flag_entries(
+                ordered, ["--tensor-parallel-size", str(layer["tp"])]
+            )
+        for json_flag, json_patch in layer.get("json_args", {}).items():
+            ordered = _merge_json_flag(ordered, json_flag, json_patch)
+        ordered = _apply_flag_entries(ordered, list(layer.get("args", [])))
+        server_env.update(layer.get("env", {}))
+        topology = layer.get("topology", topology)
+
+    eff_topology = copy.deepcopy(topology)
+    if (
+        eff_preset in {"pd_prefill", "pd_decode"}
+        and eff_topology["kind"] != "pd_disagg"
+    ):
+        raise ValidationError(
+            f"{recipe_label}.presets.{eff_preset}: requires topology.kind='pd_disagg'"
+        )
     if eff_topology["kind"] == "pd_disagg" and "role" not in eff_topology:
         if eff_preset == "pd_prefill":
             eff_topology["role"] = "prefill"
@@ -3797,6 +3849,19 @@ def _resolve_recipe_from_doc(
     asset_name = eff_assets["model"]
     hf_model_id = eff_identity["hf_model_id"]
     resolved_model = assets_map.get(asset_name, hf_model_id)
+    resolved_draft_model = None
+    draft_hf_model_id = None
+    speculative = _flag_value(ordered, "--speculative-config")
+    if speculative and json.loads(speculative).get("model") == DRAFT_MODEL_PLACEHOLDER:
+        draft_asset = eff_assets.get("draft_model")
+        draft_hf_model_id = var_blk.get(
+            "draft_hf_model_id", ppu_blk.get("draft_hf_model_id")
+        )
+        if not draft_asset or not draft_hf_model_id:
+            raise ValidationError(
+                f"{recipe_label}: {{draft_model}} requires assets.draft_model and draft_hf_model_id"
+            )
+        resolved_draft_model = assets_map.get(draft_asset, draft_hf_model_id)
     effective_served_name = served_model_name or eff_identity["served_name"]
     golden_model_key = eff_identity["golden_model_key"]
 
@@ -3825,6 +3890,14 @@ def _resolve_recipe_from_doc(
             build_layer_hf_overrides(eff_layers, eff_model_dir),
         )
 
+    digest_flags = ordered
+    if resolved_draft_model is not None:
+        digest_flags = _merge_json_flag(
+            ordered, "--speculative-config", {"model": draft_hf_model_id}
+        )
+        ordered = _merge_json_flag(
+            ordered, "--speculative-config", {"model": resolved_draft_model}
+        )
     flags_only = _render_entries(ordered)
     argv = [
         "vllm",
@@ -3841,7 +3914,7 @@ def _resolve_recipe_from_doc(
 
     resolved_ctx = f"{recipe_label}:{eff_variant}:{eff_preset or 'baseline'}"
     _validate_topology_flag_and_placeholder_wiring(
-        flags_only,
+        _render_entries(digest_flags),
         server_env,
         topo_kind=str(eff_topology["kind"]),
         topo_nodes=int(eff_topology["nodes"]),
@@ -3866,6 +3939,10 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
+    if tier == "light_perf" and (
+        dp_val != 1 or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
+    ):
+        raise ValidationError("The light_perf prefill policy requires a TP recipe")
 
     runtime_env: dict[str, str] = {}
     if needs_dev_mode:
@@ -3882,7 +3959,7 @@ def _resolve_recipe_from_doc(
         "cache": eff_cache,
         "dummy_weights": eff_dummy,
         "layer_override": eff_layers,
-        "flags": _canonical_flags(ordered),
+        "flags": _canonical_flags(digest_flags),
         "server_env": dict(sorted(server_env.items())),
     }
     config_digest = hashlib.sha256(
@@ -3919,6 +3996,9 @@ def _resolve_recipe_from_doc(
         "layer_override": eff_layers,
         "dummy_weights": eff_dummy,
     }
+    if resolved_draft_model is not None:
+        result["resolved_draft_model"] = resolved_draft_model
+        result["draft_hf_model_id"] = draft_hf_model_id
     _validate_resolved_topology_and_placeholders(
         result, context=resolved_ctx, base_env=base_env
     )
@@ -3959,6 +4039,7 @@ def resolve_recipe(
     recipe_path: Path,
     *,
     policy_path: Path | None = None,
+    base_dir: Path | None = None,
     tier: str | None = None,
     variant: str | None = None,
     hardware: str | None = None,
@@ -3982,7 +4063,11 @@ def resolve_recipe(
     policy: dict[str, Any] | None = None
     if policy_path is not None:
         policy = _load_yaml(policy_path)
-        validate_policy_structure(policy, context=str(policy_path), base_dir=REPO_ROOT)
+        validate_policy_structure(
+            policy,
+            context=str(policy_path),
+            base_dir=base_dir if base_dir is not None else REPO_ROOT,
+        )
 
     return _resolve_recipe_from_doc(
         recipe,
@@ -4155,14 +4240,7 @@ def _validate_flag_list(
                 raise ValidationError(
                     f"{context}: JSON flag {flag} must decode to a JSON object"
                 )
-            unknown_ph = sorted(
-                _find_placeholders_in_obj(parsed) - set(TOPOLOGY_PLACEHOLDERS)
-            )
-            if unknown_ph:
-                raise ValidationError(
-                    f"{context}: JSON flag {flag} has unknown placeholder(s): "
-                    f"{', '.join(unknown_ph)}"
-                )
+            _validate_json_placeholders(flag, parsed, context=context)
         elif val is not None:
             unknown_ph = sorted(
                 set(_PLACEHOLDER_RE.findall(val)) - set(TOPOLOGY_PLACEHOLDERS)
@@ -4172,6 +4250,18 @@ def _validate_flag_list(
                     f"{context}: flag {flag} has unknown placeholder(s): "
                     f"{', '.join(unknown_ph)}"
                 )
+
+
+def _validate_json_placeholders(
+    flag: str, value: Mapping[str, Any], *, context: str
+) -> None:
+    if flag == "--speculative-config" and value.get("model") == DRAFT_MODEL_PLACEHOLDER:
+        value = {key: item for key, item in value.items() if key != "model"}
+    unknown = sorted(_find_placeholders_in_obj(value) - TOPOLOGY_PLACEHOLDERS.keys())
+    if unknown:
+        raise ValidationError(
+            f"{context}: JSON flag {flag} has unknown placeholder(s): {', '.join(unknown)}"
+        )
 
 
 _HUMAN_READABLE_INT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgGtT])$")
@@ -4266,7 +4356,7 @@ def _canonical_flag_value(flag: str, val: str | None) -> str | None:
 def _canonical_serving_signature(
     resolved: Mapping[str, Any],
 ) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]]:
-    """Normalize resolved flags and server_env for semantic no-op comparison."""
+    """Normalize resolved flags and server environment for no-op comparison."""
     parsed_flags: dict[str, str | None] = {
         flag: _canonical_flag_value(flag, val)
         for flag, val, _ in _parse_flag_entries(list(resolved["flags"]))
@@ -4318,6 +4408,77 @@ def _validate_non_noop_long_context_presets(
             )
 
 
+def _validate_preset_settings(
+    settings: Mapping[str, Any],
+    *,
+    preset: str,
+    features: Mapping[str, Any],
+    external_env: set[str],
+    context: str,
+) -> None:
+    if "topology" in settings:
+        pd_roles = {"pd_prefill": "prefill", "pd_decode": "decode"}
+        topo = _validate_topology_block(
+            settings["topology"],
+            context=f"{context}.topology",
+            allow_role=True,
+            expected_role=pd_roles.get(preset),
+        )
+        if preset in pd_roles and topo["kind"] != "pd_disagg":
+            raise ValidationError(f"{context}.topology.kind must be 'pd_disagg'")
+        if topo["kind"] == "pd_disagg" and preset not in pd_roles:
+            raise ValidationError(
+                f"{context}: pd_disagg topology must use paired 'pd_prefill' and "
+                "'pd_decode' preset slots"
+            )
+    if "tp" in settings and (type(settings["tp"]) is not int or settings["tp"] <= 0):
+        raise ValidationError(f"{context}.tp must be positive int")
+    if "select" in settings:
+        select = _check_keys(
+            settings["select"], allowed={"features"}, context=f"{context}.select"
+        )
+        selections = _check_keys(
+            select.get("features", {}),
+            allowed=set(features),
+            context=f"{context}.select.features",
+        )
+        for name, selection in selections.items():
+            if isinstance(selection, bool):
+                continue
+            if (
+                not isinstance(selection, str)
+                or not selection
+                or selection not in features[name].get("modes", {})
+            ):
+                raise ValidationError(
+                    f"{context}.select.features.{name} must be a boolean or select a known mode"
+                )
+    _check_str_list(settings.get("remove_args", []), context=f"{context}.remove_args")
+    json_args = _check_keys(
+        settings.get("json_args", {}),
+        allowed=JSON_FLAGS,
+        context=f"{context}.json_args",
+    )
+    for flag, value in json_args.items():
+        if not isinstance(value, dict):
+            raise ValidationError(f"{context}.json_args.{flag} invalid")
+        _validate_json_placeholders(flag, value, context=f"{context}.json_args.{flag}")
+    _validate_flag_list(settings.get("args", []), context=f"{context}.args")
+    _validate_env_block(
+        settings.get("env", {}), external_env=external_env, context=f"{context}.env"
+    )
+
+
+def _validate_draft_asset(
+    assets: Mapping[str, str], repo_id: Any, *, context: str
+) -> None:
+    if "draft_model" in assets:
+        if not assets["draft_model"].strip() or repo_id is None:
+            raise ValidationError(
+                f"{context}: assets.draft_model requires a non-empty asset key and draft_hf_model_id"
+            )
+
+
 def validate_serving_recipe_structure(
     recipe: dict[str, Any],
     *,
@@ -4352,6 +4513,7 @@ def validate_serving_recipe_structure(
             "upstream_schema",
             "assets",
             "hf_model_id",
+            "draft_hf_model_id",
             "golden_model_key",
             "served_name",
             "topology",
@@ -4373,11 +4535,18 @@ def validate_serving_recipe_structure(
         )
     assets = _check_keys(
         ppu["assets"],
-        allowed={"model", "tokenizer"},
+        allowed={"model", "tokenizer"} | ASSET_PLACEHOLDERS,
         required={"model", "tokenizer"},
         context=f"{context}.ppu.assets",
     )
     _check_str_dict(assets, context=f"{context}.ppu.assets")
+    if "draft_hf_model_id" in ppu:
+        _validate_hf_model_id(
+            ppu["draft_hf_model_id"], context=f"{context}.ppu.draft_hf_model_id"
+        )
+    _validate_draft_asset(
+        assets, ppu.get("draft_hf_model_id"), context=f"{context}.ppu"
+    )
 
     _validate_topology_block(ppu["topology"], context=f"{context}.ppu.topology")
 
@@ -4425,6 +4594,13 @@ def validate_serving_recipe_structure(
             if not isinstance(fcfg["modes"], dict) or not fcfg["modes"]:
                 raise ValidationError(
                     f"{context}.features.{fname}.modes must be non-empty mapping"
+                )
+            if "default_mode" in fcfg and (
+                not isinstance(fcfg["default_mode"], str)
+                or fcfg["default_mode"] not in fcfg["modes"]
+            ):
+                raise ValidationError(
+                    f"{context}.features.{fname}.default_mode must select a known mode"
                 )
             for mname, mcfg in fcfg["modes"].items():
                 _check_keys(
@@ -4477,6 +4653,7 @@ def validate_serving_recipe_structure(
                 "extra_env",
                 "assets",
                 "hf_model_id",
+                "draft_hf_model_id",
                 "golden_model_key",
                 "served_name",
                 "allow_shared_fields",
@@ -4506,6 +4683,7 @@ def validate_serving_recipe_structure(
                 hardware=hw,
                 precision=vcfg["precision"],
                 context=f"{context}.variants.{vname}",
+                explicit_hardware=vcfg.get("hardware"),
             )
         variant_compat_hw_map[vname] = compat_hw
         if "topology" in vcfg:
@@ -4515,14 +4693,24 @@ def validate_serving_recipe_structure(
         if "assets" in vcfg:
             v_assets = _check_keys(
                 vcfg["assets"],
-                allowed={"model", "tokenizer"},
+                allowed={"model", "tokenizer"} | ASSET_PLACEHOLDERS,
                 required={"model", "tokenizer"},
                 context=f"{context}.variants.{vname}.assets",
             )
             _check_str_dict(v_assets, context=f"{context}.variants.{vname}.assets")
+        _validate_draft_asset(
+            {**assets, **vcfg.get("assets", {})},
+            vcfg.get("draft_hf_model_id", ppu.get("draft_hf_model_id")),
+            context=f"{context}.variants.{vname}",
+        )
         if "hf_model_id" in vcfg:
             _validate_hf_model_id(
                 vcfg["hf_model_id"], context=f"{context}.variants.{vname}.hf_model_id"
+            )
+        if "draft_hf_model_id" in vcfg:
+            _validate_hf_model_id(
+                vcfg["draft_hf_model_id"],
+                context=f"{context}.variants.{vname}.draft_hf_model_id",
             )
         for key in ("golden_model_key", "served_name"):
             if key in vcfg and (
@@ -4643,17 +4831,8 @@ def validate_serving_recipe_structure(
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         _check_keys(
             pcfg,
-            allowed={
-                "hardware",
-                "variants",
-                "topology",
-                "tp",
-                "select",
-                "args",
-                "env",
-                "remove_args",
-                "json_args",
-            },
+            allowed=_PRESET_SETTINGS
+            | {"hardware", "variants", "hardware_overrides", "variant_overrides"},
             context=f"{context}.presets.{pname}",
         )
         if "hardware" in pcfg and pcfg["hardware"] not in SUPPORTED_HARDWARE:
@@ -4681,73 +4860,38 @@ def validate_serving_recipe_structure(
                         f"{context}.presets.{pname}: variant {vname!r} compatible hardware "
                         f"{sorted(variant_compat_hw_map[vname])} conflicts with preset hardware {pcfg['hardware']!r}"
                     )
-        expected_role = (
-            "prefill"
-            if pname == "pd_prefill"
-            else ("decode" if pname == "pd_decode" else None)
-        )
-        if "topology" in pcfg:
-            ptopo = _validate_topology_block(
-                pcfg["topology"],
-                context=f"{context}.presets.{pname}.topology",
-                allow_role=True,
-                expected_role=expected_role,
-            )
-            if pname in {"pd_prefill", "pd_decode"} and ptopo["kind"] != "pd_disagg":
-                raise ValidationError(
-                    f"{context}.presets.{pname}.topology.kind must be 'pd_disagg'"
-                )
-            if ptopo["kind"] == "pd_disagg" and pname not in {
-                "pd_prefill",
-                "pd_decode",
-            }:
-                raise ValidationError(
-                    f"{context}.presets.{pname}: pd_disagg topology must use "
-                    f"paired 'pd_prefill' and 'pd_decode' preset slots"
-                )
-        elif pname in {"pd_prefill", "pd_decode"}:
-            if ppu["topology"]["kind"] != "pd_disagg":
-                raise ValidationError(
-                    f"{context}.presets.{pname}: requires topology.kind='pd_disagg'"
-                )
-        if "tp" in pcfg and (type(pcfg["tp"]) is not int or pcfg["tp"] <= 0):
-            raise ValidationError(f"{context}.presets.{pname}.tp must be positive int")
-        if "select" in pcfg:
-            sel = _check_keys(
-                pcfg["select"],
-                allowed={"features"},
-                context=f"{context}.presets.{pname}.select",
-            )
-            for fname, enabled in sel.get("features", {}).items():
-                if fname not in features or not isinstance(enabled, bool):
-                    raise ValidationError(
-                        f"{context}.presets.{pname}.select.features.{fname} invalid"
-                    )
-        _check_str_list(
-            pcfg.get("remove_args", []),
-            context=f"{context}.presets.{pname}.remove_args",
-        )
-        for jflag, jval in pcfg.get("json_args", {}).items():
-            if jflag not in JSON_FLAGS or not isinstance(jval, dict):
-                raise ValidationError(
-                    f"{context}.presets.{pname}.json_args.{jflag} invalid"
-                )
-            unknown_jph = sorted(
-                _find_placeholders_in_obj(jval) - set(TOPOLOGY_PLACEHOLDERS)
-            )
-            if unknown_jph:
-                raise ValidationError(
-                    f"{context}.presets.{pname}.json_args.{jflag} has unknown placeholder(s): "
-                    f"{', '.join(unknown_jph)}"
-                )
-        _validate_flag_list(
-            pcfg.get("args", []), context=f"{context}.presets.{pname}.args"
-        )
-        _validate_env_block(
-            pcfg.get("env", {}),
+        preset_context = f"{context}.presets.{pname}"
+        _validate_preset_settings(
+            pcfg,
+            preset=pname,
+            features=features,
             external_env=external_env,
-            context=f"{context}.presets.{pname}.env",
+            context=preset_context,
         )
+        allowed_overrides = {
+            "hardware_overrides": (
+                {pcfg["hardware"]} if "hardware" in pcfg else SUPPORTED_HARDWARE
+            ),
+            "variant_overrides": pcfg.get("variants", variants_blk),
+        }
+        for field, allowed in allowed_overrides.items():
+            overrides = _check_keys(
+                pcfg.get(field, {}),
+                allowed=set(allowed),
+                context=f"{preset_context}.{field}",
+            )
+            for key, override in overrides.items():
+                override_context = f"{preset_context}.{field}.{key}"
+                _check_keys(
+                    override, allowed=_PRESET_SETTINGS, context=override_context
+                )
+                _validate_preset_settings(
+                    override,
+                    preset=pname,
+                    features=features,
+                    external_env=external_env,
+                    context=override_context,
+                )
         if variants_blk:
             matched_variants = [
                 vname
@@ -4882,6 +5026,41 @@ def _validate_stage_cache_rules(
                 )
 
 
+def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
+    fields = {"max_model_len", "max_num_batched_tokens", "max_num_seqs", "cases"}
+    _check_keys(
+        groups,
+        allowed={"prefill"},
+        required={"prefill"},
+        context=context,
+    )
+    names = set()
+    for group, raw in groups.items():
+        label = f"{context}.groups.{group}"
+        config = _check_keys(
+            raw,
+            allowed=fields,
+            required=fields,
+            context=label,
+        )
+        for key in config.keys() - {"cases"}:
+            if type(config[key]) is not int or config[key] < 1:
+                raise ValidationError(f"{label}.{key} must be a positive integer")
+        cases = _check_str_list(config["cases"], context=f"{label}.cases")
+        if not cases:
+            raise ValidationError(f"{label}.cases must not be empty")
+        for case in cases:
+            name, sep, shape = case.partition("=")
+            if (
+                not re.fullmatch(r"[a-z0-9_]{1,64}", name)
+                or not sep
+                or not shape
+                or name in names
+            ):
+                raise ValidationError(f"{label}: expected unique NAME=SHAPE cases")
+            names.add(name)
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -4901,7 +5080,6 @@ def validate_policy_structure(
             "measurement",
             "accuracy_gate",
             "eval_defaults",
-            "replaces_legacy_cases",
             "stages",
             "tiers",
         },
@@ -4961,6 +5139,7 @@ def validate_policy_structure(
             hardware=policy["hardware"],
             precision=var_cfg.get("precision"),
             context=f"{context} ({policy['recipe']}#{policy_variant})",
+            explicit_hardware=var_cfg.get("hardware"),
         )
         var_explicit_hw = var_cfg.get("hardware")
         if var_explicit_hw is not None and var_explicit_hw != policy["hardware"]:
@@ -4976,22 +5155,26 @@ def validate_policy_structure(
             allowed=POLICY_TIERS,
             context=f"{context}.tiers",
         )
-    if "replaces_legacy_cases" in policy:
-        cases = policy["replaces_legacy_cases"]
-        if (
-            not isinstance(cases, list)
-            or not cases
-            or any(not isinstance(case, str) or not case.strip() for case in cases)
-            or len(set(cases)) != len(cases)
-        ):
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases must be a nonempty list of unique case IDs"
-            )
-        if "model_sanity" not in tiers:
-            raise ValidationError(
-                f"{context}.replaces_legacy_cases requires tiers.model_sanity"
-            )
     if tiers:
+        if "light_perf" in tiers:
+            light_perf_context = f"{context}.tiers.light_perf"
+            light_perf = _check_keys(
+                tiers["light_perf"],
+                allowed={"groups"},
+                required={"groups"},
+                context=light_perf_context,
+            )
+            if recipe_path is None:
+                raise ValidationError(f"{light_perf_context} requires a recipe")
+            _validate_light_perf_groups(
+                light_perf["groups"], context=light_perf_context
+            )
+            resolve_recipe(
+                recipe_path,
+                tier="light_perf",
+                variant=policy_variant,
+                hardware=policy["hardware"],
+            )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -5002,10 +5185,15 @@ def validate_policy_structure(
                     "cache",
                     "preset",
                     "probe",
+                    "pr_default",
                 },
                 required={"dummy_weights", "cache", "probe"},
                 context=f"{context}.tiers.fast_sanity",
             )
+            if "pr_default" in fs and type(fs["pr_default"]) is not bool:
+                raise ValidationError(
+                    f"{context}.tiers.fast_sanity.pr_default must be boolean"
+                )
             if fs["cache"] != "enabled":
                 raise ValidationError(
                     f"{context}.tiers.fast_sanity.cache must be 'enabled'"
@@ -5702,20 +5890,6 @@ def _format_model_sanity_stages(policy_doc: dict[str, Any]) -> str:
     return ", ".join(items) if items else _md_code("none")
 
 
-def _legacy_serve_flags(server_cmd: list[str]) -> list[str]:
-    if not server_cmd:
-        return []
-    first_flag = next(
-        (idx for idx, tok in enumerate(server_cmd) if str(tok).startswith("--")),
-        len(server_cmd),
-    )
-    entries = _parse_flag_entries([str(tok) for tok in server_cmd[first_flag:]])
-    filtered = _remove_flag_entries(
-        entries, ["--served-model-name", "--host", "--port"]
-    )
-    return _render_entries(filtered)
-
-
 def _render_md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
     lines = [
         "| " + " | ".join(_md_cell(h) for h in headers) + " |",
@@ -5731,7 +5905,7 @@ def _format_topology_summary(resolved: Mapping[str, Any]) -> str:
     cards = int(resolved["ppu_count"])
     topo = resolved["topology"]
     kind = str(topo["kind"])
-    if kind == "multi_node_ep":
+    if kind in _MULTI_NODE_KINDS:
         return (
             f"{hw} / {cards} / {_md_code(kind)} "
             f"({topo['nodes']}x{topo['devices_per_node']})"
@@ -5756,6 +5930,94 @@ def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     return ", ".join(_md_code(t) for t in ordered)
 
 
+def model_sanity_has_accuracy_golden(
+    policy: Mapping[str, Any], resolved: Mapping[str, Any]
+) -> bool:
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    if (policy.get("accuracy_gate") or {}).get("method") != "golden_band" or not any(
+        stage["kind"] == "evalscope" for stage in stages
+    ):
+        return False
+
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
+    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
+    return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
+
+
+def _render_ci_coverage_summary(
+    catalog_gates: Mapping[tuple[str, str, str, str | None], set[str]],
+) -> list[str]:
+    hardware_names = {"zhenwu_810e": "Zhenwu 810E", "zhenwu_m890": "Zhenwu M890"}
+    by_hardware: dict[str, list[set[str]]] = {}
+    for (_, _, hardware, _), gates in catalog_gates.items():
+        by_hardware.setdefault(hardware, []).append(gates)
+
+    rows: list[list[str]] = []
+    example: list[str] = []
+    hard_gate_lanes = {"PR core", "nightly_golden"}
+    for hardware, combinations in [
+        *sorted(by_hardware.items()),
+        ("Total", list(catalog_gates.values())),
+    ]:
+        pr_core = sum("PR core" in gates for gates in combinations)
+        pr_on_change = sum("PR on-change" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
+        hard_gated = sum(bool(gates & hard_gate_lanes) for gates in combinations)
+        total = len(combinations)
+        hard_gate_rate = hard_gated / total if total else 0.0
+        rows.append(
+            [
+                hardware_names.get(hardware, hardware),
+                str(total),
+                str(pr_core),
+                str(pr_on_change),
+                str(nightly_golden),
+                f"{hard_gated} ({hard_gate_rate:.1%})",
+                str(sum(not gates for gates in combinations)),
+            ]
+        )
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+            if pr_on_change:
+                on_change_with_gate = sum(
+                    "PR on-change" in gates and bool(gates & hard_gate_lanes)
+                    for gates in combinations
+                )
+                on_change_with_nightly = sum(
+                    {"PR on-change", "nightly_golden"} <= gates
+                    for gates in combinations
+                )
+                example.append(
+                    f"The {pr_on_change} PR on-change combinations include"
+                    f" **{on_change_with_gate} with a hard gate** ({on_change_with_nightly} via Nightly) and"
+                    f" **{pr_on_change - on_change_with_gate} with conditional PR coverage only**."
+                )
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
+    )
+
+
 def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
@@ -5771,9 +6033,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     ).as_posix()
 
     gate_tiers_by_key: dict[tuple[str, str, str, str | None], set[str]] = {}
+    hard_gated_810e_policies: set[str] = set()
 
     fast_rows: list[list[str]] = []
-    for entry, _replaces, resolved in select._recipe_entries("", "fast_sanity"):
+    for entry, resolved in select._recipe_entries("", "fast_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5781,7 +6044,14 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
+        pr_mode = (
+            "PR core"
+            if pol_doc.get("tiers", {}).get("fast_sanity", {}).get("pr_default", True)
+            else "PR on-change"
+        )
+        gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
+        if pr_mode == "PR core" and resolved["hardware"] == "zhenwu_810e":
+            hard_gated_810e_policies.add(entry["key"])
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5790,7 +6060,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     entry["recipe_path"],
                     base_dir=doc_dir,
                 ),
-                f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']}",
+                f"{_md_code(resolved['hardware'])} / {resolved['ppu_count']} ({pr_mode})",
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_fast_sanity_weights(pol_doc, resolved),
@@ -5799,7 +6069,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     nightly_rows: list[list[str]] = []
-    for entry, replaces, resolved in select._recipe_entries("", "model_sanity"):
+    for entry, resolved in select._recipe_entries("", "model_sanity", hardware=None):
         pol_doc = _load_yaml(REPO_ROOT / entry["policy_path"])
         gate_key = (
             entry["recipe_path"],
@@ -5807,12 +6077,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("model_sanity")
-        replaces_text = (
-            ", ".join(_md_code(case_id) for case_id in replaces)
-            if replaces
-            else _md_code("none")
-        )
+        gates = gate_tiers_by_key.setdefault(gate_key, set())
+        gates.add("model_sanity")
+        if model_sanity_has_accuracy_golden(pol_doc, resolved):
+            gates.add("nightly_golden")
+            if resolved["hardware"] == "zhenwu_810e":
+                hard_gated_810e_policies.add(entry["key"])
         nightly_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5825,12 +6095,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 _format_preset(resolved),
                 _format_features(resolved),
                 _format_model_sanity_stages(pol_doc),
-                replaces_text,
                 _format_flags_and_env(resolved["flags"], resolved["server_env"]),
             ]
         )
 
     catalog_rows: list[list[str]] = []
+    catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "tests" / "ppu" / "recipes"
     if recipes_root.is_dir():
         recipe_files = sorted(
@@ -5853,7 +6123,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     item["hardware"],
                     preset_name,
                 )
-                tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
+                gates = gate_tiers_by_key.get(gate_key, set())
+                catalog_gates[gate_key] = gates
                 preset_cell = (
                     _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
@@ -5863,44 +6134,43 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
-                        _format_catalog_gate_tiers(tiers),
+                        _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
                             resolved["flags"], resolved["server_env"]
                         ),
                     ]
                 )
 
-    catalog = json.loads(select.CATALOG.read_text(encoding="utf-8"))
-    acc_entries = select.build_accuracy_matrix(catalog, "")["include"]
-    remaining_ids = set(select.scheduled_legacy_accuracy_cases(acc_entries))
-    legacy_rows: list[list[str]] = []
-    for item in sorted(
-        (e for e in acc_entries if e["case_id"] in remaining_ids),
-        key=lambda e: e["case_id"],
-    ):
-        legacy_flags = _legacy_serve_flags(item.get("server_cmd") or [])
-        legacy_env = item.get("server_env") or {}
-        if legacy_flags or legacy_env:
-            serve_config = _format_flags_and_env(legacy_flags, legacy_env)
-        else:
-            serve_config = "built-in evaluator defaults"
-        legacy_rows.append(
-            [
-                _md_code(item["case_id"]),
-                f"{_md_code(item['board'])} / {item['ppu_count']}",
-                _md_code(item["model_id"]),
-                serve_config,
-            ]
-        )
-
     lines = [
         "<!-- Generated by `python3 scripts/ci/ppu_recipe.py render-matrix --output tests/ppu/README.md`. Do not edit manually. -->",
         "",
         "# PPU Recipe CI Matrix",
         "",
-        "This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,",
-        "and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.",
+        "This document uses the GitHub Actions selector with `tests/ppu/recipes/`,",
+        "`tests/ppu/policy/models/`, and `tests/e2e/models/_golden/`.",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
+        "",
+        "## CI Coverage Summary",
+        "",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR (`pr_default: true`). PRs that change only Recipe, policy, golden, or probe files select the affected policies.",
+        "- **PR on-change** (`pr_default: false`) is selected when its Recipe, policy, golden, probe, model code, or applicable shared DP/EP code changes. Explicit selection or `ready-run-all-tests` can also include it.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.",
+        "- **Static only** counts combinations with catalog validation only.",
+        "",
+        "These counts describe configured Recipe CI.",
+        "",
+        *_render_ci_coverage_summary(catalog_gates),
+        *(
+            [
+                "",
+                f"Zhenwu 810E has **{len(hard_gated_810e_policies)} hard-gated policies** "
+                "when counting each policy once, even if its PR and Nightly presets differ.",
+            ]
+            if hard_gated_810e_policies
+            else []
+        ),
         "",
         "## Configuration Resolution Rules",
         "",
@@ -5946,7 +6216,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     "Preset",
                     "Features",
                     "Stages",
-                    "Replaces legacy",
                     "Effective serve flags",
                 ],
                 nightly_rows,
@@ -5983,28 +6252,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
     else:
         lines.append("_None._")
-
-    lines.extend(
-        [
-            "",
-            "## Nightly CI — Remaining Legacy Accuracy Cases",
-            "",
-            "These entries in `scripts/ci/ppu_e2e_models.json` still run in scheduled Nightly",
-            "until replaced by a model policy's `replaces_legacy_cases` declaration.",
-            "",
-        ]
-    )
-    if legacy_rows:
-        lines.extend(
-            _render_md_table(
-                ["Case ID", "Board / Cards", "Model ID", "Serve config"],
-                legacy_rows,
-            )
-        )
-    else:
-        lines.append(
-            "_None — all scheduled Nightly accuracy cases have migrated to recipes._"
-        )
 
     rendered = "\n".join(lines) + "\n"
     redact_and_verify_public_payload(rendered, allow_loopback=True)
@@ -6402,7 +6649,7 @@ def render_resolved_diff_markdown(
                 "",
                 "- [ ] **Preserved capabilities & intentional command diff**: Required serving capabilities (topology/parallelism, quantization/KV dtype, tool-call & reasoning parsers, speculative decoding) are preserved, and every `base -> head` change above is intentional.",
                 "- [ ] **Behavioral assertion beyond HTTP 200**: Verified non-empty generation (`content` or `reasoning_content`), complete SSE `[DONE]` framing, and/or bounded GSM8K accuracy.",
-                "- [ ] **Legacy deduplication & verification links**: Updated `replaces_legacy_cases`, ran `ppu_recipe.py validate --all` + `render-matrix --check`, and linked verification evidence.",
+                "- [ ] **Recipe gates & verification links**: Ran `ppu_recipe.py validate --all` + `render-matrix --check`, preserved the Recipe accuracy golden and sampling contract, and linked verification evidence.",
             ]
         )
 
@@ -6439,7 +6686,9 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resolve", help="Resolve a recipe into argv/env/digest")
     res.add_argument("--recipe", type=Path, required=True)
     res.add_argument("--policy", type=Path, default=None)
-    res.add_argument("--tier", choices=["fast_sanity", "model_sanity"], default=None)
+    res.add_argument(
+        "--tier", choices=["fast_sanity", "model_sanity", "light_perf"], default=None
+    )
     res.add_argument("--variant", default=None)
     res.add_argument("--hardware", default=None)
     res.add_argument("--preset", default=None)

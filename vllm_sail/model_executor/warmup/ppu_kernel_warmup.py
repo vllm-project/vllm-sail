@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 
 # These globals are supplied by bind_body; keep imports static-only.
 if TYPE_CHECKING:
+    import sys
+
     from vllm.model_executor.warmup.kernel_warmup import (
         KVCacheBlockCopy,
         _outside_kv_cache_transient_window,
@@ -113,6 +115,12 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
+        if worker.vllm_config.model_config.hf_text_config.model_type == (
+            "muse_spark_text"
+        ):
+            from vllm.models.muse_spark.amd import ulysses_sp
+
+            ulysses_sp.warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
@@ -132,10 +140,15 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
 
     b12x_warmup(worker, cudagraph_capture_sizes)
 
+    # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
+    # Only MiniMax-M3 has MSA layers, and its package is loaded iff it is served.
     # PPU MODIFICATION: begin
-    if current_platform.is_cuda() and not current_platform.is_ppu():
+    if (
+        current_platform.is_cuda()
+        and "vllm.models.minimax_m3" in sys.modules
+        and not current_platform.is_ppu()
+    ):
         # PPU MODIFICATION: end
-        # The MSA kernels, and the CuTe DSL their modules import, are CUDA-only.
         from vllm.model_executor.warmup.minimax_m3_msa_warmup import (
             minimax_m3_msa_warmup,
         )

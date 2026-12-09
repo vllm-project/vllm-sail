@@ -104,8 +104,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
       "int num_heads_k, int num_heads_v, int head_dim, float eps, "
-      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
-      "bool is_neox, Tensor position_ids, "
+      "Tensor q_weight, Tensor k_weight, Tensor? cos_sin_cache, "
+      "bool is_neox, Tensor? position_ids, "
       "int forced_token_heads_per_warp=-1) -> ()");
 
   // q_head_padded is the padded Q head count of the returned tensor, or 0 to
@@ -232,7 +232,7 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
@@ -369,23 +369,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor! scale, Tensor? scale_ub) -> "
       "()");
 
-  // Mamba selective scan kernel
-  ops.def(
-      "selective_scan_fwd(Tensor! u, Tensor! delta,"
-      "Tensor! A, Tensor! B, Tensor! C,"
-      "Tensor? D_, Tensor!? z_, Tensor? delta_bias_,"
-      "bool delta_softplus,"
-      "Tensor? query_start_loc,"
-      "Tensor? cache_indices,"
-      "Tensor? has_initial_state,"
-      "Tensor! ssm_states,"
-      "int null_block_id,"
-      "int block_size,"
-      "Tensor? block_idx_first_scheduled_token,"
-      "Tensor? block_idx_last_scheduled_token,"
-      "Tensor? initial_state_idx,"
-      "Tensor? cu_chunk_seqlen,"
-      "Tensor? last_chunk_indices) -> ()");
+#ifndef USE_ROCM
+#endif  // USE_ROCM
 
   // LongCat n-gram embedding index kernel. All tensor args are marked mutable
   // to match the (non-const) stable-Tensor& C++ signature; only ne_token_table
@@ -527,9 +512,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("dynamic_scaled_fp8_quant", TORCH_BOX(&dynamic_scaled_fp8_quant));
   ops.impl("dynamic_per_token_scaled_fp8_quant",
            TORCH_BOX(&dynamic_per_token_scaled_fp8_quant));
-
-  // Mamba kernels
-  ops.impl("selective_scan_fwd", TORCH_BOX(&selective_scan_fwd));
+#ifndef USE_ROCM
+#endif  // USE_ROCM
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CPU, ops) {
@@ -610,10 +594,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             Tensor? kv_scales=None,"
       "                             str kv_cache_dtype='auto') -> ()");
 
-#ifndef USE_ROCM
-
-#endif  // !USE_ROCM
-
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
       "concat_and_cache_mla_rope_fused("
@@ -688,9 +668,6 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("concat_and_cache_mla", TORCH_BOX(&concat_and_cache_mla));
   ops.impl("concat_and_cache_mla_grouped",
            TORCH_BOX(&concat_and_cache_mla_grouped));
-
-#ifndef USE_ROCM
-#endif  // !USE_ROCM
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

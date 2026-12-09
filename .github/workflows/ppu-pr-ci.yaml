@@ -28,7 +28,12 @@ concurrency:
 jobs:
   validate:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read
@@ -37,9 +42,13 @@ jobs:
       statuses: write
     outputs:
       pr_head_ref: ${{ steps.validate.outputs.pr_head_ref }}
+      run_cpu: ${{ steps.validate.outputs.run_cpu }}
       skip_ppu: ${{ steps.validate.outputs.skip_ppu }}
       existing_build_run_id: ${{ steps.validate.outputs.existing_build_run_id }}
       wheel_source_sha: ${{ steps.validate.outputs.wheel_source_sha }}
+      run_all_tests: ${{ steps.validate.outputs.run_all_tests }}
+      changed_files: ${{ steps.validate.outputs.changed_files }}
+      upstream_reuse_only: ${{ steps.validate.outputs.upstream_reuse_only }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,6 +64,7 @@ jobs:
 
   cpu:
     needs: validate
+    if: needs.validate.outputs.run_cpu == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/ut.yaml
@@ -69,20 +79,25 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/ppu-build-and-test.yaml
-    secrets:
-      ci_registry_username: ${{ secrets.RELEASE_USERNAME }}
-      ci_registry_token: ${{ secrets.RELEASE_TOKEN }}
     with:
       pr_head_sha: ${{ inputs.head_sha }}
       skip_ppu: ${{ needs.validate.outputs.skip_ppu == 'true' }}
       existing_build_run_id: ${{ needs.validate.outputs.existing_build_run_id }}
       resolve_native_donors: true
       wheel_source_sha: ${{ needs.validate.outputs.wheel_source_sha }}
+      run_all_tests: ${{ needs.validate.outputs.run_all_tests == 'true' }}
+      changed_files: ${{ needs.validate.outputs.changed_files }}
+      upstream_reuse_only: ${{ needs.validate.outputs.upstream_reuse_only == 'true' }}
 
   report:
     needs: [validate, cpu, ppu]
     if: always()
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 5
     permissions:
       contents: read

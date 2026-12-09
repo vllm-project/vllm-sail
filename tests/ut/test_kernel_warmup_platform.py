@@ -32,9 +32,12 @@ def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_sourc
         if isinstance(node, ast.If):
             if (
                 ast.unparse(node.test)
-                == "current_platform.is_cuda() and (not current_platform.is_ppu())"
+                == "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules and (not current_platform.is_ppu())"
             ):
-                node.test = ast.parse("current_platform.is_cuda()", mode="eval").body
+                node.test = ast.parse(
+                    "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules",
+                    mode="eval",
+                ).body
             node.body = [
                 child
                 for statement in node.body
@@ -107,9 +110,12 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         mixer.use_flashinfer_replayssm
     ) = True
     mixer.replayssm_buffer_len = 4
-    mixer.kv_cache = [torch.full((5, 2), 7.0), torch.full((5, 3), 9.0)]
-    mixer._replayssm_ring_start = torch.ones(5, dtype=torch.int32)
-    mixer._replayssm_prev_num_accepted = torch.ones(5, dtype=torch.int32)
+    # Ring start and committed length live in the last per-page state.
+    mixer.kv_cache = [
+        torch.full((5, 2), 7.0),
+        torch.full((5, 3), 9.0),
+        torch.ones((5, 2), dtype=torch.int32),
+    ]
     spec = spec_cls()
     spec.mamba_cache_mode, spec.block_size = "align" if align else "all", 16
     table = torch.full((1, 4), 99, dtype=torch.int32)
@@ -176,7 +182,6 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         for state in mixer.kv_cache:
             assert torch.count_nonzero(state[1:3]).item() == 0
             state[1:3].fill_(42)
-        mixer._replayssm_ring_start.fill_(42)
         calls.append("postprocess")
         if fail:
             raise error
@@ -205,11 +210,9 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         assert lifecycle(runner) is None
     assert calls == [(runner, 3), *(["reset"] if align else []), "postprocess"]
     assert table.tolist() == [[99, 99, 99, 99]]
-    for state, value in zip(mixer.kv_cache, [7, 9], strict=False):
+    for state, value in zip(mixer.kv_cache, [7, 9, 1], strict=True):
         assert torch.count_nonzero(state[1:3]).item() == 0
         assert torch.all(state[0] == value) and torch.all(state[3:] == value)
-    assert torch.count_nonzero(mixer._replayssm_ring_start).item() == 0
-    assert torch.count_nonzero(mixer._replayssm_prev_num_accepted).item() == 0
 
 
 @pytest.mark.upstream_source
@@ -358,6 +361,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
             ("ppu_deepgemm", model, tokens)
         ),
     )
+    modules("vllm.models.minimax_m3")
     msa = "vllm.model_executor.warmup.minimax_m3_msa_warmup"
 
     class ForbiddenMSA(importlib.abc.MetaPathFinder):
@@ -649,13 +653,12 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     storage = torch.full((5, 4), 7.0)
     narrow, wide = storage[:, :2], storage[:, :3]
     assert narrow.data_ptr() == wide.data_ptr()
-    tracker = torch.ones(5, dtype=torch.int32)
+    tracker = torch.ones((5, 2), dtype=torch.int32)
     mixers = []
     for view in (narrow, wide):
         mixer = mixer_cls()
         mixer.use_replayssm, mixer.replayssm_buffer_len = True, 4
-        mixer.kv_cache = [view]
-        mixer._replayssm_ring_start = mixer._replayssm_prev_num_accepted = tracker
+        mixer.kv_cache = [view, tracker]
         mixers.append(mixer)
     runner = NS(
         vllm_config=NS(use_v2_model_runner=True),
@@ -673,7 +676,7 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     def exercise():
         with temporary(runner, 2, prepare_dummy_block_tables=False):
             storage[1:3, :3].fill_(42)
-            tracker.fill_(42)
+            tracker[1:3].fill_(42)
             if fail:
                 raise error
 
@@ -686,7 +689,8 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     assert torch.count_nonzero(storage[1:3, :3]).item() == 0
     assert torch.all(storage[0] == 7) and torch.all(storage[3:] == 7)
     assert torch.all(storage[:, 3] == 7)
-    assert torch.count_nonzero(tracker).item() == 0
+    assert torch.count_nonzero(tracker[1:3]).item() == 0
+    assert torch.all(tracker[0] == 1) and torch.all(tracker[3:] == 1)
 
 
 def _glm_kda_warmup_boundary(modules, monkeypatch, root, torch, capability):
@@ -699,6 +703,7 @@ def _glm_kda_warmup_boundary(modules, monkeypatch, root, torch, capability):
         is_rocm=lambda: False,
         get_device_capability=lambda: NS(major=capability // 10),
         has_device_capability=lambda required: capability >= required,
+        is_device_capability_family=lambda required: capability // 10 == required // 10,
     )
     modules("vllm.platforms", current_platform=platform)
     modules("vllm.envs")
@@ -874,6 +879,7 @@ def test_glm_real_kda_constructor_registers_l2norm_and_preserves_quant_config(
     function(path, "_is_flashinfer_kda_decode_supported", namespace)
     function(path, "_resolve_kda_decode_backend", namespace)
     function(path, "_resolve_kda_prefill_backend", namespace)
+    function(path, "_resolve_kda_prefill_conv", namespace)
     layer_type = function(path, "Glm5NextLinearAttention", namespace)
     text = NS(
         linear_head_dim=128,
@@ -902,6 +908,7 @@ def test_glm_real_kda_constructor_registers_l2norm_and_preserves_quant_config(
             second = layer_type(text, config, "layer2")
             assert first.quant_config is second.quant_config is quant
             assert first.kda_prefill_backend == second.kda_prefill_backend == "triton"
+            assert first.kda_prefill_conv == "causal_conv1d"
             assert first.kda_decode_backend == "triton"
             assert first._flashkda_buffer_specs is None
             assert first._checkpoint_exporter.state_len == 3

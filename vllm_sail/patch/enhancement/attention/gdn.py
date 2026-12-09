@@ -17,6 +17,18 @@ _META = dict(
     remove_when="GDN exposes platform backend registration for PLA prefill and recurrent kernels.",
 )
 
+_WARMUP_META = dict(
+    reason=(
+        "The PLA prefill backend allocates its full-batch staging buffers on the "
+        "first forward, after the profile run already sized the KV cache, so the "
+        "default T=64 single-sequence warmup never measures that peak."
+    ),
+    remove_when=(
+        "The PLA prefill backend sizes its buffers from the KV budget or upstream "
+        "profiles a full decode batch."
+    ),
+)
+
 
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
@@ -34,86 +46,10 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     from vllm_sail.attention.pla_decode import get_sail_cuda_pla_k_last_packed
 
     # PPU MODIFICATION: end
-    if mixed_qkv.ndim != 2:
-        raise ValueError(
-            f"`mixed_qkv` must be a 2D tensor (got ndim={mixed_qkv.ndim})."
-        )
-    if mixed_qkv.stride(-1) != 1:
-        raise ValueError("`mixed_qkv` must be contiguous in the last dim.")
-    if a.ndim != 2 or b.ndim != 2:
-        raise ValueError(
-            f"`a` and `b` must be 2D tensors (got a.ndim={a.ndim}, b.ndim={b.ndim})."
-        )
-    if a.stride(-1) != 1 or b.stride(-1) != 1:
-        raise ValueError("`a`/`b` must be contiguous in the last dim.")
-    if A_log.ndim != 1 or dt_bias.ndim != 1:
-        raise ValueError("`A_log`/`dt_bias` must be 1D tensors.")
-    if A_log.stride(0) != 1 or dt_bias.stride(0) != 1:
-        raise ValueError("`A_log`/`dt_bias` must be contiguous.")
-    if ssm_state_indices.ndim != 1:
-        raise ValueError(
-            f"`ssm_state_indices` must be 1D for packed decode (got ndim={ssm_state_indices.ndim})."
-        )
-    if not out.is_contiguous():
-        raise ValueError("`out` must be contiguous.")
-
+    B, H, HV, K, V = validate_packed_decode_inputs(
+        mixed_qkv, a, b, A_log, dt_bias, initial_state, out, ssm_state_indices
+    )
     dev = mixed_qkv.device
-    if (
-        a.device != dev
-        or b.device != dev
-        or A_log.device != dev
-        or dt_bias.device != dev
-        or initial_state.device != dev
-        or out.device != dev
-        or ssm_state_indices.device != dev
-    ):
-        raise ValueError("All inputs must be on the same device.")
-
-    B = mixed_qkv.shape[0]
-    if a.shape[0] != B or b.shape[0] != B:
-        raise ValueError(
-            "Mismatched batch sizes: "
-            f"mixed_qkv.shape[0]={B}, a.shape[0]={a.shape[0]}, b.shape[0]={b.shape[0]}."
-        )
-    if ssm_state_indices.shape[0] != B:
-        raise ValueError(
-            f"`ssm_state_indices` must have shape [B] (got {tuple(ssm_state_indices.shape)}; expected ({B},))."
-        )
-
-    if initial_state.ndim != 4:
-        raise ValueError(
-            f"`initial_state` must be a 4D tensor (got ndim={initial_state.ndim})."
-        )
-    if initial_state.stride(-1) != 1:
-        raise ValueError("`initial_state` must be contiguous in the last dim.")
-    HV, V, K = initial_state.shape[-3:]
-    if a.shape[1] != HV or b.shape[1] != HV:
-        raise ValueError(
-            f"`a`/`b` must have shape [B, HV] with HV={HV} (got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)})."
-        )
-    if A_log.numel() != HV or dt_bias.numel() != HV:
-        raise ValueError(
-            f"`A_log` and `dt_bias` must have {HV} elements (got A_log.numel()={A_log.numel()}, dt_bias.numel()={dt_bias.numel()})."
-        )
-    if out.shape != (B, 1, HV, V):
-        raise ValueError(
-            f"`out` must have shape {(B, 1, HV, V)} (got out.shape={tuple(out.shape)})."
-        )
-
-    qkv_dim = mixed_qkv.shape[1]
-    qk_dim = qkv_dim - HV * V
-    if qk_dim <= 0 or qk_dim % 2 != 0:
-        raise ValueError(
-            f"Invalid packed `mixed_qkv` last dim={qkv_dim} for HV={HV}, V={V}."
-        )
-    q_dim = qk_dim // 2
-    if q_dim % K != 0:
-        raise ValueError(f"Invalid packed Q size {q_dim}: must be divisible by K={K}.")
-    H = q_dim // K
-    if H <= 0 or HV % H != 0:
-        raise ValueError(
-            f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
-        )
 
     BK = triton.next_power_of_2(K)
     if triton.cdiv(K, BK) != 1:
@@ -123,7 +59,9 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     BV = min(triton.next_power_of_2(V), 32)
     if (
         K == V == 128
+        # PPU MODIFICATION: begin
         and not current_platform.is_ppu()
+        # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(100, device_id=dev.index)
     ):
@@ -136,11 +74,14 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     elif (
         K == V == 128
         and initial_state.dtype == torch.float32
+        # PPU MODIFICATION: begin
         and not current_platform.is_ppu()
+        # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability(90, device_id=dev.index)
     ):
-        # Upstream's H200 tuning applies to CUDA; PPU keeps its own tile.
+        # Tuned on H200: with an FP32 state BV=4 is fastest at every measured shape.
+        # No BF16-state tile wins everywhere on SM90, so BF16 keeps 32.
         BV = 4
     num_stages = 3
     num_warps = 1
@@ -272,6 +213,7 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    beta_scale: float = 1.0,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -321,6 +263,7 @@ def fused_sigmoid_gating_delta_rule_update(
     is_spec = num_accepted_tokens is not None
     if (
         cuda_k_last is not None
+        and beta_scale == 1.0
         and inplace_final_state
         and initial_state is not None
         and initial_state.dtype == torch.float32
@@ -418,6 +361,7 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_indices_tok=stride_indices_tok,
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        BETA_SCALE=beta_scale,
         IS_KDA=is_kda,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -526,8 +470,9 @@ def _resolve_gdn_prefill_backend(
     FlashInfer's GDN prefill kernel is chosen when:
     * `requested in ["flashinfer", "auto"]`;
     * `platform == cuda`;
+    * `head_k_dim == head_v_dim == 128`;
     * one of the following:
-      - Hopper (SM90) - no further constraints;
+      - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
       - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
 
@@ -568,6 +513,12 @@ def _resolve_gdn_prefill_backend(
         raise ValueError("GDN prefill backend 'sycl' is only supported on XPU.")
 
     if current_platform.is_xpu():
+        if getattr(
+            vllm_config.model_config.hf_text_config, "linear_allow_neg_eigval", False
+        ):
+            if backend == "sycl":
+                raise ValueError("The SYCL GDN kernel does not support scaled beta.")
+            return backend, "triton"
         if backend in ("auto", "sycl") and xpu_gdn_kernel_available():
             return backend, "sycl"
         if backend == "sycl":
@@ -662,13 +613,13 @@ def _resolve_gdn_prefill_backend(
     supports_cutedsl = False
 
     if current_platform.is_device_capability(90):
-        supports_flashinfer = True
+        supports_flashinfer = head_k_dim == head_v_dim == 128
     elif (
         current_platform.is_device_capability_family(100)
         and head_k_dim == 128
         and current_platform.get_cuda_runtime_major() >= 13
     ):
-        supports_flashinfer = True
+        supports_flashinfer = head_v_dim == 128
         supports_cutedsl = True
     elif (
         current_platform.is_device_capability_family(110)
@@ -682,7 +633,7 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
-        supports_flashinfer = True
+        supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
         return backend, "flashinfer"
@@ -816,9 +767,40 @@ def forward_pla(
         output_final_state=output_final_state,
     )
     if final_state is not None:
-        # MRv2 scatter_states copies each [H, DV, DK] row as a flat span.
-        # Materialize the layout conversion before handing it to that consumer.
-        final_state = final_state.transpose(-1, -2).contiguous()
+        # MRv2 scatter_states copies each [H, DV, DK] row as a flat span;
+        # the layout transpose back to [N, H, DV, DK] must be materialized.
+        final_state_t = final_state.transpose(-1, -2)
+        # PPU MODIFICATION: begin
+        # Reuse the transposed staging buffer instead of allocating a fresh
+        # full-batch tensor on every decode step; only the copy writes.
+        # Every guard has to hold on the steady-state replay: the kernel has
+        # returned, so ``state`` is ours to write into only when it does not
+        # alias the caller's ``initial_state`` or the kernel output; the
+        # layouts must match; and graph capture must see a fresh allocation.
+        # PLA is selected only for ``head_k_dim == head_v_dim == 128``, so
+        # equal numel means equal shape.
+        # Stay inline: ``bind_body`` rebinds this body's ``__globals__`` to the
+        # upstream module, where patch-module helpers are not visible.
+        state_ptr = (
+            state.untyped_storage().data_ptr() if state is not None else None
+        )
+        if (
+            state is not None
+            and state.dtype == final_state_t.dtype
+            and state.is_contiguous()
+            and state.numel() == final_state_t.numel()
+            and state_ptr != final_state.untyped_storage().data_ptr()
+            and (
+                initial_state is None
+                or state_ptr != initial_state.untyped_storage().data_ptr()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            final_state = state.view(final_state_t.shape)
+            final_state.copy_(final_state_t)
+        else:
+            final_state = final_state_t.contiguous()
+        # PPU MODIFICATION: end
     if core_attn_out is not None:
         o_flat = o.reshape(-1)
         co_flat = core_attn_out.reshape(-1)
@@ -836,6 +818,237 @@ forward_pla = patch(
 )(
     bind_body(
         forward_pla,
+        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
+    )
+)
+
+
+def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
+    def _warmup_prefill_kernels(self, qkv_or_qkvz: torch.Tensor, v_dim: int) -> None:
+        """Warm up GDN prefill kernels during V1 profiling.
+
+        During V1 profile runs, ``_forward_core`` returns early because
+        ``attn_metadata`` is ``None``, so the autotuned kernels used by
+        ``chunk_gated_delta_rule`` (e.g. ``solve_tril``,
+        ``chunk_scaled_dot_kkt``) are never invoked.  After profiling,
+        vLLM allocates KV cache using most of the remaining GPU memory.
+        When the first real inference triggers the autotuner it OOMs
+        because there is not enough memory left for benchmarking.
+
+        This method runs minimal forward passes through
+        ``chunk_gated_delta_rule`` with small dummy tensors to force
+        autotuning while GPU memory is still plentiful.  The autotuner
+        results are cached globally, so only the first layer incurs
+        actual benchmarking cost.
+
+        All kernels including ``chunk_fwd_kernel_o`` now use a fixed
+        ``BT = chunk_size`` (64).  A single warmup pass with T = 64
+        is sufficient to populate the autotuner cache.
+
+        The decode path uses ``gdn_aiter_fused_rearrange_sigmoid_gated_delta_rule``
+        which has fixed kernel parameters (no autotuning), so only the
+        prefill (chunked) path needs warming up.
+        """
+        if self._prefill_kernels_warmed_up:
+            return
+        self._prefill_kernels_warmed_up = True
+        if self._exports_checkpoints:
+            # Size the workspace while profiling; it is locked afterwards.
+            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+
+        device = qkv_or_qkvz.device
+        dtype = qkv_or_qkvz.dtype
+        num_k_heads = self.num_k_heads // self.tp_size
+        num_v_heads = self.num_v_heads // self.tp_size
+        _, state_dtype = self.get_state_dtype()
+
+        # PPU MODIFICATION: begin
+        # T = FLA_CHUNK_SIZE (64) is sufficient only for the non-PLA backends,
+        # whose kernels are keyed by BT = chunk_size. The PLA prefill allocates
+        # its full-batch staging buffers on the first forward, so profiling has
+        # to run the shape serving will use. One prompt spans decode_query_len
+        # + 1 tokens so the batch cannot be classified as uniform decode
+        # (model_runner.py:446-454), and the request count fills the scheduler
+        # token budget with room for speculative draft slots, mirroring
+        # `_cap_num_warmup_reqs` (vllm/v1/worker/gpu/warmup.py) and the
+        # uniform-decode cap `num_tokens // decode_query_len`
+        # (model_runner.py:911-914).
+        decode_query_len = self.vllm_config.uniform_decode_query_len
+        prompt_len = decode_query_len + 1
+        pla_sized = (
+            self.gdn_prefill_backend == "pla" and not pla_sized_warmup_done[0]
+        )
+        if pla_sized:
+            scheduler = self.vllm_config.scheduler_config
+            spec_config = self.vllm_config.speculative_config
+            num_draft_slots = (
+                spec_config.max_num_new_slots_for_drafting
+                if spec_config is not None
+                else 0
+            )
+            warmup_seqs = max(
+                1,
+                min(
+                    scheduler.max_num_seqs,
+                    scheduler.max_num_batched_tokens
+                    // (max(prompt_len, decode_query_len) + num_draft_slots),
+                ),
+            )
+            T = warmup_seqs * prompt_len
+        else:
+            warmup_seqs = 1
+            T = FLA_CHUNK_SIZE
+        # PPU MODIFICATION: end
+
+        # All kernels use BT = chunk_size, so a single pass with T = chunk_size
+        # is sufficient to populate every autotuner cache. Mirror the real
+        # prefill path here: build q/k/v/g/beta via fused_post_conv_prep and
+        # then run chunk_gated_delta_rule with in-kernel L2 norm disabled.
+        dummy_mixed_qkv = torch.randn(
+            T, qkv_or_qkvz.shape[-1] - v_dim, device=device, dtype=dtype
+        )
+        dummy_a = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        dummy_b = torch.randn(T, num_v_heads, device=device, dtype=dtype)
+        q, k, v, g, beta = fused_post_conv_prep(
+            conv_output=dummy_mixed_qkv,
+            a=dummy_a,
+            b=dummy_b,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            num_k_heads=num_k_heads,
+            head_k_dim=self.head_k_dim,
+            head_v_dim=self.head_v_dim,
+            apply_l2norm=True,
+            output_g_exp=False,
+        )
+        q = q.unsqueeze(0)
+        k = k.unsqueeze(0)
+        v = v.unsqueeze(0)
+        g = g.unsqueeze(0)
+        beta = beta.unsqueeze(0)
+        # PPU MODIFICATION: begin
+        state = torch.zeros(
+            warmup_seqs,
+            num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            device=device,
+            dtype=state_dtype,
+        )
+        # PPU MODIFICATION: end
+        cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+        # PPU MODIFICATION: begin
+        if pla_sized:
+            # One segment per warmup prompt so every request sees prompt_len.
+            cu_seqlens = torch.arange(
+                0, T + 1, prompt_len, device=device, dtype=torch.int32
+            )
+        # PPU MODIFICATION: end
+
+        # CuteDSL kernels require metadata
+        chunk_indices = None
+        chunk_offsets = None
+        aiter_prefill_metadata = None
+        if self.gdn_prefill_backend == "cutedsl":
+            from vllm.model_executor.layers.mamba.ops.gdn_chunk_cutedsl import (
+                prepare_metadata_cutedsl,
+            )
+
+            chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, T)
+        elif self.gdn_prefill_backend == "aiter_flydsl":
+            aiter_prefill_metadata = rocm_aiter_ops.build_gdn_flydsl_prefill_metadata(
+                [T],
+                cu_seqlens=cu_seqlens,
+            )
+
+        try:
+            self.chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                use_qk_l2norm_in_kernel=False,
+                aiter_prefill_metadata=aiter_prefill_metadata,
+            )
+            if self.gdn_prefill_backend == "flashinfer":
+                self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                pla_sized_warmup_done[0] = True
+            # PPU MODIFICATION: end
+        except Exception:
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                # The sized PLA peak has to enter the profiled budget;
+                # swallowing the failure would hand the same OOM to the first
+                # inference, after the KV cache is already allocated. The gate
+                # stays unset for the next process.
+                raise
+            # PPU MODIFICATION: end
+            logger.warning(
+                "GDN prefill kernel warmup (T=%d) failed for "
+                "layer %s. First inference may OOM due to "
+                "autotuner.",
+                T,
+                self.prefix,
+                exc_info=True,
+            )
+        else:
+            # PPU MODIFICATION: begin
+            if pla_sized:
+                logger.info(
+                    "GDN PLA sized prefill warmup completed for layer %s "
+                    "(seqs=%d, prompt_len=%d, T=%d); the profiled peak now "
+                    "covers the PLA full-batch prefill buffers.",
+                    self.prefix,
+                    warmup_seqs,
+                    prompt_len,
+                    T,
+                )
+            # PPU MODIFICATION: end
+            logger.debug(
+                "GDN prefill kernel warmup (T=%d) completed for layer %s",
+                T,
+                self.prefix,
+            )
+        finally:
+            del (
+                dummy_mixed_qkv,
+                q,
+                k,
+                v,
+                dummy_a,
+                dummy_b,
+                g,
+                beta,
+                state,
+                cu_seqlens,
+                chunk_indices,
+                chunk_offsets,
+                aiter_prefill_metadata,
+            )
+
+        torch.accelerator.empty_cache()
+
+    return _warmup_prefill_kernels
+
+
+_warmup_prefill_kernels = _build_warmup_prefill_kernels([False])
+
+_warmup_prefill_kernels = patch(
+    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    "QwenGatedDeltaNetAttention._warmup_prefill_kernels",
+    allow_missing=True,
+    **_WARMUP_META,
+)(
+    bind_body(
+        _warmup_prefill_kernels,
         import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
     )
 )
