@@ -137,7 +137,6 @@ def qsa_select_paged_decode(
             fp4_avg_metadata_extra(decode_query_len),
         ),
         columns,
-        logits_dtype=torch.bfloat16,
     )
     _topk(logits, visible_blocks, block_indices, token_topk // compress_ratio)
 
@@ -222,7 +221,6 @@ def qsa_select_paged_prefill(
         row_starts,
         row_ends,
         logits_width,
-        logits_dtype=torch.bfloat16,
     )
     _topk(logits, visible_blocks, block_indices, token_topk // compress_ratio)
 
@@ -293,7 +291,6 @@ def warmup_qsa_mqa_paged_decode(
                 fp4_avg_metadata_extra(next_n),
             ),
             page_rows,
-            logits_dtype=torch.bfloat16,
         )
         profiles.append((next_n, 1))
 
@@ -318,7 +315,6 @@ def warmup_qsa_mqa_paged_decode(
         row_starts,
         row_starts + 1,
         MXFP4_PAGE_ROWS_GRANULARITY,
-        logits_dtype=torch.bfloat16,
     )
     return tuple(profiles)
 
