@@ -39,11 +39,12 @@ def native_input(path):
     )
 
 
-def eligible_run(controller, run):
+def eligible_run(controller, run, *, require_earlier_run=True):
     run_id, attempt = run.get("id"), run.get("run_attempt")
     return (
         type(run_id) is int
-        and 0 < run_id < int(controller.env["GITHUB_RUN_ID"])
+        and run_id > 0
+        and (not require_earlier_run or run_id < int(controller.env["GITHUB_RUN_ID"]))
         and type(attempt) is int
         and attempt > 0
         and run.get("status") == "completed"

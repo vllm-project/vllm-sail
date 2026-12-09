@@ -3,9 +3,9 @@ self-hosted-runner:
 
 # actionlint 1.7.12 does not yet recognize these GitHub Actions keys.
 # Scope the exceptions to the workflows that need them; their values are
-# checked in tests/ut/test_ppu_ci_workflows.py.
+# checked by the workflow tests under tests/ut/.
 paths:
-  .github/workflows/ppu-{accuracy-nightly,pr-nightly,debug}.yaml:
+  .github/workflows/ppu-{accuracy-nightly,agentx-weekly,pr-nightly,debug}.yaml:
     ignore:
       - '^unexpected key "cache-mode" for "workflow" section\.'
   .github/workflows/ppu-{accuracy-nightly,pr-nightly}.yaml:

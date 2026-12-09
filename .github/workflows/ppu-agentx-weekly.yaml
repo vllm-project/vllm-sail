@@ -1,0 +1,59 @@
+name: PPU AgentX weekly preflight
+
+on:
+  schedule:
+    - cron: '37 15 * * 1' # Monday 23:37 Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      wheels_run_id:
+        description: Scheduled main Nightly wheels run ID (blank selects a verified run from the past 24 hours)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+jobs:
+  prepare:
+    if: github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Pin Nightly wheel bundle
+        id: wheels
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WHEELS_RUN_ID: ${{ inputs.wheels_run_id }}
+        run: python3 -B -m scripts.ci.ppu_agentx_prepare
+
+      - name: Download pinned wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.wheels.outputs.wheels_run_id }}
+          artifact-ids: ${{ steps.wheels.outputs.wheels_artifact_id }}
+          path: ${{ runner.temp }}/agentx-wheels
+          merge-multiple: true
+
+      - name: Verify wheel and recipe manifest
+        env:
+          WHEELS_RUN_ID: ${{ steps.wheels.outputs.wheels_run_id }}
+          WHEELS_ARTIFACT_ID: ${{ steps.wheels.outputs.wheels_artifact_id }}
+          SAIL_SHA: ${{ steps.wheels.outputs.sail_sha }}
+          VLLM_SHA: ${{ steps.wheels.outputs.vllm_sha }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/ppu_wheel_manifest.py verify "$RUNNER_TEMP/agentx-wheels" \
+            --sail-commit "$SAIL_SHA" --vllm-commit "$VLLM_SHA" --require-recipes >/dev/null
+          {
+            printf '## Verified AgentX wheel inputs\n\n'
+            printf -- '- Nightly wheels [run %s](%s/%s/actions/runs/%s), artifact `%s`\n' \
+              "$WHEELS_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$WHEELS_RUN_ID" "$WHEELS_ARTIFACT_ID"
+            printf -- '- vLLM SAIL `%s`\n- vLLM `%s`\n' "$SAIL_SHA" "$VLLM_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"

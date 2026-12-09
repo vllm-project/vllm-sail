@@ -247,6 +247,18 @@ default image repository unless the runner sets the respective
 release image on all eligible runners and merge the release workflow before
 enabling the default-branch cron fan-out.
 
+### Weekly AgentX wheel preflight
+
+The [PPU AgentX weekly preflight](.github/workflows/ppu-agentx-weekly.yaml)
+runs on `main` on Mondays at 23:37 Asia/Shanghai. It verifies both wheels and
+the recipe bundle from a successful scheduled `Nightly wheels` run started
+within the previous 24 hours. The Actions summary records the Nightly run,
+artifact ID and both source commits. This preflight runs on a CPU runner.
+
+Use `gh workflow run ppu-agentx-weekly.yaml --ref main` to run the preflight
+on demand. Add `-f wheels_run_id=<run-id>` to replay a specific scheduled
+`main` build while its artifact is still available.
+
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to
