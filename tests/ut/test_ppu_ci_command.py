@@ -1678,6 +1678,9 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
         [{"filename": "tests/ppu/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
         [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_pipeline.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_runner.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_select.py", "status": "modified"}],
         [
             {
                 "filename": ".agents/skills/vllm-main-upgrade/SKILL.md",

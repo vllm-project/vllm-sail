@@ -1283,7 +1283,6 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         return
     image_stack.main()
     captured = capsys.readouterr()
-    from scripts.ci.ppu_ops_select import read_diagnostics
 
     manifest = tmp_path / "build-manifest.txt"
     text = SCRIPT.read_text()
@@ -1300,7 +1299,12 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         check=True,
     )
     manifest.write_text(manifest.read_text() + captured.out)
-    assert read_diagnostics(manifest)["stack_source"] == "image+torch"
+    stack_sources = [
+        line
+        for line in manifest.read_text().splitlines()
+        if line.startswith("stack_source=")
+    ]
+    assert stack_sources == ["stack_source=image+torch"]
     observed = json.loads(output.read_text())
     assert observed["stack_source"] == "image+torch"
     assert all(observed[k] == v for k, v in image_stack.TORCH_OVERRIDE.items())

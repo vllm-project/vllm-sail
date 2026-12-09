@@ -42,6 +42,34 @@ def workflow(name):
     return yaml.safe_load(path.read_text())
 
 
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
+def test_workflows_use_english_text(path):
+    for line_number, line in enumerate(path.read_text().splitlines(), start=1):
+        assert not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", line), (
+            f"{path.name}:{line_number}: translate workflow text to English: {line}"
+        )
+
+
+def test_ci_assets_have_no_legacy_device_namespace():
+    legacy = re.compile(r"ppu[-_]dev" + r"ice[-_]")
+    violations = []
+    for directory in (WORKFLOWS, ROOT / "scripts/ci"):
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and (
+                legacy.search(path.name) or legacy.search(path.read_text())
+            ):
+                violations.append(str(path.relative_to(ROOT)))
+    assert not violations, violations
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [".github/workflows/ppu-diagnostics.yaml", "scripts/ci/ppu_ops_probe.py"],
+)
+def test_standalone_diagnostic_assets_are_removed(relative_path):
+    assert not (ROOT / relative_path).exists(), relative_path
+
+
 def checkouts(job):
     return [
         step

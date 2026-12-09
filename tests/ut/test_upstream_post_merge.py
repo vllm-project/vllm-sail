@@ -87,9 +87,6 @@ post_merge = _load_script_module(
 wheel_manifest = _load_script_module(
     "ppu_wheel_manifest_under_test", "scripts/ci/ppu_wheel_manifest.py"
 )
-ops_runner = _load_script_module(
-    "ppu_ops_runner_under_test", "scripts/ci/ppu_ops_runner.py"
-)
 
 
 def _sha(n: int) -> str:
@@ -305,19 +302,6 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
     for mod_name in ("_C", "_moe_C", "_upstream_C", "_upstream_moe_C"):
         assert (prebuilt_dir / f"{mod_name}.abi3.so").is_file()
     assert hashlib.sha256(manifest_toml.read_bytes()).hexdigest() == manifest_sha_before
-
-    # 3. Verify ppu_ops_runner.clean_environment injects candidate SHA only when
-    #    EXPECTED_VLLM_COMMIT != verified_pin.
-    isolated = tmp_path / "isolated-ops"
-    isolated.mkdir()
-    cand_env = ops_runner.clean_environment(
-        {"EXPECTED_VLLM_COMMIT": candidate_sha}, REPO_ROOT, isolated
-    )
-    assert cand_env["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] == candidate_sha
-    pin_env = ops_runner.clean_environment(
-        {"EXPECTED_VLLM_COMMIT": VERIFIED_PIN}, REPO_ROOT, isolated
-    )
-    assert "VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" not in pin_env
 
 
 # ---------------------------------------------------------------------------
@@ -1859,11 +1843,9 @@ def test_review_r7_r8_moe_sum_schema_parity_and_sanitized_build_diagnostics(tmp_
     assert "status=succeeded" in cleaned
 
 
-def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
+def test_review_r2_sub1_no_pin_downgrade_and_fail_closed_manifest(
     tmp_path, monkeypatch
 ):
-    from scripts.ci import ppu_ops_select
-
     sha_a = VERIFIED_PIN
     sha_b = _sha(801)
     sha_c = _sha(802)
@@ -2029,59 +2011,6 @@ def test_review_r2_sub1_no_pin_downgrade_fail_closed_manifest_and_rc_ops_digest(
     assert "inputs.diagnostics_mode == 'public'" in upload_public_diag["if"]
     assert "steps.sanitize_diagnostics.outcome == 'success'" in upload_public_diag["if"]
     assert upload_public_diag["with"]["path"].strip() == "artifacts/build-manifest.txt"
-
-    # 3. Counterexample 3: Both raw and sanitized build-manifest.txt are accepted by
-    #    ppu_ops_select.build_fingerprint (also used by ppu_ops_runner)!
-    sail_sha = _sha(810)
-    vllm_sha = _sha(811)
-    img_digest = "7" * 64
-    full_build_image = f"download.t-head.cn/docker_release/pytorch@sha256:{img_digest}"
-    wheel_man = {"commits": {"vllm": vllm_sha, "vllm-sail": sail_sha}}
-
-    raw_diag_file = tmp_path / "diag-raw.txt"
-    san_diag_file = tmp_path / "diag-sanitized.txt"
-    raw_diag_file.write_text(
-        "\n".join(
-            [
-                "status=succeeded",
-                f"vllm_commit={vllm_sha}",
-                f"vllm_sail_commit={sail_sha}",
-                f"build_image={full_build_image}",
-                "pytorch_sail_arch=ppu_15;ppu_10",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    shutil.copyfile(raw_diag_file, san_diag_file)
-    post_merge.sanitize_build_manifest_file(san_diag_file)
-    post_merge.assert_zero_sensitive_leaks(san_diag_file.read_text(encoding="utf-8"))
-
-    fp_raw = ppu_ops_select.build_fingerprint(
-        ppu_ops_select.read_diagnostics(raw_diag_file),
-        wheel_man,
-        tested_sha=sail_sha,
-        expected_vllm_commit=vllm_sha,
-        build_image=full_build_image,
-    )
-    fp_san = ppu_ops_select.build_fingerprint(
-        ppu_ops_select.read_diagnostics(san_diag_file),
-        wheel_man,
-        tested_sha=sail_sha,
-        expected_vllm_commit=vllm_sha,
-        build_image=full_build_image,
-    )
-    assert fp_san == fp_raw
-    # Wrong digest in sanitized manifest must still fail closed!
-    wrong_image = f"download.t-head.cn/docker_release/pytorch@sha256:{'8' * 64}"
-    with pytest.raises(ValueError, match="Observed build image mismatch"):
-        ppu_ops_select.build_fingerprint(
-            ppu_ops_select.read_diagnostics(san_diag_file),
-            wheel_man,
-            tested_sha=sail_sha,
-            expected_vllm_commit=vllm_sha,
-            build_image=wrong_image,
-        )
 
 
 # ---------------------------------------------------------------------------
