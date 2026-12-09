@@ -43,7 +43,6 @@ model:
     - "3600"
   base_env:
     VLLM_ENGINE_READY_TIMEOUT_S: "3600"
-    VLLM_PROCESS_GROUP_TIMEOUT_M: "60"
 features:
   tool_calling:
     args:
