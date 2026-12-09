@@ -1719,6 +1719,45 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
 
 
 @pytest.mark.parametrize(
+    "filename,expected_skip",
+    [
+        ("docs/guide.md", "true"),
+        ("tests/upstream_reuse/REUSE_MANIFEST.toml", "false"),
+    ],
+)
+def test_validate_without_github_sha_degrades_safely(
+    filename, expected_skip, github_output
+):
+    control, gh, _ = executor_setup()
+    control.env.pop("GITHUB_SHA", None)
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": 1})
+    gh.page("/pulls/7/files", [{"filename": filename, "status": "modified"}])
+    gh.add(
+        "GET",
+        ROOT + f"/git/trees/{SHA}",
+        {
+            "truncated": False,
+            "tree": [
+                {
+                    "path": "scripts/ci/ppu_upstream_reuse.sh",
+                    "mode": "100755",
+                    "type": "blob",
+                    "sha": BLOB,
+                }
+            ],
+        },
+        params={"recursive": 1},
+    )
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == expected_skip
+    assert outputs["upstream_reuse_only"] == "false"
+    assert outputs["pr_head_ref"] == "feature/ci"
+
+
+@pytest.mark.parametrize(
     "files",
     [
         [

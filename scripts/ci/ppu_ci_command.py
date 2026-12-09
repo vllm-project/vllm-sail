@@ -103,13 +103,10 @@ class GitHub:
         }
         attempts = 3 if method == "GET" else 1
         for attempt in range(attempts):
-            req = urllib.request.Request(
-                url, data=payload, method=method, headers=headers
-            )
+            req = urllib.request.Request(url, payload, headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=30) as response:
-                    body = response.read()
-                    hdrs = getattr(response, "headers", None)
+                    body, hdrs = response.read(), getattr(response, "headers", None)
                     enc = hdrs.get("Content-Encoding", "") if hdrs is not None else ""
                 if body and "gzip" in enc.lower():
                     body = gzip.decompress(body)
@@ -599,7 +596,7 @@ class Controller:
         run_all = not skip and not cjson
         fdir = "tests/upstream_reuse/config_fixtures/"
         lnch = "scripts/ci/ppu_upstream_reuse.sh"
-        rm, gh_sha = "tests/upstream_reuse/REUSE_MANIFEST.toml", self.env["GITHUB_SHA"]
+        rm = "tests/upstream_reuse/REUSE_MANIFEST.toml"
         upstream_reuse_only = bool(
             cjson
             and pr["base"]["ref"] == self.default_branch
@@ -607,7 +604,10 @@ class Controller:
                 p == rm or (p.startswith(fdir) and p.endswith(".json")) for p in paths
             )
             and best_effort(
-                lambda: self.tree_entries(h)[lnch] == self.tree_entries(gh_sha)[lnch]
+                lambda: (
+                    self.tree_entries(h)[lnch]
+                    == self.tree_entries(self.env["GITHUB_SHA"])[lnch]
+                )
             )
         )
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
