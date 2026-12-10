@@ -506,7 +506,8 @@ fi
         assert json.loads((output / path).read_bytes()) == {}
 
 
-def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
+@pytest.mark.parametrize("external", [False, True])
+def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external):
     script = tmp_path / "entrypoint.sh"
     # Relocate the fixed infrastructure roots for the offline fixture, without
     # offering a workflow input or runtime env override for physical host paths.
@@ -522,12 +523,15 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
     out = tmp_path / "outputs"
     env = {
         **os.environ,
-        "PR_CANDIDATE": "true",
         "MODEL_ID": "example/model",
+        "ART_NONCE": ART_NONCE,
         "GITHUB_OUTPUT": str(out),
     }
     missing = subprocess.run(
-        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, text=True
+        ["bash", str(script), "recipe-mount-probe"],
+        env=env,
+        capture_output=True,
+        text=True,
     )
     assert (
         missing.returncode != 0
@@ -538,16 +542,79 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path):
     (model / "refs").mkdir(parents=True)
     (model / "refs/main").write_text("a" * 40)
     (model / "snapshots").mkdir()
-    snapshot = dataset / "checkpoints/one-model"
-    snapshot.mkdir(parents=True)
-    (model / "snapshots" / ("a" * 40)).symlink_to(snapshot)
+    snapshot = model / "snapshots" / ("a" * 40)
+    if external:
+        checkpoint = dataset / "checkpoints/one-model"
+        checkpoint.mkdir(parents=True)
+        snapshot.symlink_to(checkpoint)
+    else:
+        snapshot.mkdir()
     (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    probe = subprocess.run(
+        ["bash", str(script), "recipe-mount-probe"],
+        env=env,
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert not out.exists()
+    log_dir = tmp_path / "logs"
+    job = log_dir / "mount-probe"
+    job.mkdir(parents=True)
+    (job / "monitor.log").write_text(f"[worker-0] {probe.stdout}" * 2)
+    # The CPU orchestration container has the receipt, but no model NAS.
+    dataset.rename(tmp_path / "worker-datasets")
     subprocess.run(
-        ["bash", str(script), "recipe-mounts"], env=env, capture_output=True, check=True
+        ["bash", str(script), "recipe-mounts"],
+        env={
+            **env,
+            "PR_CANDIDATE": "true",
+            "MOUNT_LOG_DIR": str(log_dir),
+            "MOUNT_JOB_NAME": job.name,
+        },
+        capture_output=True,
+        check=True,
     )
     mounts = out.read_text().strip().removeprefix("volumes=").split(",")
-    assert len(mounts) == 4 and f"{dataset}:{dataset}:ro" not in mounts
-    assert f"{snapshot}:{snapshot}:ro" in mounts
+    hf = dataset / "hf_cache"
+    gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
+    assert mounts[:2] == [f"{hf}:{hf}:ro", f"{gsm}:{gsm}:ro"]
+    assert mounts[2].endswith(":rw")
+    assert mounts[3:] == ([f"{checkpoint}:{checkpoint}:ro"] if external else [])
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        "",
+        f"[worker-0] PPU_RECIPE_MOUNT {'0' * 32} -\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets/checkpoints/../hf_cache\n",
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} -\n"
+        f"[worker-0] PPU_RECIPE_MOUNT {ART_NONCE} /nas_aisw/datasets/checkpoints/another\n",
+    ],
+)
+def test_pr_nightly_rejects_missing_or_invalid_mount_receipt(tmp_path, receipt):
+    job = tmp_path / "mount-probe"
+    job.mkdir()
+    (job / "monitor.log").write_text(receipt)
+    out = tmp_path / "outputs"
+    result = subprocess.run(
+        ["bash", str(ENTRYPOINT), "recipe-mounts"],
+        env={
+            **os.environ,
+            "ART_NONCE": ART_NONCE,
+            "PR_CANDIDATE": "true",
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "MOUNT_JOB_NAME": job.name,
+            "GITHUB_OUTPUT": str(out),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert not out.exists()
+    assert str(tmp_path) not in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -593,11 +660,11 @@ def test_pr_nightly_810e_checkpoint_mount_fails_closed(tmp_path, case):
             (second / "config.json").write_text("{}")
     out = tmp_path / "outputs"
     result = subprocess.run(
-        ["bash", str(script), "recipe-mounts"],
+        ["bash", str(script), "recipe-mount-probe"],
         env={
             **os.environ,
-            "PR_CANDIDATE": "true",
             "MODEL_ID": model,
+            "ART_NONCE": ART_NONCE,
             "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890"
             if case == "m890"
             else "zhenwu_810e",
@@ -608,10 +675,7 @@ def test_pr_nightly_810e_checkpoint_mount_fails_closed(tmp_path, case):
     )
     if case in {"single", "alias"}:
         assert result.returncode == 0, result.stderr
-        mounts = out.read_text().strip().removeprefix("volumes=").split(",")
-        assert len(mounts) == 4
-        assert mounts[-1] == f"{checkpoint}:{checkpoint}:ro"
-        assert f"{dataset}:{dataset}:ro" not in mounts
+        assert result.stdout == f"PPU_RECIPE_MOUNT {ART_NONCE} {checkpoint}\n"
     else:
         assert result.returncode == 2 and not out.exists()
         assert str(tmp_path) not in result.stderr

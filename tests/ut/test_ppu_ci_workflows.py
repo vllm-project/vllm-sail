@@ -2900,6 +2900,14 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         assert expression(upload["if"], context)
         assert expression(gate["if"], context) == (status == "fail")
     step = next(s for s in steps if s.get("id") == "recipe")
+    probe = next(s for s in steps if s.get("id") == "mount-probe")
+    scheduled_budget = expression(
+        job["timeout-minutes"], {"inputs.selected_matrix": ""}
+    )
+    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
+    assert scheduled_budget == 350
+    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
+    assert "execution_timeout_minutes" not in probe["with"]
     for hardware, key, light_perf, expected in (
         ("zhenwu_m890", "deepseek-v4.1-flash", False, (210, 120, "110")),
         ("zhenwu_m890", "deepseek-v4.1-flash", True, (210, 120, "")),
@@ -2916,8 +2924,7 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
         exec_m = expression(step["with"]["execution_timeout_minutes"], ctx)
         inner_m = expression(step["env"]["SAIL_K8S_RECIPE_TIMEOUT_MINUTES"], ctx)
         assert (queue_m, exec_m, inner_m) == expected
-        assert queue_m + exec_m < job["timeout-minutes"]
-    assert job["timeout-minutes"] == 350
+        assert queue_m + exec_m < scheduled_budget
 
 
 @pytest.mark.parametrize(
@@ -5384,7 +5391,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
-            ("source_rel", "trusted_rel"),
+            ("trusted_rel", "source_rel"),
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
