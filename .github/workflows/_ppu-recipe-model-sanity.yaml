@@ -223,6 +223,7 @@ jobs:
         env:
           READY_EPOCH: ${{ needs.prepare.outputs.ready_epoch }}
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
+          PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
           PR_MODE: ${{ inputs.pr_mode }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
         run: |
@@ -249,6 +250,14 @@ jobs:
           [[ "${art_nonce}" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::Failed to generate artifact nonce"; exit 1; }
           echo "::add-mask::${log_dir}"
           echo "::add-mask::${art_nonce}"
+
+          # Recipe log recovery uses the only job directory when job_name is empty.
+          if [[ "$PR_CANDIDATE" == true ]]; then
+            mount_log_dir="$(mktemp -d "${log_dir%/*}/ppu-k8s-mount-log-XXXXXX")"
+            printf '::add-mask::%s\n' "$mount_log_dir"
+            chmod 0700 "$mount_log_dir"
+            printf 'mount_log_dir=%s\n' "$mount_log_dir" >> "$GITHUB_OUTPUT"
+          fi
 
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-artifacts.XXXXXX")"
           public="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-public.XXXXXX")"
@@ -338,7 +347,7 @@ jobs:
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 15
           source_dir: /workspace/staged
-          log_dir: ${{ steps.runtime.outputs.log_dir }}/mounts
+          log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
           job_suffix: recipe-mount-probe
           default_nas_mounts: none
           host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
@@ -351,7 +360,7 @@ jobs:
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
-          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.log_dir }}/mounts
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
           MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
         run: bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mounts
 

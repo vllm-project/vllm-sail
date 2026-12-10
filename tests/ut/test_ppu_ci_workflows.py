@@ -7088,7 +7088,10 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
     )
 
 
-def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
+@pytest.mark.parametrize("pr_candidate", ["true", "false"])
+def test_nightly_recipe_runtime_step_masks_all_private_directories(
+    tmp_path, pr_candidate
+):
     steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     runtime = next(s for s in steps if s.get("id") == "runtime")
     ws = tmp_path / "workspace"
@@ -7105,6 +7108,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",
@@ -7137,6 +7141,16 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
     ):
         assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
 
+    assert runtime["env"]["PR_CANDIDATE"] == "${{ inputs.selected_matrix != '' }}"
+    if pr_candidate == "true":
+        probe_logs = Path(outputs["mount_log_dir"])
+        recipe_logs = Path(outputs["log_dir"])
+        assert probe_logs != recipe_logs and probe_logs.parent == recipe_logs.parent
+        assert probe_logs.is_dir() and probe_logs.stat().st_mode & 0o777 == 0o700
+        assert str(probe_logs) in masked
+    else:
+        assert "mount_log_dir" not in outputs
+
     # The blocking file makes mkdir exit under bash -e. The mask must already
     # have been emitted before that failure, regardless of mkdir's diagnostic.
     blocked_ws = tmp_path / "blocked-workspace"
@@ -7153,6 +7167,7 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(gh_out_fail),
             "GITHUB_RUN_ID": "91234",
+            "PR_CANDIDATE": pr_candidate,
             "GITHUB_RUN_ATTEMPT": "2",
             "BUILD_RUN_ID": "91234",
             "PR_MODE": "false",

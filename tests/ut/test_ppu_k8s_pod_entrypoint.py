@@ -557,6 +557,22 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     )
     assert invalid.returncode == 2 and not invalid.stdout
     (model / "refs/main").write_text(revision)
+    if external:
+        snapshot.unlink()
+        snapshot.symlink_to(tmp_path)
+        outside = subprocess.run(
+            ["bash", str(script), "recipe-mount-probe"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert outside.returncode == 2 and not outside.stdout
+        assert (
+            outside.stderr.strip()
+            == "Resolved snapshot is not a permitted checkpoint mount"
+        )
+        snapshot.unlink()
+        snapshot.symlink_to(checkpoint)
     probe = subprocess.run(
         ["bash", str(script), "recipe-mount-probe"],
         env=env,
@@ -568,7 +584,8 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     log_dir = tmp_path / "logs"
     job = log_dir / "mount-probe"
     job.mkdir(parents=True)
-    (job / "monitor.log").write_text(f"[worker-0] {probe.stdout}" * 2)
+    receipt = f"[worker-0] {probe.stdout.rstrip()}"
+    (job / "monitor.log").write_bytes(f"{receipt}\r\n{receipt}\n".encode())
     # The CPU orchestration container has the receipt, but no model NAS.
     dataset.rename(tmp_path / "worker-datasets")
     subprocess.run(

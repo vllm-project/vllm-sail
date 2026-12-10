@@ -78,7 +78,10 @@ PY
         if [[ "$snapshot" == "$hf_home/"* ]]; then
             snapshot=-
         else
-            valid_checkpoint_path "$snapshot" || exit 2
+            if ! valid_checkpoint_path "$snapshot"; then
+                echo 'Resolved snapshot is not a permitted checkpoint mount' >&2
+                exit 2
+            fi
         fi
         printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
         exit 0
@@ -91,7 +94,7 @@ PY
         log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
         prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
         if [[ ! -f "$log_file" || -L "$log_file" ]] ||
-            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
+            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
             { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "$snapshot"; }; then
             echo 'Missing or invalid scoped PR model mounts from the probe' >&2
             exit 2
