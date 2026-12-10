@@ -38,6 +38,7 @@ SETUP = (
 )
 LIGHT_PERF = (
     "light_perf_measurement_failed",
+    "light_perf_measurement_oom",
     "light_perf_measurement_timeout",
     "light_perf_measurement_unstable",
     "light_perf_regression",
