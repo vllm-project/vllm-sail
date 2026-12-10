@@ -553,16 +553,17 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
 
 
 @pytest.mark.parametrize(
-    "kind, routing, capture",
+    "kind, routing, capture, oom",
     [
-        ("groups", "zipf", False),
-        ("groups", "balanced", False),
-        ("preset", "zipf", False),
-        ("preset", "zipf", True),
+        ("groups", "zipf", False, False),
+        ("groups", "balanced", False, False),
+        ("preset", "zipf", False, False),
+        ("preset", "zipf", True, False),
+        ("preset", "zipf", False, True),
     ],
 )
 def test_run_light_perf_with_both_policy_formats(
-    tmp_path, monkeypatch, modules, kind, routing, capture
+    tmp_path, monkeypatch, modules, kind, routing, capture, oom
 ):
     recipe, runner = modules
     source = tmp_path / "source"
@@ -645,7 +646,9 @@ def test_run_light_perf_with_both_policy_formats(
     }
     for name, module in imports.items():
         monkeypatch.setitem(sys.modules, name, module)
-    launch = Mock()
+    launch = Mock(
+        side_effect=runner.BenchmarkOutOfMemory("rank 3 OOM") if oom else None
+    )
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     monkeypatch.setattr(runner, "run_benchmark", launch)
     measurements = Mock(return_value=baseline["metrics"])
@@ -659,7 +662,7 @@ def test_run_light_perf_with_both_policy_formats(
         local_checkpoint=None,
         assets_map=None,
     )
-    assert runner.run(args) == 0
+    assert runner.run(args) == (1 if oom else 0)
     launch.assert_called_once()
     command = launch.call_args.args[0]
     assert command[command.index("--routing") + 1] == routing
@@ -669,6 +672,15 @@ def test_run_light_perf_with_both_policy_formats(
         assert launch.call_args.kwargs["cwd"] == args.results_dir
     else:
         assert runner.VLLM_CLI_MODULE in command
+    summary = json.loads((args.results_dir / "summary.json").read_text())
+    if oom:
+        measurements.assert_not_called()
+        assert summary == {
+            "status": "fail",
+            "failure_reason": "light_perf_measurement_oom",
+            "cases": [],
+        }
+        return
     measurements.assert_called_once_with(
         args.results_dir / "prefill.json",
         dict.fromkeys(baseline["metrics"], []),
@@ -676,7 +688,6 @@ def test_run_light_perf_with_both_policy_formats(
         routing=routing,
         sample_count=6 if kind == "preset" else 100,
     )
-    summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
     if capture:
         captured = json.loads((args.results_dir / baseline_path.name).read_text())
@@ -1052,6 +1063,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         ("empty", "success", "success", "light_perf_measurement_failed"),
         ("pass", "success", "failure", "private_retention_failed"),
         ("pass", "success", "success", "not_applicable"),
+        ("oom", "failure", "success", "light_perf_measurement_oom"),
         ("timeout", "failure", "success", "light_perf_measurement_timeout"),
     ],
 )
@@ -1130,6 +1142,7 @@ def test_isolated_publisher_emits_verdict_without_private_details(
         ("model_cache_check_failed", "model_cache_check"),
         ("private_retention_failed", "private_retention"),
         ("light_perf_config_mismatch", "runtime_setup"),
+        ("light_perf_measurement_oom", "lightweight performance regression"),
         ("light_perf_measurement_timeout", "lightweight performance regression"),
         ("light_perf_regression", "lightweight performance regression"),
         ("unexpected", "unknown"),
@@ -1176,6 +1189,49 @@ def test_light_perf_timeout_or_cancellation_stops_launcher(
     assert len(processes) == 1
     assert processes[0].returncode in (-signal.SIGTERM, -signal.SIGKILL)
     assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
+
+
+def test_light_perf_rank_oom_stops_hung_launcher(tmp_path, monkeypatch, modules):
+    _, runner = modules
+    launch = subprocess.Popen
+    processes = []
+
+    def track(*args, **kwargs):
+        process = launch(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", track)
+    monkeypatch.setattr(runner, "BENCHMARK_TIMEOUT_S", 10)
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys, time\n"
+        "sys.stderr.write('[rank3]: torch.OutOf')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(1.2)\n"
+        "sys.stderr.write('MemoryError: CUDA out of memory\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(60)\n",
+    ]
+    with (
+        (tmp_path / "prefill.log").open("w") as log,
+        pytest.raises(runner.BenchmarkOutOfMemory, match="rank 3"),
+    ):
+        runner.run_benchmark(argv, os.environ, log)
+    assert len(processes) == 1
+    assert processes[0].returncode in (-signal.SIGTERM, -signal.SIGKILL)
+
+
+def test_light_perf_ignores_recovered_oom_warning(tmp_path, modules):
+    _, runner = modules
+    argv = [
+        sys.executable,
+        "-c",
+        "print('[rank0]: WARNING recovered from CUDA out of memory')",
+    ]
+    with (tmp_path / "prefill.log").open("w") as log:
+        runner.run_benchmark(argv, os.environ, log)
 
 
 @pytest.mark.parametrize(
