@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
     VLLM_SAIL_DISABLE_MEGA_MHC: bool = False
+    VLLM_SAIL_SPARSE_MLA_FP8_PREFILL: bool = False
     VLLM_SAIL_USE_TRITON_INT8_QUANT: bool = True
     VLLM_SAIL_FP8_LOAD_POLICY: str | None = None
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
@@ -517,6 +518,27 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         description=(
             "Select the Qwen4Exp QSA sparse-attention kernel (`cuda` selects "
             "FA3's QSA path when supported)."
+        ),
+    ),
+    # Sparse-MQA (DSA) prefill kernel, model-independent: upstream routes every
+    # prefill token through the FP8 sparse decode kernel on the mixed-batch
+    # route (fewer than 32 query heads per rank; e.g. Kimi K3.1-Pro TP8).
+    # True -> take the separate prefill/decode path (FP8->BF16 upconverted
+    # workspace) and run its prefill chunks through
+    # flash_mla.flash_mla_sparse_quantized_fwd (native Q8/KV8 E4M3, in-kernel
+    # quantization of the bf16 gather) on PPU sm89+, mirroring sglang-for-sail's
+    # Q8KV8 sparse prefill. Default OFF (opt-in) until the PPU gsm8k and trace
+    # comparison confirm accuracy and the win.
+    _bool_spec(
+        "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Run the sparse-MQA prefill chunks of `fp8_ds_mla` models through "
+            "flash_mla quantized (Q8/KV8 E4M3) attention instead of the FP8 "
+            "mixed-batch decode kernel; requires the 512+64 MLA head layout, "
+            "topk a multiple of 64 and at most 2176, Zhenwu M890 (capability "
+            "8.9) and a compatible `flash_mla` wheel."
         ),
     ),
     _bool_spec(
