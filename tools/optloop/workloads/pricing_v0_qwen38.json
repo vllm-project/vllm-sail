@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "fixture": "qwen38-fp8-tp4-eager",
+  "max_num_seqs": 8,
+  "max_model_len": 24576,
+  "warmup": 2,
+  "reps": 8,
+  "seed": 0,
+  "shapes": [
+    {"name": "prefill-16k", "prompt_tokens": 16384, "max_tokens": 1, "concurrency": 1, "weight": 0.35},
+    {"name": "decode-512", "prompt_tokens": 16, "max_tokens": 512, "concurrency": 1, "weight": 0.35},
+    {"name": "batch8-decode", "prompt_tokens": 512, "max_tokens": 256, "concurrency": 8, "weight": 0.3}
+  ]
+}

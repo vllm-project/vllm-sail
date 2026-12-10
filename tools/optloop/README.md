@@ -17,7 +17,11 @@ This is an **inner-loop** gate. It does not replace merge gates
   fingerprint.
 - `record.py` — record a baseline against a running server.
 - `judge.py` — judge a candidate server against a baseline file.
-- `_common.py` — shared client + KL math (stdlib only).
+- `price_record.py` — record a PERFORMANCE baseline for a declared workload.
+- `price_judge.py` — price a candidate against a perf baseline.
+- `workloads/pricing_v0_*.json` — declared pricing shapes with weights.
+  Committed; sha256 is part of every perf baseline fingerprint.
+- `_common.py` — shared client + KL math + timing helpers (stdlib only).
 
 ## Usage
 
@@ -47,6 +51,47 @@ at record time by re-scoring every sequence under concurrent submission
 (different batch compositions). `--kl <nats>` overrides it explicitly for
 "trade accuracy for speed" decisions; the override is logged in the report.
 
+## Performance pricing (M3-v0)
+
+After a candidate PASSes the numerical gate, price it against a perf baseline
+recorded on the same workload:
+
+```bash
+# 1. Record a perf baseline (once per model x chip x config fingerprint)
+python tools/optloop/price_record.py \
+  --url http://localhost:8199 --model qwen25-15b \
+  --workload tools/optloop/workloads/pricing_v0_15b.json \
+  --model-path /path/to/checkpoint --config-tag "tp1-eager-..." \
+  --out $REPORTS_ROOT/perf-baseline-qwen25-15b-m890p-<confighash>.jsonl
+
+# 2. Price a candidate (only if judge.py exited 0)
+python tools/optloop/price_judge.py \
+  --url http://localhost:8199 --model qwen25-15b \
+  --baseline $REPORTS_ROOT/perf-baseline-...jsonl \
+  --workload tools/optloop/workloads/pricing_v0_15b.json \
+  --report $REPORTS_ROOT/price-<candidate>.json
+```
+
+Each shape runs warmup reps (discarded; first-request JIT) then R timed reps,
+round-robin interleaved across shapes. The shape metric is the makespan of its
+concurrent request group (`ignore_eos` keeps output lengths fixed). Weighted
+`cost = sum(weight x makespan)`.
+
+Verdict line + exit code: `0=PASS` (includes within-noise), `1=REGRESSION`,
+`2=INCONCLUSIVE` (fingerprint drift, failed requests, cv > 0.15 on either
+side — increase reps or wait for a free card).
+
+Decision band = `max(z x delta_se, floor x cost_baseline)` with `z=3` and
+`--floor` default 0.02 (relative floor guards against se underestimating
+correlated drift; overrides are logged like `--kl`). **PASS does not mean
+faster**: gains inside the band are never claimed (`gain_claimed=0`). A
+per-shape guard fails any single shape regressing beyond
+`max(z x se_delta, 10% of its baseline mean)`, so a flat weighted sum cannot
+carry a tail regression.
+
+Deferred beyond v0: trace-derived shape weights, asys kernel attribution,
+cache-cold (L2-flush / pre-image) protocols.
+
 ## Discipline
 
 - Baseline files are immutable once recorded. Candidates always compare to
@@ -65,7 +110,7 @@ at record time by re-scoring every sequence under concurrent submission
 ## Tests
 
 ```bash
-.venv-test/bin/python -m pytest tests/ut/test_optloop_judge.py -q
+.venv-test/bin/python -m pytest tests/ut/test_optloop_judge.py tests/ut/test_optloop_price.py -q
 ```
 
-CPU-only synthetic logprob fixtures; part of the torch-free merge gate.
+CPU-only synthetic logprob/timing fixtures; part of the torch-free merge gate.

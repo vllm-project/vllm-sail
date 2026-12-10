@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "fixture": "qwen25-15b-tp1-eager",
+  "max_num_seqs": 256,
+  "max_model_len": 24576,
+  "warmup": 2,
+  "reps": 10,
+  "seed": 0,
+  "shapes": [
+    {"name": "prefill-8k", "prompt_tokens": 8192, "max_tokens": 1, "concurrency": 1, "weight": 0.4},
+    {"name": "decode-256", "prompt_tokens": 16, "max_tokens": 256, "concurrency": 1, "weight": 0.4},
+    {"name": "mixed-b4", "prompt_tokens": 2048, "max_tokens": 128, "concurrency": 4, "weight": 0.2}
+  ]
+}
