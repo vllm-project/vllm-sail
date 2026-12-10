@@ -206,8 +206,8 @@ Repository writers can request real-weight Nightly accuracy coverage on a PR:
 
 - Single case: `/ci run nightly <case>`
 - Multiple cases: `/ci run nightly <case1>,<case2>` (comma- or space-separated)
-- Full Recipe Nightly matrix: `/ci run nightly all` (runs all Recipe
-  `model_sanity` policies, matching scheduled Recipe Nightly)
+- Full Recipe Nightly matrix: `/ci run nightly all` (runs the scheduled Recipe
+  `model_sanity` matrix)
 
 Use a Recipe policy slug with a `model_sanity` tier (for example, `glm-5.3`).
 Legacy accuracy case IDs are retired from PR Nightly and are rejected. Both
@@ -256,8 +256,9 @@ coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
-checked-in baseline. The scheduled lane is controlled by
-`SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`.
+checked-in baseline. The default-branch cron also runs Light Perf when
+`PPU_RECIPE_PUBLIC_ENABLED=true`, through `SCHEDULED_LIGHT_PERF_ENABLED` in
+`ppu-accuracy-nightly.yaml`.
 
 To see the complete M890 benchmark command before running it, resolve the
 policy's `prefill_light_perf` preset from the repository root.

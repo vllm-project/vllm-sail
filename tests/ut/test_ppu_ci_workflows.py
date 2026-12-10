@@ -2250,6 +2250,7 @@ def test_accuracy_nightly_routes_selected_models(
         "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'" in jobs["recipe-model-sanity"]["if"]
     )
     recipe_enabled = enabled.lower() == "true"
+    scheduled_recipe_enabled = event == "schedule" and recipe_enabled
     script = selector["run"].replace("python3 -", f'"{sys.executable}" -', 1)
     result = run_shell(
         script,
@@ -2259,9 +2260,10 @@ def test_accuracy_nightly_routes_selected_models(
             **os.environ,
             "MODELS": models,
             "RECIPE_PUBLIC_ENABLED": enabled,
-            "SCHEDULED_RECIPE_ENABLED": str(
-                event == "schedule" and recipe_enabled
-            ).lower(),
+            "SCHEDULED_RECIPE_ENABLED": str(scheduled_recipe_enabled).lower(),
+            "SCHEDULED_LIGHT_PERF_ENABLED": selector["env"][
+                "SCHEDULED_LIGHT_PERF_ENABLED"
+            ],
         },
     )
     assert jobs["build"]["needs"] == "select"
@@ -2327,7 +2329,7 @@ def test_accuracy_nightly_routes_selected_models(
         )
     assert "accuracy" not in jobs
     assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
-        models.strip() == "light_perf:deepseek-v4.1-flash"
+        scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
     )
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
