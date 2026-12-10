@@ -348,6 +348,83 @@ def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
     assert probe["with"]["image"] == recipe["with"]["image"]
 
 
+@pytest.mark.parametrize(
+    "worker_log, exit_code, termination, expected",
+    [
+        (
+            "[worker-0] Cannot resolve HF cache snapshot in the mount probe",
+            2,
+            "Error",
+            "hf_snapshot_unresolved",
+        ),
+        (
+            "2026-12-10T00:00:00.123Z HF cache or GSM8K directory is unavailable in the mount probe",
+            2,
+            "Error",
+            "nas_directory_unavailable",
+        ),
+        (
+            "[worker-0] bash: /private/staged/scripts/ci/ppu_k8s_pod_entrypoint.sh: No such file or directory",
+            127,
+            "Error",
+            "probe_entrypoint_unavailable",
+        ),
+        ("unrecognized private line", 137, "OOMKilled", "worker_oom_killed"),
+        ("unrecognized private line", 2, "Error", "probe_exit_2"),
+        (
+            "unrecognized private line",
+            [],
+            "private string",
+            "probe_termination_unclassified",
+        ),
+        (None, None, None, "probe_log_unavailable"),
+    ],
+)
+def test_preview_mount_diagnostics_emits_only_a_reason_code(
+    tmp_path, worker_log, exit_code, termination, expected
+):
+    recipe = yaml.safe_load(
+        (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()
+    )
+    steps = recipe["jobs"]["sanity"]["steps"]
+    step = next(
+        s for s in steps if s.get("name") == "Classify preview mount probe failure"
+    )
+    assert step["if"] == (
+        "failure() && steps.mount-probe.outcome == 'failure' && "
+        "github.ref == 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke'"
+    )
+    assert steps[steps.index(step) - 1]["id"] == "mount-probe"
+    assert steps[steps.index(step) + 1]["id"] == "mounts"
+    job = "private-probe"
+    directory = tmp_path / job
+    directory.mkdir()
+    if worker_log is not None:
+        detail = {
+            "pod": f"{job}-worker-0",
+            "node": "private-node",
+            "init_containers": [],
+            "containers": [
+                {
+                    "name": "worker",
+                    "termination": {"reason": termination, "exit_code": exit_code},
+                }
+            ],
+        }
+        (directory / "monitor.log").write_text(
+            f"private strings and paths\n{worker_log}\nWorker pod status: {json.dumps(detail)}\n"
+        )
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        env={**os.environ, "MOUNT_LOG_DIR": str(tmp_path), "MOUNT_JOB_NAME": job},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == f"PR_NIGHTLY_MOUNT_PROBE_DIAGNOSTIC={expected}\n"
+    assert result.stderr == ""
+
+
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     recipe = yaml.safe_load(
         (ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml").read_text()

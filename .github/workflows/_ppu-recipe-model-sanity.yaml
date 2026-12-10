@@ -345,6 +345,93 @@ jobs:
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
 
+      - name: Classify preview mount probe failure
+        if: failure() && steps.mount-probe.outcome == 'failure' && github.ref == 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke'
+        env:
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.log_dir }}/mounts
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
+        run: |
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import stat
+          from pathlib import Path
+
+          messages = {
+              "HF cache or GSM8K directory is unavailable in the mount probe": "nas_directory_unavailable",
+              "Cannot resolve HF cache snapshot in the mount probe": "hf_snapshot_unresolved",
+              "Cannot resolve scoped 810E checkpoint in the mount probe": "checkpoint_unresolved",
+          }
+
+
+          def classify():
+              job = os.environ.get("MOUNT_JOB_NAME", "")
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", job):
+                  return "probe_job_unavailable"
+              root = os.environ.get("MOUNT_LOG_DIR", "")
+              if not root.startswith("/"):
+                  return "probe_log_unavailable"
+              directory = Path(root) / job
+              log = directory / "monitor.log"
+              try:
+                  if directory.is_symlink() or not stat.S_ISREG(log.lstat().st_mode):
+                      return "probe_log_unavailable"
+                  with log.open("rb") as stream:
+                      stream.seek(max(0, os.fstat(stream.fileno()).st_size - 512 * 1024))
+                      lines = stream.read(512 * 1024).decode("utf-8", errors="replace").splitlines()
+              except OSError:
+                  return "probe_log_unavailable"
+
+              terminations = {}
+              for line in lines:
+                  if line.startswith("[worker-0] "):
+                      message = line.removeprefix("[worker-0] ")
+                  else:
+                      message = re.sub(r"^\d{4}-\d\d-\d\dT[0-9:.]+Z ", "", line)
+                      if message == line:
+                          message = ""
+                  if message in messages:
+                      return messages[message]
+                  if re.fullmatch(r"bash: .*/scripts/ci/ppu_k8s_pod_entrypoint\.sh: No such file or directory", message):
+                      return "probe_entrypoint_unavailable"
+                  prefix = "Worker pod status: "
+                  if not line.startswith(prefix):
+                      continue
+                  try:
+                      status = json.loads(line.removeprefix(prefix))
+                      if status["pod"] != f"{job}-worker-0":
+                          continue
+                      for container in status["init_containers"]:
+                          if (container.get("termination") or {}).get("exit_code", 0):
+                              terminations["init"] = container["termination"]
+                      for container in status["containers"]:
+                          termination = container.get("termination")
+                          if container["name"] == "worker" and isinstance(termination, dict):
+                              terminations["worker"] = termination
+                  except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                      continue
+
+              if "init" in terminations:
+                  return "worker_init_failed"
+              worker = terminations.get("worker", {})
+              if worker.get("reason") == "OOMKilled":
+                  return "worker_oom_killed"
+              exit_code = worker.get("exit_code")
+              if type(exit_code) is not int:
+                  return "probe_termination_unclassified"
+              return {
+                  2: "probe_exit_2",
+                  126: "worker_command_not_executable",
+                  127: "worker_command_not_found",
+                  137: "worker_exit_137",
+                  143: "worker_exit_143",
+              }.get(exit_code, "probe_termination_unclassified")
+
+
+          print("PR_NIGHTLY_MOUNT_PROBE_DIAGNOSTIC=" + classify())
+          PY
+
       - name: Set the Recipe worker mounts
         id: mounts
         env:
