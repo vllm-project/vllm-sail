@@ -4542,8 +4542,35 @@ def _validate_forward_command(raw: Any, *, context: str) -> None:
             ):
                 raise ValidationError(f"{context}: expected unique NAME=SHAPE cases")
             case_names.add(name)
+        elif flag in {"--seed", "--iters", "--samples"}:
+            minimum = 0 if flag == "--seed" else 1
+            try:
+                valid = value is not None and int(value) >= minimum
+            except ValueError:
+                valid = False
+            if not valid:
+                requirement = "non-negative" if minimum == 0 else "positive"
+                raise ValidationError(
+                    f"{context}: {flag} must be a {requirement} integer"
+                )
+        elif flag == "--kv-len-jitter":
+            try:
+                valid = value is not None and 0 <= float(value) < 1
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValidationError(f"{context}: --kv-len-jitter must be in [0, 1)")
+        elif flag == "--exclude-sampler" and value is not None:
+            raise ValidationError(f"{context}: --exclude-sampler takes no value")
     if not case_names:
         raise ValidationError(f"{context}: at least one --case is required")
+    routing_modes = [value for flag, value, _ in entries if flag == "--routing"]
+    if not routing_modes or any(
+        mode not in {"real", "balanced", "zipf"} for mode in routing_modes
+    ):
+        raise ValidationError(
+            f"{context}: --routing must explicitly select real, balanced, or zipf"
+        )
 
 
 def _validate_draft_asset(
@@ -5474,19 +5501,32 @@ def _build_vllm_serve_parser() -> argparse.ArgumentParser:
         return cli_args.make_arg_parser(argparse_utils.FlexibleArgumentParser())
 
 
+def _build_vllm_forward_parser(*, load_plugins: bool = True) -> argparse.ArgumentParser:
+    """Build the parser used by ``vllm bench forward``."""
+    if load_plugins:
+        importlib.import_module("vllm.plugins").load_general_plugins()
+    argparse_utils = importlib.import_module("vllm.utils.argparse_utils")
+    parser = argparse_utils.FlexibleArgumentParser(add_help=False)
+    importlib.import_module("vllm.benchmarks.forward.main").add_cli_args(parser)
+    return parser
+
+
 def validate_flags_with_parser(
     parser: argparse.ArgumentParser,
     flags: list[str],
     *,
     context: str,
+    subcommand: str = "serve",
 ) -> None:
     """Validate every ``--flag`` and parsed types/choices against an argparse parser."""
     option_actions = getattr(parser, "_option_string_actions", {})
     for flag, _, _ in _parse_flag_entries(flags):
         if flag not in option_actions:
-            raise ValidationError(f"{context}: unknown vLLM serve flag {flag!r}")
+            raise ValidationError(f"{context}: unknown vLLM {subcommand} flag {flag!r}")
 
-    has_positional = any(not action.option_strings for action in parser._actions)
+    has_positional = subcommand == "serve" and any(
+        not action.option_strings for action in parser._actions
+    )
     test_argv = ["placeholder/model", *flags] if has_positional else list(flags)
     orig_error = parser.error
     errors: list[str] = []
@@ -5563,8 +5603,8 @@ def _collect_all_recipe_flag_sets(
     recipe: dict[str, Any],
     *,
     catalog_entries: Sequence[dict[str, Any]] | None = None,
-) -> list[tuple[str, list[str]]]:
-    sets: list[tuple[str, list[str]]] = []
+) -> list[tuple[str, str, list[str]]]:
+    sets: list[tuple[str, str, list[str]]] = []
     entries = (
         list(catalog_entries)
         if catalog_entries is not None
@@ -5579,10 +5619,17 @@ def _collect_all_recipe_flag_sets(
             if pname is None
             else f"{recipe_path.name}:{vname}:{hw}:{pname}"
         )
-        sub_flags, _ = _validate_resolved_topology_and_placeholders(
-            item["resolved"], context=label, base_env={}
-        )
-        sets.append((label, sub_flags))
+        resolved = item["resolved"]
+        if resolved["argv"][:3] == _FORWARD_BENCH_PREFIX:
+            forward_args, _ = substitute_validation_placeholders(
+                resolved["argv"][3:], resolved["server_env"]
+            )
+            sets.append(("bench forward", label, forward_args))
+        else:
+            sub_flags, _ = _validate_resolved_topology_and_placeholders(
+                resolved, context=label, base_env={}
+            )
+            sets.append(("serve", label, sub_flags))
         if (
             pname is None
             and vname == "default"
@@ -5601,7 +5648,7 @@ def _collect_all_recipe_flag_sets(
             fs_flags, _ = _validate_resolved_topology_and_placeholders(
                 fs_res, context=f"{recipe_path.name}:{hw}:fast_sanity_2l", base_env={}
             )
-            sets.append((f"{recipe_path.name}:{hw}:fast_sanity_2l", fs_flags))
+            sets.append(("serve", f"{recipe_path.name}:{hw}:fast_sanity_2l", fs_flags))
 
     for feat_name, feat_cfg in recipe.get("features", {}).items():
         if "modes" in feat_cfg:
@@ -5610,13 +5657,17 @@ def _collect_all_recipe_flag_sets(
                     list(mode_cfg.get("args", [])), {}
                 )
                 sets.append(
-                    (f"{recipe_path.name}:feature:{feat_name}.{mode_name}", sub_f)
+                    (
+                        "serve",
+                        f"{recipe_path.name}:feature:{feat_name}.{mode_name}",
+                        sub_f,
+                    )
                 )
         else:
             sub_f, _ = substitute_validation_placeholders(
                 list(feat_cfg.get("args", [])), {}
             )
-            sets.append((f"{recipe_path.name}:feature:{feat_name}", sub_f))
+            sets.append(("serve", f"{recipe_path.name}:feature:{feat_name}", sub_f))
     return sets
 
 
@@ -5825,7 +5876,7 @@ def validate_paths(
             raise ValidationError(f"{path}: unsupported schema_version {schema!r}")
         validated.append(str(path))
 
-    expanded_flag_sets: list[tuple[str, list[str]]] = []
+    expanded_flag_sets: list[tuple[str, str, list[str]]] = []
     checked_combinations = 0
     for rpath, rdoc in recipe_items:
         if rdoc["ppu"]["framework"] != "vllm":
@@ -5838,28 +5889,35 @@ def validate_paths(
             _collect_all_recipe_flag_sets(rpath, rdoc, catalog_entries=entries)
         )
 
-    parser_checked = False
     checked_flag_sets = 0
-    if recipe_items and vllm_parser_mode != "skip":
-        active_parser = parser
-        if active_parser is None:
-            try:
-                active_parser = _build_vllm_serve_parser()
-            except ImportError as exc:
-                if vllm_parser_mode == "required":
-                    raise ValidationError(
-                        f"vLLM parser check required but vllm is not importable: {exc}"
-                    ) from exc
-                active_parser = None
-        if active_parser is not None:
-            for label, flag_set in expanded_flag_sets:
-                validate_flags_with_parser(active_parser, flag_set, context=label)
+    if vllm_parser_mode != "skip":
+        builders = {
+            "serve": _build_vllm_serve_parser,
+            "bench forward": _build_vllm_forward_parser,
+        }
+        parsers: dict[str, argparse.ArgumentParser | None] = {}
+        if parser is not None:
+            parsers["serve"] = parser
+        for subcommand, label, flag_set in expanded_flag_sets:
+            if subcommand not in parsers:
+                try:
+                    parsers[subcommand] = builders[subcommand]()
+                except ImportError as exc:
+                    if vllm_parser_mode == "required":
+                        raise ValidationError(
+                            f"vLLM {subcommand} parser check required but vllm is not importable: {exc}"
+                        ) from exc
+                    parsers[subcommand] = None
+            active_parser = parsers[subcommand]
+            if active_parser is not None:
+                validate_flags_with_parser(
+                    active_parser, flag_set, context=label, subcommand=subcommand
+                )
                 checked_flag_sets += 1
-            parser_checked = True
 
     return {
         "validated_files": validated,
-        "parser_checked": parser_checked,
+        "parser_checked": checked_flag_sets > 0,
         "checked_flag_sets": checked_flag_sets,
         "checked_combinations": checked_combinations,
     }

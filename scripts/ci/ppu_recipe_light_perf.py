@@ -260,11 +260,14 @@ def run(args):
 
     import torch
     from huggingface_hub import snapshot_download
-    from ppu_recipe import _load_yaml, redact_and_verify_public_payload, resolve_recipe
-    from vllm.benchmarks.forward.main import add_cli_args
+    from ppu_recipe import (
+        _build_vllm_forward_parser,
+        _load_yaml,
+        redact_and_verify_public_payload,
+        resolve_recipe,
+    )
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
-    from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     output = args.results_dir
     output.mkdir(parents=True, exist_ok=True)
@@ -303,12 +306,7 @@ def run(args):
     }
     provenance = json.loads((output.parent / "provenance.json").read_text())
     stack = json.loads(args.image_stack.read_text())
-    if groups is None:
-        from vllm.plugins import load_general_plugins
-
-        load_general_plugins()
-    forward_parser = FlexibleArgumentParser(add_help=False)
-    add_cli_args(forward_parser)
+    forward_parser = _build_vllm_forward_parser(load_plugins=groups is None)
     if groups is None:
         benchmark = resolve_recipe(
             args.recipe,
