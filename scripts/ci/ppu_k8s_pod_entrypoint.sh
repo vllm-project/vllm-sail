@@ -26,7 +26,8 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
             exit 2
         fi
         if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
-            [[ "$rev" =~ ^[0-9a-f]{40}$ ]] && snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
+            [[ "$rev" =~ ^([0-9a-f]{40}|local-ci-[0-9]{8})$ ]] &&
+            snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
             :
         elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
