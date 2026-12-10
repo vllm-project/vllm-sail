@@ -109,9 +109,9 @@ presets:
     args:
       - --tokenizer-mode
       - deepseek_v41
-      # Reserve memory for Engram's TP all-gather during 100K graph capture.
+      # Leave room for 100K graph capture and FP32 output comparison.
       - --gpu-memory-utilization
-      - "0.85"
+      - "0.80"
       - --max-model-len=102528
       - --max-num-batched-tokens=102528
       - --max-num-seqs=1
