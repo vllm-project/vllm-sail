@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wiring tests for the glm5_next kpool PPU patches.
 
-The live glm5next model (``common.attention``) imports ``SparseAttnIndexerKpool``
+SAIL's GLM-5.3 attention imports ``SparseAttnIndexerKpool``
 from the package selector ``vllm.models.glm5next.sparse_indexer``, which
 resolves to the ``nvidia/sparse_indexer`` variant on PPU. That is the class this
 plugin patches; if the model ever switches to another variant the PPU patches
@@ -33,10 +33,10 @@ pytest.importorskip("vllm")
 def test_live_model_uses_the_patched_class():
     from vllm.model_executor.custom_op import CustomOp
     from vllm.models.glm5next import sparse_indexer as selector
-    from vllm.models.glm5next.common import attention as model_attention
     from vllm.models.glm5next.nvidia import sparse_indexer as live
 
     import vllm_sail.patch.enhancement.attention.sparse_attn_indexer_kpool  # noqa: F401
+    from vllm_sail.models.glm5_next import attention as model_attention
 
     assert model_attention.SparseAttnIndexerKpool is live.SparseAttnIndexerKpool
     assert selector.SparseAttnIndexerKpool is live.SparseAttnIndexerKpool
@@ -81,8 +81,8 @@ def test_live_path_guard_fails_loudly(monkeypatch):
 def test_fwht_redirect_returns_int8_on_ppu(monkeypatch):
     import torch
 
+    from vllm_sail.models.glm5_next import attention
     from vllm_sail.models.glm5_next.ops import kpool_quant
-    from vllm_sail.patch.enhancement.models import glm5_next as patch_module
 
     sentinel = (
         torch.zeros((2, 128), dtype=torch.int8),
@@ -90,25 +90,11 @@ def test_fwht_redirect_returns_int8_on_ppu(monkeypatch):
     )
     monkeypatch.setattr(kpool_quant, "fwht128_quant_int8", lambda _q: sentinel)
     monkeypatch.setattr(
-        type(patch_module.current_platform), "is_ppu", lambda self: True
-    )
-    monkeypatch.setattr(
-        type(patch_module.current_platform),
-        "supports_fp8",
-        lambda self: False,
+        attention,
+        "current_platform",
+        SimpleNamespace(is_ppu=lambda: True, supports_fp8=lambda: False),
     )
 
-    out = patch_module.fwht128_quant_fp8(torch.zeros((2, 128), dtype=torch.bfloat16))
+    out = attention._quantize_indexer_query(torch.zeros((2, 128), dtype=torch.bfloat16))
 
     assert out is sentinel
-
-
-def test_fwht_provider_is_patched_in_place():
-    from vllm.models.glm5next.nvidia.ops import kpool_compress
-
-    import vllm_sail.patch.enhancement.models.glm5_next  # noqa: F401
-    from vllm_sail.patch.utils import PATCH_MARKER
-
-    markers = getattr(kpool_compress.fwht128_quant_fp8, PATCH_MARKER, None)
-    assert markers is not None
-    assert "vllm.models.glm5next.nvidia.ops.kpool_compress.fwht128_quant_fp8" in markers

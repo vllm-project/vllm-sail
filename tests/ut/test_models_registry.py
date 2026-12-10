@@ -66,6 +66,9 @@ EXPECTED_ARCHITECTURES = {
     "DeepseekV32ForCausalLM",
     "GlmMoeDsaForCausalLM",
     "DeepseekV32MTPModel",
+    "Glm5NextForCausalLM",
+    "Glm5NextForConditionalGeneration",
+    "Glm5NextMTPModel",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
 }
@@ -86,12 +89,7 @@ def test_registered_architecture_inventory() -> None:
 def test_registration_targets_are_lazy_strings() -> None:
     for arch, target in models_pkg._PPU_MODELS.items():
         module_path, _, class_name = target.partition(":")
-        if arch not in {
-            "DeepseekV32ForCausalLM",
-            "GlmMoeDsaForCausalLM",
-            "DeepseekV32MTPModel",
-        }:
-            assert module_path.startswith("vllm_sail."), (arch, target)
+        assert module_path.startswith("vllm_sail."), (arch, target)
         assert class_name, (arch, target)
 
 
@@ -101,16 +99,21 @@ def test_registration_targets_are_lazy_strings() -> None:
         (
             "GlmMoeDsaForCausalLM",
             "GlmMoeDsaForCausalLM",
-            "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM",
+            "vllm_sail.models.deepseek_v32.model:GlmMoeDsaForCausalLM",
+        ),
+        (
+            "DeepseekV32ForCausalLM",
+            "DeepseekV32ForCausalLM",
+            "vllm_sail.models.deepseek_v32.model:DeepseekV32ForCausalLM",
         ),
         (
             "DeepseekV32MTPModel",
-            "DeepSeekV32MTP",
-            "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
+            "DeepseekV32MTP",
+            "vllm_sail.models.deepseek_v32.mtp:DeepseekV32MTP",
         ),
     ],
 )
-def test_glm_and_mtp_replace_fp8_fused_models(
+def test_dsa_main_and_mtp_registry_targets(
     fresh_models_package, fake_vllm, arch, upstream_class, ppu_target
 ) -> None:
     fake_vllm.models[arch] = f"vllm.models.deepseek_v32:{upstream_class}"
@@ -120,25 +123,27 @@ def test_glm_and_mtp_replace_fp8_fused_models(
     assert fake_vllm.models[arch] == ppu_target
 
 
-def test_deepseek_v32_replaces_fp8_fused_attention(
-    fresh_models_package, fake_vllm
-) -> None:
-    """V3.2 must use the model whose indexer producers SAIL adapts.
-
-    The new upstream V3.2 model invokes fused_q and sparse_attn_indexer
-    directly, bypassing the PPU Indexer.forward and CustomOp dispatch.
-    That compiles fp8e4nv on 810E and sends FP8 Q to an MXFP4-only API
-    on M890. The existing legacy model preserves the PPU producer and
-    scorer pair for both architectures.
-    """
-    architecture = "DeepseekV32ForCausalLM"
-    fake_vllm.models[architecture] = "vllm.models.deepseek_v32:DeepseekV32ForCausalLM"
+@pytest.mark.parametrize(
+    "arch,module,class_name",
+    [
+        ("Glm5NextForCausalLM", "model", "Glm5NextForCausalLM"),
+        (
+            "Glm5NextForConditionalGeneration",
+            "model",
+            "Glm5NextForConditionalGeneration",
+        ),
+        ("Glm5NextMTPModel", "mtp", "Glm5NextMTP"),
+    ],
+)
+def test_glm5_next_replaces_upstream_architectures(
+    fresh_models_package, fake_vllm, arch, module, class_name
+):
+    fake_vllm.models[arch] = f"vllm.models.glm5next:{class_name}"
 
     models_pkg.register_model()
 
-    assert fake_vllm.models[architecture] == (
-        "vllm.model_executor.models.deepseek_v2:DeepseekV3ForCausalLM"
-    )
+    expected_module = f"vllm_sail.models.glm5_next.{module}"
+    assert fake_vllm.models[arch] == f"{expected_module}:{class_name}"
 
 
 def test_module_imports_without_vllm() -> None:
@@ -331,6 +336,7 @@ def test_one_broken_model_does_not_break_the_hook(
         "DeepseekV32ForCausalLM",
         "GlmMoeDsaForCausalLM",
         "DeepseekV32MTPModel",
+        "Glm5NextMTPModel",
     ],
 )
 def test_required_registration_failure_is_transactional(
@@ -378,6 +384,12 @@ def test_registration_lands_in_real_registry(real_registry) -> None:
             registered = real_registry.models[arch]
             assert registered.module_name == module_name, arch
             assert registered.class_name == class_name, arch
+            if arch.startswith("Glm5Next") or arch in {
+                "DeepseekV32ForCausalLM",
+                "GlmMoeDsaForCausalLM",
+                "DeepseekV32MTPModel",
+            }:
+                assert registered.load_model_cls().__module__ == module_name
     finally:
         for arch, old_model in previous.items():
             if old_model is None:
