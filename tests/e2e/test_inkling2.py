@@ -397,6 +397,49 @@ def test_loaded_native_norms_against_exact_binary_reference(synthetic_model):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("looped", [False, True])
+def test_loader_selects_main_shards_without_separate_mtp(
+    inkling2_runtime, tmp_path, looped
+):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    from vllm_sail.models.inkling2.model import (
+        PPUInkling2ForConditionalGeneration,
+        PPUInkling2LoopForConditionalGeneration,
+    )
+
+    model = (
+        PPUInkling2LoopForConditionalGeneration
+        if looped
+        else PPUInkling2ForConditionalGeneration
+    )
+    main = {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
+    names = main | {"mtp.safetensors"}
+    for name in names:
+        (tmp_path / name).write_bytes(b"not loaded as tensors")
+    index = "model.safetensors.index.json"
+    (tmp_path / index).write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    f"tensor_{i}": name for i, name in enumerate(sorted(names))
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    loader = DefaultModelLoader(LoadConfig(load_format="safetensors"))
+    assert model.allow_patterns_overrides == ["model*.safetensors"]
+    folder, files, safetensors, index_file = loader._prepare_weights(
+        str(tmp_path), None, None, True, model.allow_patterns_overrides
+    )
+    assert folder == str(tmp_path) and safetensors and index_file == index
+    assert set(files) == {str(tmp_path / name) for name in main}
+    _, unfiltered, _, _ = loader._prepare_weights(str(tmp_path), None, None, True, None)
+    assert set(unfiltered) == {str(tmp_path / name) for name in names}
+
+
 def test_full_48_visit_mapping_without_allocating_weights(inkling2_runtime):
     from vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2ModelConfig
 

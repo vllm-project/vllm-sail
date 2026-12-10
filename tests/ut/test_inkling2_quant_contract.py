@@ -34,6 +34,31 @@ def test_mixed_metadata_keeps_dense_selection_explicit():
     assert config["fp8_channelwise_layers"] == ["attn.qkvr", "attn.wo_ud"]
 
 
+@pytest.mark.parametrize("prefix", ["model", "model.llm"])
+def test_expert_only_metadata_normalizes_without_adding_dense_targets(prefix):
+    targets = [f"{prefix}.layers.20.mlp.experts"]
+    config = {"quant_method": "mxfp4", "fp8_channelwise_layers": targets.copy()}
+    expected = ("model.layers.20.mlp.experts",)
+    assert normalize_channelwise_layers(targets) == expected
+    assert parse_mixed_quant_config(config) == expected
+    assert config["fp8_channelwise_layers"] == targets
+    assert projection_is_quantized("model.layers.20.mlp.experts", expected)
+    assert not projection_is_quantized("model.layers.2.mlp.experts", expected)
+    assert not projection_is_quantized("model.layers.21.mlp.experts", expected)
+
+
+def test_dense_and_expert_targets_are_fused_deduplicated_and_sorted():
+    targets = [
+        "model.llm.layers.20.mlp.experts",
+        "attn.wo_ud",
+        *(f"attn.{name}" for name in QKVR_PROJECTIONS),
+        "model.layers.20.mlp.experts",
+    ]
+    assert parse_mixed_quant_config(
+        {"quant_method": "mxfp4", "fp8_channelwise_layers": targets}
+    ) == ("attn.qkvr", "attn.wo_ud", "model.layers.20.mlp.experts")
+
+
 @pytest.mark.parametrize("prefix", ["attn", "model.llm.layers.0.attn"])
 def test_six_checkpoint_shards_select_one_fused_fp8_projection(prefix):
     layers = [f"{prefix}.{name}" for name in QKVR_PROJECTIONS]
@@ -58,6 +83,17 @@ def test_partial_fp8_shards_are_rejected_before_allocation():
         ["controllers.attn.down_weight"],
         ["attn.*"],
         ["attn.qkvr.weight"],
+        ["mlp.experts"],
+        ["model.layers.*.mlp.experts"],
+        ["model.layers.20.mlp.experts.*"],
+        ["model.layers.20.mlp.experts.w13_weight"],
+        ["model.layers.20.mlp.experts_extra"],
+        ["nested.model.layers.20.mlp.experts"],
+        ["model.layers.-1.mlp.experts"],
+        ["model.visual.layers.20.mlp.experts"],
+        ["model.mtp.layers.20.mlp.experts"],
+        ["model.layers.20.controllers.experts"],
+        ["model.layers.20.mlp.gate"],
     ],
 )
 def test_invalid_or_sensitive_fp8_targets_are_rejected(layers):

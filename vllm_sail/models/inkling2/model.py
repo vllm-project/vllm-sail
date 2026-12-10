@@ -84,7 +84,10 @@ class PPUInkling2DecoderLayer(Inkling2DecoderLayer):
         )
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.mlp = PPUInkling2MoE(
-            config, f"{prefix}.mlp", visit_ids=config.layer_visit_ids(layer_id)
+            config,
+            f"{prefix}.mlp",
+            visit_ids=config.layer_visit_ids(layer_id),
+            quant_config=quant_config,
         )
         self.attn_sconv, self.mlp_sconv = (
             Inkling2ShortConv(
@@ -142,6 +145,8 @@ class PPUInkling2LoopModel(Inkling2LoopModel, PPUInkling2Model):
     dummy_inputs=Inkling2DummyInputsBuilder,
 )
 class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
+    allow_patterns_overrides = ["model*.safetensors"]
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
         if not (
