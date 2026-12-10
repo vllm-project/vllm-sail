@@ -1252,7 +1252,7 @@ def test_nightly_selection(
         (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
     )
     step = next(s for s in flow["jobs"]["select"]["steps"] if s.get("id") == "select")
-    assert step["env"]["SCHEDULED_LIGHT_PERF_ENABLED"] == "false"
+    assert step["env"]["SCHEDULED_LIGHT_PERF_ENABLED"] == "true"
     script = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     output = tmp_path / "output"
     env = {

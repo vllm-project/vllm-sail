@@ -1,7 +1,8 @@
 name: PPU accuracy nightly
 
 # Run Recipe model_sanity against the selected commit and its wheels (or an
-# explicitly selected prebuilt image). Lightweight performance is opt-in.
+# explicitly selected prebuilt image). Scheduled Recipe Nightly also runs
+# lightweight performance regression.
 # Recipe jobs request their board and device count from the cluster; a missing
 # golden is not a passing gate.
 
@@ -295,7 +296,7 @@ jobs:
           MODELS: ${{ inputs.models }}
           RECIPE_PUBLIC_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
           SCHEDULED_RECIPE_ENABLED: ${{ github.event_name == 'schedule' && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' }}
-          SCHEDULED_LIGHT_PERF_ENABLED: "false"
+          SCHEDULED_LIGHT_PERF_ENABLED: "true"
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
         run: |
