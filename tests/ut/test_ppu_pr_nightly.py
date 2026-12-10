@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -14,6 +15,7 @@ import yaml
 from scripts.ci.ppu_ci_command import Rejected
 from scripts.ci.ppu_ci_command import main as ci_main
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
+from scripts.ci.ppu_mount_preview_differential import check_hub, check_snapshot
 from scripts.ci.ppu_pr_nightly import NightlyController, resolve_cases
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -391,7 +393,8 @@ def test_preview_mount_diagnostics_emits_only_a_reason_code(
         s for s in steps if s.get("name") == "Classify preview mount probe failure"
     )
     assert step["if"] == (
-        "failure() && steps.mount-probe.outcome == 'failure' && "
+        "!cancelled() && (steps.mount-probe.outcome == 'failure' || "
+        "steps.mount-probe.outcome == 'success') && "
         "github.ref == 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke'"
     )
     assert steps[steps.index(step) - 1]["id"] == "mount-probe"
@@ -413,16 +416,92 @@ def test_preview_mount_diagnostics_emits_only_a_reason_code(
         }
         (directory / "monitor.log").write_text(
             f"private strings and paths\n{worker_log}\nWorker pod status: {json.dumps(detail)}\n"
+            "[worker-0] PPU_PREVIEW_HF_CHECK=raw private value\n"
+            "[worker-0] PPU_PREVIEW_SNAPSHOT_CHECK=revision_format_invalid\n"
         )
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
-        env={**os.environ, "MOUNT_LOG_DIR": str(tmp_path), "MOUNT_JOB_NAME": job},
+        env={
+            **os.environ,
+            "MOUNT_LOG_DIR": str(tmp_path),
+            "MOUNT_JOB_NAME": job,
+            "PROBE_OUTCOME": "failure",
+        },
         capture_output=True,
         text=True,
         check=True,
     )
-    assert result.stdout == f"PR_NIGHTLY_MOUNT_PROBE_DIAGNOSTIC={expected}\n"
+    differential = (
+        "PPU_PREVIEW_SNAPSHOT_CHECK=revision_format_invalid\n" if worker_log else ""
+    )
+    assert (
+        result.stdout
+        == differential + f"PR_NIGHTLY_MOUNT_PROBE_DIAGNOSTIC={expected}\n"
+    )
     assert result.stderr == ""
+
+
+@pytest.mark.parametrize(
+    "revision, target, expected",
+    [
+        (None, None, "revision_ref_unreadable_or_missing"),
+        ("invalid", None, "revision_format_invalid"),
+        ("a" * 40, None, "snapshot_target_missing_or_unreachable"),
+        ("a" * 40, "inside", "snapshot_reachable"),
+        ("a" * 40, "outside", "snapshot_target_outside_dataset"),
+    ],
+)
+def test_preview_differential_distinguishes_ref_and_target(
+    tmp_path, revision, target, expected
+):
+    dataset = tmp_path / "dataset"
+    repo = dataset / "hf_cache/hub/models--org--model"
+    (repo / "refs").mkdir(parents=True)
+    (repo / "snapshots").mkdir()
+    if revision is not None:
+        (repo / "refs/main").write_text(revision + "\n")
+    if target is not None:
+        checkpoint = (dataset if target == "inside" else tmp_path) / "checkpoint"
+        checkpoint.mkdir()
+        (repo / "snapshots" / revision).symlink_to(checkpoint, target_is_directory=True)
+    assert check_snapshot(dataset, "org/model")[0] == expected
+
+
+@pytest.mark.parametrize("same_cache", [True, False])
+def test_preview_hub_comparison_only_queries_expected_offline_cache(
+    tmp_path, monkeypatch, same_cache
+):
+    calls = []
+    monkeypatch.setenv("HF_HOME", "original")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
+    monkeypatch.setenv("HF_HUB_DISABLE_TELEMETRY", "0")
+    snapshot = tmp_path / "checkpoint"
+
+    def snapshot_download(**kwargs):
+        calls.append(kwargs)
+        assert os.environ["HF_HUB_OFFLINE"] == "1"
+        return str(snapshot)
+
+    hub = SimpleNamespace(
+        constants=SimpleNamespace(
+            HF_HUB_CACHE=str(tmp_path / ("hf_cache/hub" if same_cache else "other"))
+        ),
+        snapshot_download=snapshot_download,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub.errors",
+        SimpleNamespace(LocalEntryNotFoundError=FileNotFoundError),
+    )
+    result = check_hub(tmp_path, "org/model", "snapshot_reachable", snapshot)
+    assert result == (
+        "hf_resolver_matches_probe" if same_cache else "hf_worker_cache_differs"
+    )
+    assert calls == (
+        [{"repo_id": "org/model", "local_files_only": True}] if same_cache else []
+    )
 
 
 def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
