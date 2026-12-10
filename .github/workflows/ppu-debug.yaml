@@ -1,11 +1,11 @@
 name: PPU debug
-run-name: "PPU debug: ${{ inputs.target }} on build ${{ inputs.build_run_id }}"
+run-name: "PPU debug: ${{ inputs.target }} ${{ inputs.models }} @ ${{ inputs.wheel_source_sha }} (${{ inputs.build_run_id }})"
 
 on:
   workflow_dispatch:
     inputs:
       build_run_id:
-        description: Run ID whose ppu-wheels-<run_id> artifact holds the wheels under test
+        description: Wheel build run ID, or unique mount623-<32 hex> request ID for the PR Nightly mount preview
         required: true
         type: string
       wheel_source_sha:
@@ -16,7 +16,7 @@ on:
         description: Stages to rerun against the existing build
         required: true
         type: choice
-        options: [both, pin-ut, model-tests]
+        options: [both, pin-ut, model-tests, pr-nightly-mount-preview]
         default: both
       models:
         description: Comma-separated smoke model catalog keys
@@ -32,7 +32,7 @@ cache-mode: none
 jobs:
   pin-unit-tests:
     name: PPU pin UT
-    if: inputs.target == 'both' || inputs.target == 'pin-ut'
+    if: github.ref != 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke' && (inputs.target == 'both' || inputs.target == 'pin-ut')
     permissions:
       contents: read
       actions: read
@@ -44,7 +44,7 @@ jobs:
 
   model-tests:
     name: PPU model tests
-    if: inputs.target == 'both' || inputs.target == 'model-tests'
+    if: github.ref != 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke' && (inputs.target == 'both' || inputs.target == 'model-tests')
     permissions:
       contents: read
       actions: read
@@ -54,3 +54,117 @@ jobs:
       build_run_id: ${{ inputs.build_run_id }}
       wheel_source_sha: ${{ inputs.wheel_source_sha }}
       models: ${{ inputs.models }}
+
+  preview-select:
+    name: Authorize and select the PR Nightly mount preview
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke' &&
+      github.repository == 'vllm-project/vllm-sail' &&
+      inputs.target == 'pr-nightly-mount-preview'
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      models: ${{ steps.select.outputs.recipe_models }}
+      matrix: ${{ steps.select.outputs.recipe_matrix }}
+    steps:
+      - name: Verify exact dispatch and current same-repository PR head
+        uses: actions/github-script@v7
+        env:
+          PREVIEW_ID: ${{ inputs.build_run_id }}
+          SOURCE_SHA: ${{ inputs.wheel_source_sha }}
+          MODELS: ${{ inputs.models }}
+          RECIPE_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          script: |
+            const sha = '95168df30f3472808b63c2160a20213d86cccffd';
+            if (context.ref !== 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke' ||
+                context.eventName !== 'workflow_dispatch' ||
+                context.actor !== 'kaiw-95' || process.env.TRIGGERING_ACTOR !== 'kaiw-95' ||
+                process.env.RUN_ATTEMPT !== '1' || process.env.RECIPE_ENABLED !== 'true' ||
+                process.env.SOURCE_SHA !== sha || process.env.MODELS !== 'deepseek-v4-flash' ||
+                !/^mount623-[a-f0-9]{32}$/.test(process.env.PREVIEW_ID)) {
+              throw new Error('Invalid dispatch for the PR #623 mount preview');
+            }
+            const {data: access} = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo, username: context.actor
+            });
+            if (!['write', 'maintain', 'admin'].includes(access.permission)) {
+              throw new Error('Repository write permission is required');
+            }
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: 623});
+            if (pr.state !== 'open' || pr.base.ref !== 'main' ||
+                pr.base.repo.full_name !== 'vllm-project/vllm-sail' ||
+                pr.head.repo?.full_name !== 'vllm-project/vllm-sail' || pr.head.sha !== sha) {
+              throw new Error('PR #623 no longer points to the authorized source');
+            }
+      - uses: actions/checkout@v4
+        with:
+          ref: 95168df30f3472808b63c2160a20213d86cccffd
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            if python3 -m pip --version >/dev/null 2>&1; then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
+          fi
+          python3 -I -c 'import yaml'
+      - name: Select the exact Nightly case
+        id: select
+        run: |
+          test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "95168df30f3472808b63c2160a20213d86cccffd"
+          python3 -m scripts.ci.ppu_pr_nightly select "$PWD" deepseek-v4-flash true >> "$GITHUB_OUTPUT"
+
+  preview-build:
+    name: Build the verified PR head wheels
+    needs: preview-select
+    uses: ./.github/workflows/_ppu-build.yaml
+    with:
+      pr_head_sha: 95168df30f3472808b63c2160a20213d86cccffd
+
+  preview-recipe:
+    name: PR Nightly mount preview
+    needs: [preview-select, preview-build]
+    if: >-
+      needs.preview-select.outputs.models == 'deepseek-v4-flash' &&
+      needs.preview-select.outputs.matrix != '' &&
+      needs.preview-build.outputs.commit == '95168df30f3472808b63c2160a20213d86cccffd'
+    uses: ./.github/workflows/_ppu-recipe-model-sanity.yaml
+    with:
+      pr_mode: false
+      pr_head_sha: 95168df30f3472808b63c2160a20213d86cccffd
+      wheel_source_sha: 95168df30f3472808b63c2160a20213d86cccffd
+      build_run_id: ${{ github.run_id }}
+      models: ${{ needs.preview-select.outputs.models }}
+      selected_matrix: ${{ needs.preview-select.outputs.matrix }}

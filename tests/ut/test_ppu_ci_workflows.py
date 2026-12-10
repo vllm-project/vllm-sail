@@ -991,6 +991,7 @@ def test_debug_structure():
         "both",
         "pin-ut",
         "model-tests",
+        "pr-nightly-mount-preview",
     ]
     assert inputs["target"]["default"] == "both"
     assert inputs["models"]["type"] == "string"
@@ -1009,10 +1010,17 @@ def test_debug_structure():
             {"models": "${{ inputs.models }}"},
         ),
     }
-    assert set(jobs) == set(expected_jobs)
+    assert set(jobs) == set(expected_jobs) | {
+        "preview-select",
+        "preview-build",
+        "preview-recipe",
+    }
     for job_id, (condition, target, extra_inputs) in expected_jobs.items():
         job = jobs[job_id]
-        assert job["if"] == condition
+        assert job["if"] == (
+            "github.ref != 'refs/heads/kaiw-95/pr-623-nightly-mount-smoke'"
+            f" && ({condition})"
+        )
         assert "needs" not in job
         assert job["uses"] == f"./.github/workflows/{target}"
         assert job["with"] == {
@@ -1021,6 +1029,50 @@ def test_debug_structure():
             "wheel_source_sha": "${{ inputs.wheel_source_sha }}",
             **extra_inputs,
         }
+
+
+def test_pr_623_preview_uses_one_scoped_case_and_same_run_wheels():
+    config = workflow("ppu-debug.yaml")
+    jobs = config["jobs"]
+    branch = "refs/heads/kaiw-95/pr-623-nightly-mount-smoke"
+    sha = "95168df30f3472808b63c2160a20213d86cccffd"
+    preview = jobs["preview-select"]
+    context = {
+        "github.event_name": "workflow_dispatch",
+        "github.ref": branch,
+        "github.repository": "vllm-project/vllm-sail",
+        "inputs.target": "pr-nightly-mount-preview",
+    }
+    assert expression(preview["if"], context)
+    for key, other in (
+        ("github.event_name", "schedule"),
+        ("github.ref", "refs/heads/main"),
+        ("github.ref", "refs/tags/mount623"),
+        ("github.repository", "fork/vllm-sail"),
+        ("inputs.target", "both"),
+    ):
+        assert not expression(preview["if"], {**context, key: other})
+    assert not any(
+        expression(job["if"], {**context, "inputs.target": "both"})
+        for job in (jobs["pin-unit-tests"], jobs["model-tests"])
+    )
+    assert preview["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert jobs["preview-build"]["needs"] == "preview-select"
+    assert jobs["preview-build"]["with"] == {"pr_head_sha": sha}
+    recipe = jobs["preview-recipe"]
+    assert recipe["uses"] == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
+    assert recipe["needs"] == ["preview-select", "preview-build"]
+    assert recipe["with"] == {
+        "pr_mode": False,
+        "pr_head_sha": sha,
+        "wheel_source_sha": sha,
+        "build_run_id": "${{ github.run_id }}",
+        "models": "${{ needs.preview-select.outputs.models }}",
+        "selected_matrix": "${{ needs.preview-select.outputs.matrix }}",
+    }
+    assert not any(
+        "secrets" in jobs[job] for job in ("preview-build", "preview-recipe")
+    )
 
 
 def test_build_leaf_preserves_retry_identity_and_image_output():
@@ -1433,7 +1485,7 @@ def test_preview_jobs_skip_without_an_active_ci_preview_label(labels, draft):
 )
 def test_debug_targets_select_requested_consumers(target, expected):
     jobs = workflow("ppu-debug.yaml")["jobs"]
-    context = {"inputs.target": target}
+    context = {"inputs.target": target, "github.ref": "refs/heads/main"}
     assert (
         tuple(
             bool(expression(jobs[job_id]["if"], context))
