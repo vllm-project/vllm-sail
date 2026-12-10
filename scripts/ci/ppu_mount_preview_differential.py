@@ -21,13 +21,15 @@ def check_snapshot(dataset, model_id):
             revision = stream.readline(42).removesuffix(b"\n")
     except (OSError, RuntimeError):
         return "revision_ref_unreadable_or_missing", None
-    if not re.fullmatch(rb"[0-9a-f]{40}", revision):
+    if not re.fullmatch(rb"[0-9a-f]{40}|local-ci-[0-9]{8}", revision):
         return "revision_format_invalid", None
     try:
         snapshot = (repo / "snapshots" / revision.decode("ascii")).resolve()
         if not snapshot.is_relative_to(dataset):
             return "snapshot_target_outside_dataset", None
         if snapshot.is_dir():
+            if revision.startswith(b"local-ci-"):
+                return "local_ci_snapshot_reachable", snapshot
             return "snapshot_reachable", snapshot
     except (OSError, RuntimeError):
         pass
@@ -36,6 +38,7 @@ def check_snapshot(dataset, model_id):
 
 def check_hub(dataset, model_id, manual_result, snapshot):
     if manual_result not in (
+        "local_ci_snapshot_reachable",
         "snapshot_reachable",
         "snapshot_target_missing_or_unreachable",
         "revision_ref_unreadable_or_missing",

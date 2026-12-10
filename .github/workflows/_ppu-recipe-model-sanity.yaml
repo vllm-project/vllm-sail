@@ -404,6 +404,7 @@ jobs:
                       "snapshot_target_outside_dataset",
                       "snapshot_target_missing_or_unreachable",
                       "snapshot_reachable",
+                      "local_ci_snapshot_reachable",
                   },
                   "PPU_PREVIEW_HF_CHECK": {
                       "hf_comparison_skipped_for_unsafe_layout",

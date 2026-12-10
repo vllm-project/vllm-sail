@@ -507,7 +507,8 @@ fi
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external):
+@pytest.mark.parametrize("revision", ["a" * 40, "local-ci-20261029"])
+def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     script = tmp_path / "entrypoint.sh"
     # Relocate the fixed infrastructure roots for the offline fixture, without
     # offering a workflow input or runtime env override for physical host paths.
@@ -540,9 +541,9 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external):
     )
     model = dataset / "hf_cache/hub/models--example--model"
     (model / "refs").mkdir(parents=True)
-    (model / "refs/main").write_text("a" * 40)
+    (model / "refs/main").write_text(revision)
     (model / "snapshots").mkdir()
-    snapshot = model / "snapshots" / ("a" * 40)
+    snapshot = model / "snapshots" / revision
     if external:
         checkpoint = dataset / "checkpoints/one-model"
         checkpoint.mkdir(parents=True)

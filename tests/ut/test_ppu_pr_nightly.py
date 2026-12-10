@@ -446,6 +446,9 @@ def test_preview_mount_diagnostics_emits_only_a_reason_code(
     [
         (None, None, "revision_ref_unreadable_or_missing"),
         ("invalid", None, "revision_format_invalid"),
+        ("local-ci-20261029/..", None, "revision_format_invalid"),
+        ("local-ci-20261029", "inside", "local_ci_snapshot_reachable"),
+        ("local-ci-20261029", "outside", "snapshot_target_outside_dataset"),
         ("a" * 40, None, "snapshot_target_missing_or_unreachable"),
         ("a" * 40, "inside", "snapshot_reachable"),
         ("a" * 40, "outside", "snapshot_target_outside_dataset"),
