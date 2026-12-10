@@ -27,7 +27,12 @@ from vllm_sail.models.inkling2.contracts import (
 class PPUInkling2MixedConfig(Mxfp4Config):
     def __init__(self, channelwise_layers: tuple[str, ...]) -> None:
         super().__init__(ignored_layers=[])
-        self.fp8_channelwise_layers = list(channelwise_layers)
+        self.fp8_channelwise_layers = [
+            name for name in channelwise_layers if not name.endswith(".mlp.experts")
+        ]
+        self.fp8_expert_layers = [
+            name for name in channelwise_layers if name.endswith(".mlp.experts")
+        ]
 
     @classmethod
     def get_name(cls) -> str:
@@ -54,6 +59,12 @@ class PPUInkling2MixedConfig(Mxfp4Config):
 
     def is_fp8_projection(self, prefix: str) -> bool:
         return projection_is_quantized(prefix, self.fp8_channelwise_layers)
+
+    def is_fp8_expert(self, prefix: str) -> bool:
+        return prefix in self.fp8_expert_layers or (
+            prefix.startswith("model.")
+            and prefix.removeprefix("model.") in self.fp8_expert_layers
+        )
 
     def get_quant_method(self, layer, prefix):
         if isinstance(layer, LinearBase):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Synthetic MXFP4 on real M890/TP groups, without checkpoint validation."""
+"""Synthetic MXFP4/FP8 on real M890/TP groups, without checkpoint validation."""
 
 from dataclasses import replace
 
@@ -48,7 +48,9 @@ def _config(**overrides):
     )
 
 
-def _make_moe(module, *, device=None, **config):
+def _make_moe(
+    module, *, device=None, prefix="model.layers.0.mlp", quant_config=None, **config
+):
     import torch
     from vllm.distributed import (
         get_tensor_model_parallel_rank,
@@ -56,9 +58,37 @@ def _make_moe(module, *, device=None, **config):
     )
 
     with torch.device(device or f"cuda:{torch.cuda.current_device()}"):
-        layer = module.PPUInkling2MoE(_config(**config), "model.layers.0.mlp", (2, 4))
+        layer = module.PPUInkling2MoE(
+            _config(**config), prefix, (2, 4), quant_config=quant_config
+        )
     assert layer.experts.ep_rank == get_tensor_model_parallel_rank()
     assert layer.experts.ep_size == get_tensor_model_parallel_world_size()
+    return layer
+
+
+@pytest.fixture
+def fp8_quant_config(inkling2_runtime):
+    from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
+
+    return PPUInkling2MixedConfig.from_config(
+        {
+            "quant_method": "mxfp4",
+            "fp8_channelwise_layers": ["model.llm.layers.20.mlp.experts"],
+        }
+    )
+
+
+@pytest.fixture
+def fp8_layer(moe_module, moe_mode, fp8_quant_config):
+    layer = _make_moe(
+        moe_module,
+        prefix="model.layers.20.mlp",
+        quant_config=fp8_quant_config,
+        hidden_size=2304,
+        intermediate_size=1152,
+    )
+    assert layer.experts.weight_format == "fp8"
+    assert layer.experts.backend == moe_mode
     return layer
 
 
@@ -124,6 +154,62 @@ def _load_sparse_experts(layer):
             param = getattr(experts, f"{name}_{suffix}")
             param.weight_loader(param, source)
     finalize_model_weights(layer)
+
+
+def _fp8_activation_reference(x):
+    import torch
+
+    x = x.float()
+    scale = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) * (1 / 448)
+    return (x / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+
+
+def _load_sparse_fp8_experts(layer):
+    import torch
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    experts = layer.experts
+    total = experts.num_experts * experts.ep_size
+    sources = {}
+    for name, (n, k) in zip(("w13", "w2"), experts.shapes, strict=True):
+        weight = torch.zeros((total, n, k), dtype=torch.float8_e4m3fn, device="cpu")
+        e = torch.arange(total, device="cpu")[:, None]
+        rows = torch.arange(n, device="cpu")[None, :]
+        scale = (2.0 ** ((e + rows) % 3 - 1)).float().unsqueeze(-1)
+        if name == "w13":
+            weight[:, 0, 0], weight[:, 1, 1] = 1, 1
+            weight[:, 2, 0], weight[:, 3, 1] = -2, -1
+        else:
+            values = ((e + rows) % 7 + 1).float()
+            values *= torch.where(rows % 4 < 2, 1, -1)
+            weight[:, :, 0] = torch.where(rows % 2 == 0, values, 0).to(weight.dtype)
+            weight[:, :, 1] = torch.where(rows % 2 == 1, values, 0).to(weight.dtype)
+        for suffix, source in (("weight", weight), ("weight_scale", scale)):
+            param = getattr(experts, f"{name}_{suffix}")
+            param.weight_loader(param, source)
+        sources[name] = (weight[:, :, :2].float(), scale)
+    finalize_model_weights(layer)
+    return sources
+
+
+def _fp8_sparse_reference(x, ids, gamma, sources, start, local_e):
+    import torch
+
+    indices = ids.reshape(-1).clamp_min(0).long() + start
+    a1 = _fp8_activation_reference(x).repeat_interleave(8, dim=0)
+    w13, s13 = sources["w13"]
+    gate_up = x.new_zeros((a1.shape[0], 2304))
+    gate_up[:, :4] = (
+        torch.bmm(w13[indices, :4], a1[:, :2, None]).squeeze(-1) * s13[indices, :4, 0]
+    ).to(torch.bfloat16)
+    a2 = _fp8_activation_reference(_situ_reference(gate_up, gamma))[:, :2]
+    w2, s2 = sources["w2"]
+    expected = ((a2[:, None, :] * w2[indices]).sum(-1) * s2[indices, :, 0]).to(
+        torch.bfloat16
+    )
+    valid = (ids.reshape(-1) >= 0) & (ids.reshape(-1) < local_e)
+    expected[~valid] = 0
+    return expected
 
 
 def test_situ_gamma_is_inside_the_only_bf16_round(moe_module):
@@ -199,6 +285,7 @@ def test_source_layout_scale_preprocess_and_actual_tp_sharding(moe_module, moe_m
     )
     assert experts.sm100 is False and experts.sm120 is False
     assert experts.backend == moe_mode
+    assert experts.weight_format == "mxfp4"
     assert not any("amax" in name or "outer" in name for name in experts.state_dict())
 
 
@@ -450,6 +537,188 @@ def test_zero_tokens_and_bf16_only_forward_without_patches(moe_module):
     assert len(captures) == 2 and all(ids.shape == (0, 8) for ids in captures)
     with pytest.raises(ValueError, match="BF16"):
         layer(x.float())
+
+
+def test_fp8_expert_metadata_matches_only_the_normalized_exact_layer(
+    moe_module, fp8_quant_config
+):
+    quant = fp8_quant_config
+    assert quant.fp8_channelwise_layers == []
+    assert quant.fp8_expert_layers == ["model.layers.20.mlp.experts"]
+    assert not quant.is_fp8_projection("model.layers.20.attn.qkvr")
+    combined = type(quant).from_config(
+        {
+            "quant_method": "mxfp4",
+            "fp8_channelwise_layers": [
+                "attn.wo_ud",
+                *quant.fp8_expert_layers,
+                "attn.qkvr",
+            ],
+        }
+    )
+    assert combined.fp8_channelwise_layers == ["attn.qkvr", "attn.wo_ud"]
+    assert combined.fp8_expert_layers == quant.fp8_expert_layers
+    for prefix in (
+        "model.layers.2.mlp.experts",
+        "model.layers.21.mlp.experts",
+        "nested.model.layers.20.mlp.experts",
+        "model.llm.layers.20.mlp.experts",
+        "layers.20.mlp.experts",
+        "model.layers.20.mlp.experts.w13_weight",
+        "model.layers.20.mlp.gate",
+        "model.layers.20.controllers.experts",
+    ):
+        assert not quant.is_fp8_expert(prefix), prefix
+    assert quant.is_fp8_expert("model.layers.20.mlp.experts")
+    assert not quant.is_fp8_projection("model.layers.20.mlp.experts")
+    for prefix, expected in (
+        ("model.layers.20.mlp", "fp8"),
+        ("model.layers.2.mlp", "mxfp4"),
+    ):
+        layer = _make_moe(moe_module, device="cpu", prefix=prefix, quant_config=quant)
+        assert layer.experts.weight_format == expected
+
+
+def test_fp8_source_layout_scales_and_actual_tp_sharding(fp8_layer):
+    import torch
+    from vllm.distributed import get_tensor_model_parallel_rank
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    experts = fp8_layer.experts
+    local_e, rank = experts.num_experts, get_tensor_model_parallel_rank()
+    identities = {name: id(param) for name, param in experts.named_parameters()}
+    pointers = {name: param.data_ptr() for name, param in experts.named_parameters()}
+    expected_names = {"w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"}
+    assert set(experts.state_dict()) == expected_names
+    for name, (n, k) in zip(("w13", "w2"), ((2304, 2304), (2304, 1152)), strict=True):
+        e = torch.arange(local_e * experts.ep_size, device="cpu")[:, None, None]
+        rows = torch.arange(n, device="cpu")[None, :, None]
+        for suffix, width, dtype in (
+            ("weight", k, torch.float8_e4m3fn),
+            ("weight_scale", 1, torch.float32),
+        ):
+            param = getattr(experts, f"{name}_{suffix}")
+            assert param.shape == (local_e, n, width) and param.dtype == dtype
+            values = (e + rows) % 7
+            values = values - 3 if suffix == "weight" else (values + 1) / 32
+            source = values.to(dtype).expand(-1, -1, width).contiguous()
+            param.weight_loader(param, source)
+            expected = source[rank * local_e : (rank + 1) * local_e]
+            actual = param.cpu()
+            if suffix == "weight":
+                actual, expected = actual.view(torch.uint8), expected.view(torch.uint8)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finalize_model_weights(fp8_layer)
+    finalize_model_weights(fp8_layer)
+    assert identities == {name: id(param) for name, param in experts.named_parameters()}
+    assert pointers == {
+        name: param.data_ptr() for name, param in experts.named_parameters()
+    }
+    assert set(experts.state_dict()) == expected_names
+    for name in ("w13", "w2"):
+        torch.testing.assert_close(
+            getattr(experts, f"{name}_runtime_scale"),
+            getattr(experts, f"{name}_weight_scale"),
+            rtol=0,
+            atol=0,
+        )
+    torch.testing.assert_close(
+        experts.expert_bounds.cpu(),
+        torch.tensor(
+            [rank * local_e, (rank + 1) * local_e], dtype=torch.int32, device="cpu"
+        ),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"]
+)
+def test_fp8_rejects_dtype_shape_and_incomplete_load(fp8_layer, name):
+    import torch
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    experts = fp8_layer.experts
+    param = getattr(experts, name)
+    shape = (experts.num_experts * experts.ep_size, *param.shape[1:])
+    wrong_dtypes = (torch.uint8, torch.bfloat16, torch.float32, torch.float8_e4m3fn)
+    for dtype in wrong_dtypes:
+        if dtype != param.dtype:
+            with pytest.raises(ValueError):
+                param.weight_loader(
+                    param, torch.empty(shape, dtype=dtype, device="cpu")
+                )
+    with pytest.raises(ValueError):
+        param.weight_loader(
+            param,
+            torch.empty((shape[0] - 1, *shape[1:]), dtype=param.dtype, device="cpu"),
+        )
+    with pytest.raises(RuntimeError, match="incomplete"):
+        finalize_model_weights(fp8_layer)
+    for other_name, other in experts.named_parameters():
+        if other_name != name:
+            source = torch.empty(
+                (shape[0], *other.shape[1:]), dtype=other.dtype, device="cpu"
+            )
+            other.weight_loader(other, source)
+    with pytest.raises(RuntimeError, match=name):
+        finalize_model_weights(fp8_layer)
+
+
+def test_fp8_grouped_gemms_per_token_a1_a2_gamma_and_real_tp_reduce(fp8_layer):
+    import torch
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    sources = _load_sparse_fp8_experts(fp8_layer)
+    experts = fp8_layer.experts
+    x = torch.zeros((2, 2304), dtype=torch.bfloat16, device="cpu")
+    x[:, :2] = torch.tensor([[0.5, 0.7], [-0.625, 0.3]], device="cpu")
+    x[:, -1] = torch.tensor([112, 56], device="cpu")
+    ids = torch.tensor(
+        [[experts.num_experts - 1, 0, -1, 6, 1, 5, 2, 3], [2, 3, 4, 1, 0, 7, 5, 6]],
+        dtype=torch.int32,
+        device="cpu",
+    )
+    gamma = torch.tensor(
+        [0.3, 0.7, 1.3, 0.3, 0.7, 1.3, 0.3, 0.7] * 2, dtype=torch.float32, device="cpu"
+    )
+    rows = torch.arange(16, dtype=torch.int32, device="cuda")
+    routing = (
+        ids.to("cuda"),
+        gamma.to("cuda"),
+        torch.where(ids.flatten().to("cuda") >= 0, rows, -1),
+    )
+    down, mapping = experts(x.to("cuda"), routing, None, None, False)
+    assert down.dtype == torch.bfloat16 and down.shape[1] == 2304
+    assert mapping.dtype == torch.int32 and mapping.shape == (16,)
+    assert mapping.cpu()[2].item() == -1
+    actual = down.cpu()[mapping.cpu().clamp_min(0).long()]
+    actual[ids.flatten() < 0] = 0
+    partials = []
+    for rank in range(experts.ep_size):
+        slots = _fp8_sparse_reference(
+            x, ids, gamma, sources, rank * experts.num_experts, experts.num_experts
+        )
+        partials.append(slots.float().view(2, 8, 2304).sum(1).to(torch.bfloat16))
+        if rank == get_tensor_model_parallel_rank():
+            torch.testing.assert_close(actual, slots, rtol=1 / 128, atol=0)
+    reduced = experts(x.to("cuda"), routing, None, None, True)
+    expected = torch.stack(partials).float().sum(0).to(torch.bfloat16)
+    torch.testing.assert_close(reduced.cpu(), expected, rtol=1 / 128, atol=0)
+
+
+def test_fp8_zero_tokens_and_bf16_only_forward(fp8_layer):
+    import torch
+
+    _load_sparse_fp8_experts(fp8_layer)
+    x = torch.empty((0, 2304), dtype=torch.bfloat16, device="cuda")
+    down, mapping = fp8_layer(x, reduce=False)
+    assert down.shape == (0, 2304) and down.dtype == torch.bfloat16
+    assert mapping.shape == (0,) and mapping.dtype == torch.int32
+    assert fp8_layer(x, reduce=True) is x
+    with pytest.raises(ValueError, match="BF16"):
+        fp8_layer(x.float())
 
 
 @pytest.mark.parametrize(

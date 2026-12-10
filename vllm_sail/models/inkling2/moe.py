@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2 MXFP4 routed experts using SAIL's DeepGEMM W4A4 and W4A16."""
+"""Inkling2 MXFP4/FP8 routed experts using SAIL's DeepGEMM kernels."""
 
 from collections.abc import Sequence
 from functools import partial
@@ -12,6 +12,9 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
+)
+from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    per_token_group_quant_fp8,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
@@ -34,9 +37,11 @@ from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     downcast_to_mxfp4,
 )
 from vllm_sail.models.inkling2.contracts import resolve_moe_backend
+from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
 from vllm_sail.utils.deep_gemm import (
     is_deep_gemm_supported,
     m_grouped_fp4_gemm_nt_nopad,
+    m_grouped_fp8_gemm_nt_nopad,
     m_grouped_w4a16_gemm_nt_nopad,
 )
 
@@ -55,11 +60,21 @@ class PPUInkling2Experts(nn.Module):
     sm100 = False
     sm120 = False
 
-    def __init__(self, config) -> None:
+    def __init__(
+        self,
+        config,
+        prefix: str = "",
+        quant_config: PPUInkling2MixedConfig | None = None,
+    ) -> None:
         super().__init__()
         self._check_runtime_supported()
         self.backend = resolve_moe_backend(
             get_current_vllm_config().kernel_config.moe_backend
+        )
+        self.weight_format = (
+            "fp8"
+            if quant_config is not None and quant_config.is_fp8_expert(prefix)
+            else "mxfp4"
         )
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
@@ -88,11 +103,20 @@ class PPUInkling2Experts(nn.Module):
             (2 * self.intermediate_size, self.hidden_size),
             (self.hidden_size, self.intermediate_size),
         )
+        fp8 = self.weight_format == "fp8"
         for name, (n, k) in zip(("w13", "w2"), self.shapes, strict=True):
-            for suffix, width in (("weight", k // 2), ("weight_scale", k // 32)):
+            specs = (
+                (("weight", k, torch.float8_e4m3fn), ("weight_scale", 1, torch.float32))
+                if fp8
+                else (
+                    ("weight", k // 2, torch.uint8),
+                    ("weight_scale", k // 32, torch.uint8),
+                )
+            )
+            for suffix, width, dtype in specs:
                 param_name = f"{name}_{suffix}"
                 param = nn.Parameter(
-                    torch.empty((self.num_experts, n, width), dtype=torch.uint8),
+                    torch.empty((self.num_experts, n, width), dtype=dtype),
                     requires_grad=False,
                 )
                 set_weight_attrs(
@@ -125,9 +149,14 @@ class PPUInkling2Experts(nn.Module):
         self, param: nn.Parameter, loaded: torch.Tensor, *, name: str
     ) -> None:
         expected = (self.num_experts * self.ep_size, *param.shape[1:])
-        if loaded.dtype != torch.uint8 or loaded.shape != expected:
+        if loaded.dtype != param.dtype or loaded.shape != expected:
+            format_name = (
+                "FP8 E4M3/F32 channel scale"
+                if self.weight_format == "fp8"
+                else "packed MXFP4/E8M0 uint8"
+            )
             raise ValueError(
-                f"Inkling2 {name} requires packed MXFP4/E8M0 uint8 {expected}, "
+                f"Inkling2 {name} requires {format_name} {expected}, "
                 f"got {loaded.shape}/{loaded.dtype}"
             )
         start = self.ep_rank * self.num_experts
@@ -148,6 +177,10 @@ class PPUInkling2Experts(nn.Module):
                 "Inkling2 MXFP4 weights are incomplete: "
                 f"{sorted(required - self._loaded_parameters)}"
             )
+        if self.weight_format == "fp8":
+            self.w13_runtime_scale = self.w13_weight_scale.contiguous()
+            self.w2_runtime_scale = self.w2_weight_scale.contiguous()
+            return
         if self.backend == "w4a4":
             from deep_gemm import preprocess_mxfp4_scales
 
@@ -166,12 +199,25 @@ class PPUInkling2Experts(nn.Module):
         expert_ids: torch.Tensor,
         counts: torch.Tensor,
     ) -> None:
-        if self.backend == "w4a4":
+        if self.weight_format == "fp8":
+            m_grouped_fp8_gemm_nt_nopad(
+                (activation, activation_scale), weight, out, expert_ids, counts
+            )
+        elif self.backend == "w4a4":
             m_grouped_fp4_gemm_nt_nopad(
                 (activation, activation_scale), weight, None, out, expert_ids, counts
             )
         else:
             m_grouped_w4a16_gemm_nt_nopad(activation, weight, out, expert_ids, counts)
+
+    def _quantize(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.weight_format == "fp8":
+            return per_token_group_quant_fp8(
+                x, x.shape[-1], column_major_scales=True, use_ue8m0=False
+            )
+        if self.backend == "w4a4":
+            return downcast_to_mxfp4(x, axis=1)
+        return x, None
 
     def forward(
         self,
@@ -195,8 +241,9 @@ class PPUInkling2Experts(nn.Module):
             raise RuntimeError("Inkling2 requires process_weights_after_loading")
         valid = (ids >= 0) & (ids < self.num_experts) & (src2dst.view_as(ids) >= 0)
         safe_ids = torch.where(valid, ids, 0)
-        w4a4 = self.backend == "w4a4"
-        a1, a1_scale = downcast_to_mxfp4(x, axis=1) if w4a4 else (x, None)
+        fp8 = self.weight_format == "fp8"
+        w4a4 = not fp8 and self.backend == "w4a4"
+        a1, a1_scale = self._quantize(x)
         a1, a1_scale, expert_ids, inv_perm, counts = deepgemm_moe_permute(
             aq=a1,
             aq_scale=a1_scale,
@@ -205,7 +252,7 @@ class PPUInkling2Experts(nn.Module):
             expert_map=None,
             expert_tokens_meta=None,
             is_block_wise_quant=w4a4,
-            is_channel_wise_quant=False,
+            is_channel_wise_quant=fp8,
         )
         rows = a1.shape[0]
         sorted_gamma = torch.empty(rows, dtype=torch.float32, device=x.device)
@@ -229,9 +276,7 @@ class PPUInkling2Experts(nn.Module):
             gate_up, sorted_gamma, sorted_rows, self.gate_cap, self.up_cap
         )
         del gate_up
-        a2, a2_scale = (
-            downcast_to_mxfp4(activated, axis=1) if w4a4 else (activated, None)
-        )
+        a2, a2_scale = self._quantize(activated)
         del activated
         down = x.new_empty((rows, self.hidden_size))
         self._grouped_gemm(
@@ -258,12 +303,18 @@ class PPUInkling2Experts(nn.Module):
 
 
 class PPUInkling2MoE(Inkling2MoE):
-    def __init__(self, config, prefix: str, visit_ids: Sequence[int] = (0,)) -> None:
+    def __init__(
+        self,
+        config,
+        prefix: str,
+        visit_ids: Sequence[int] = (0,),
+        quant_config: PPUInkling2MixedConfig | None = None,
+    ) -> None:
         nn.Module.__init__(self)
         if config.n_shared_experts != 0:
             raise ValueError("Inkling2 MXFP4 does not support shared experts")
         self.prefix = prefix
-        self.experts = PPUInkling2Experts(config)
+        self.experts = PPUInkling2Experts(config, f"{prefix}.experts", quant_config)
         self.gate = Inkling2Gate(config)
         for param in (self.gate.weight, self.gate.bias):
             set_weight_attrs(param, {"weight_loader": _load_full})

@@ -16,6 +16,7 @@ _PROJECTION = re.compile(
     r"(?:(?:model\.)?layers\.[0-9]+\.)?attn\."
     r"(qkvr|wo_ud|wq_du|wr_du|gate_attn|attn_sink_proj|wk_dv|wv_dv)"
 )
+_EXPERT = re.compile(r"(?:model\.)?layers\.[0-9]+\.mlp\.experts")
 
 
 def resolve_moe_backend(backend: str) -> Literal["w4a4", "w4a16"]:
@@ -40,8 +41,13 @@ def normalize_channelwise_layers(layers: object) -> tuple[str, ...]:
         name = layer
         if name.startswith("model.llm."):
             name = "model." + name.removeprefix("model.llm.")
+        if _EXPERT.fullmatch(name) is not None:
+            fused.add(name)
+            continue
         if _PROJECTION.fullmatch(name) is None:
-            raise ValueError("Only Inkling2 decoder attention projections may use FP8")
+            raise ValueError(
+                "Only Inkling2 decoder attention projections or experts may use FP8"
+            )
         parent, projection = name.rsplit(".", 1)
         if projection in ("qkvr", "wo_ud"):
             fused.add(name)
