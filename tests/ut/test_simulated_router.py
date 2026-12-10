@@ -353,6 +353,7 @@ def test_bf16_runner_syncs_only_replicated_routes_and_masks_padding(
     class StaticBase:
         def __init__(self, top_k, global_num_experts):
             self.top_k, self.global_num_experts = top_k, global_num_experts
+            self.eplb_state = None
 
     class Runner:
         def __init__(self, *, router, moe_config):

@@ -147,14 +147,16 @@ def install() -> None:
         except Exception as exc:
             # A missing optional dependency or upstream API drift must not block
             # engine startup.
-            logger.warning("Layer NVTX compat entry not installed on %s: %s", module_path, exc)
+            logger.warning(
+                "Layer NVTX compat entry not installed on %s: %s", module_path, exc
+            )
 
 
 def _install_v2_dummy_run(module_path, original):
     @patch(
         module_path,
         "GPUModelRunner._dummy_run",
-        reason="[profiling, config-gated] Register Layer NVTX after the first V2 target/draft dummy forwards finish.",
+        reason="Check the EPLB worker before V2 dummy forwards and register config-gated Layer NVTX after them.",
         affected_versions=_AFFECTED,
         remove_when=_REMOVE_WHEN,
     )
@@ -162,6 +164,10 @@ def _install_v2_dummy_run(module_path, original):
     def dummy_run(self, *args, **kwargs):
         # Do not register when execute_model(dummy_run=True) returns: draft has not
         # traced yet.
+        if self.eplb.state is not None:
+            from vllm_sail.patch.enhancement.eplb import _check_async_worker
+
+            _check_async_worker(self.eplb.state)
         result = original(self, *args, **kwargs)
         self._register_layerwise_nvtx_hooks()
         return result

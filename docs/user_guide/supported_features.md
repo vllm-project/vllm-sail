@@ -106,6 +106,20 @@ original placement. Requires `--moe-backend deep_gemm_mega_moe`,
 `num_redundant_experts=0`; DBO, context parallelism, sleep mode and
 routed-expert output are unsupported.
 
+### Step5 dynamic EPLB (experimental)
+
+Step5 MXFP4 `mxf4xmxf4` MegaMoE and its BF16 tail experts on PPU SM89
+use upstream `--enable-eplb --eplb-config` with fixed physical expert capacity.
+Requires TP4, local DP2, PP1, EP8/EP32/EP64, context parallel sizes 1 and
+`VLLM_MOE_SKIP_PADDING=1`. Async mode requires NIXL and the default policy;
+EP64 supports only async NIXL. Synchronous `pynccl`/`torch_nccl` is an explicit
+EP8/EP32 diagnostic. Gloo staging and async kernel P2P are rejected.
+
+Disable static replicas and UltraEP. With EPLB enabled, shared-expert overlap
+is currently supported only with async NIXL.
+DBO, ubatching, elastic EP, sleep and routed-expert output are unsupported,
+as are FP8, INT8 and W4A8 expert modes.
+
 ## Selecting a backend
 
 See [Configuration](configuration.md) for runtime choices and defaults. Build

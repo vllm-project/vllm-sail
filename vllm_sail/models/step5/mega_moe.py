@@ -20,6 +20,11 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    BaseRouter,
+    eplb_map_to_physical_and_record,
+)
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     _get_padding_mask,
 )
@@ -30,7 +35,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.model_executor.utils import replace_parameter
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
-from vllm.models.step5.nvidia.mega_moe import _MegaMoEMethod
+from vllm.models.step5.nvidia.mega_moe import Step5MegaMoE, _MegaMoEMethod
 
 from vllm_sail import envs
 from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_mega_moe import (
@@ -40,7 +45,9 @@ from vllm_sail.models.step5.expert_layout import (
     build_ep64_layout,
     build_replica_table,
     remap_topk_ids,
+    validate_dynamic_eplb_config,
 )
+from vllm_sail.patch.enhancement.eplb import map_step5_eplb_routes
 from vllm_sail.utils.deep_gemm_mega import (
     DEEP_GEMM_MMA_TYPES,
     is_int8_w8a8_scheme,
@@ -117,6 +124,108 @@ def _int8_channelwise_config(quant_config, prefix, experts):
     return True
 
 
+class PPUStep5EplbMegaMoE(Step5MegaMoE):
+    @property
+    def eplb_state(self):
+        return self.routed_experts.eplb_state
+
+    def get_expert_weights(self):
+        return [
+            weight.view(torch.uint8) if weight.dtype == torch.uint16 else weight
+            for weight in self.routed_experts.get_expert_weights()
+        ]
+
+    def set_eplb_state(
+        self,
+        moe_layer_idx,
+        expert_load_view,
+        logical_to_physical_map,
+        logical_replica_count,
+    ):
+        self.routed_experts.set_eplb_state(
+            moe_layer_idx,
+            expert_load_view,
+            logical_to_physical_map,
+            logical_replica_count,
+        )
+
+    def update_expert_map(self):
+        self.routed_experts.update_expert_map()
+
+
+class PPUStep5EplbRoutedExperts(RoutedExperts):
+    def weight_loader(
+        self,
+        param,
+        loaded_weight,
+        weight_name,
+        shard_id,
+        expert_id,
+        return_success=False,
+    ):
+        start = self.moe_config.ep_rank * self.local_num_experts
+        success = False
+        for physical in range(start, start + self.local_num_experts):
+            if physical % self.moe_config.num_logical_experts == expert_id:
+                loaded = super().weight_loader(
+                    param,
+                    loaded_weight,
+                    weight_name,
+                    shard_id,
+                    physical,
+                    return_success=True,
+                )
+                success = loaded or success
+        return success if return_success else None
+
+    weight_loader.supports_moe_loading = True
+
+
+class PPUStep5EplbRouter(BaseRouter):
+    def __init__(self, logical_router):
+        super().__init__(
+            top_k=logical_router.top_k,
+            global_num_experts=logical_router.global_num_experts,
+            eplb_state=logical_router.eplb_state,
+        )
+        self.logical_router = logical_router
+
+    @property
+    def routing_method_type(self):
+        return self.logical_router.routing_method_type
+
+    @property
+    def kernel_routing_method_type(self):
+        return self.logical_router.kernel_routing_method_type
+
+    @property
+    def supports_monolithic_kernels(self):
+        return False
+
+    def _compute_routing(
+        self, hidden_states, router_logits, indices_type, *, input_ids=None
+    ):
+        weights, ids = self.logical_router._compute_routing(
+            hidden_states, router_logits, indices_type, input_ids=input_ids
+        )
+        padding = get_forward_context().is_padding
+        if padding is None:
+            raise RuntimeError("Step5 EPLB requires the actual routing padding mask")
+        mask = padding[: weights.shape[0], None]
+        return weights.masked_fill(mask, 0), ids.masked_fill(mask, -1)
+
+    def _apply_eplb_mapping(self, topk_ids):
+        state = self.eplb_state
+        return eplb_map_to_physical_and_record(
+            topk_ids=topk_ids,
+            expert_load_view=state.expert_load_view,
+            logical_to_physical_map=state.logical_to_physical_map,
+            logical_replica_count=state.logical_replica_count,
+            record_enabled=state.should_record_tensor,
+            num_unpadded_tokens=None,
+        )
+
+
 class PPUStep5BF16SimulationRouter(RoutingSimulatorRouter):
     def __init__(self, *args, synchronize_tp=False, **kwargs):
         super().__init__(*args, **kwargs)
@@ -160,11 +269,37 @@ class PPUStep5BF16MoERunner(MoERunner):
                 kwargs["router"] = masked_router
             else:
                 router.logical_router = masked_router
+        if kwargs["router"].eplb_state is not None:
+            logical = kwargs["router"]
+            adapted = PPUStep5EplbRouter(logical)
+            adapted.set_capture_fn(logical.capture_fn)
+            kwargs["router"] = adapted
         super().__init__(**kwargs)
         self.sequence_parallel = sequence_parallel
 
+    def _maybe_dispatch(self, hidden_states, router_logits):
+        if (
+            not isinstance(self.router, PPUStep5EplbRouter)
+            or not self.do_naive_dispatch_combine
+        ):
+            return super()._maybe_dispatch(hidden_states, router_logits)
+        context = get_forward_context()
+        padding = context.is_padding
+        if padding is None:
+            raise RuntimeError("Step5 EPLB dispatch requires the actual padding mask")
+        hidden_states, router_logits, padding = get_ep_group().dispatch_router_logits(
+            hidden_states,
+            router_logits,
+            self.moe_config.is_sequence_parallel,
+            extra_tensors=[padding[: hidden_states.shape[0]]],
+        )
+        context.is_padding = padding
+        return hidden_states, router_logits
+
     def forward(self, hidden_states, router_logits, padding=None):
         context = nullcontext()
+        if isinstance(self.router, PPUStep5EplbRouter):
+            context = override_forward_context(copy(get_forward_context()))
         local_sp = self.sequence_parallel and self.moe_config.is_sequence_parallel
         if local_sp:
             if is_forward_context_available():
@@ -231,8 +366,13 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         parallel = vllm_config.parallel_config
         if not parallel.enable_expert_parallel:
             raise ValueError("SAIL Step5 MegaMoE requires expert parallelism")
-        if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
-            raise ValueError("SAIL Step5 MegaMoE does not support EPLB")
+        self.enable_eplb = parallel.enable_eplb
+        if self.enable_eplb:
+            validate_dynamic_eplb_config(
+                vllm_config, skip_padding=vllm_envs.VLLM_MOE_SKIP_PADDING
+            )
+        elif parallel.eplb_config.num_redundant_experts:
+            raise ValueError("Step5 redundant experts require EPLB")
         if parallel.enable_dbo or getattr(parallel, "ubatch_size", 1) > 1:
             raise ValueError("SAIL Step5 MegaMoE requires serial microbatches")
         if isinstance(quant_config, Mxfp4Config):
@@ -260,6 +400,8 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
             raise ValueError("Step5 swiglustep requires activation_clamp=7.0")
         group = get_ep_group().device_group
         logical_experts = num_experts
+        if self.enable_eplb:
+            num_experts += parallel.eplb_config.num_redundant_experts
         self.static_expert_ids = None
         if envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS:
             if weight_format == _INT8_CHANNELWISE:
@@ -499,9 +641,9 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
         )
         bank = "w2" if weight_name.startswith("w2_") else "w13"
         count = loaded_weight.shape[0]
-        if self.static_expert_ids is not None:
+        if self.static_expert_ids is not None or self.enable_eplb:
             if count != self.num_logical_experts:
-                raise ValueError("Static Step5 bank must contain all logical experts")
+                raise ValueError("Step5 replica bank must contain all logical experts")
             start = 0
         else:
             if count not in (self.num_experts, self.num_local_experts):
@@ -639,6 +781,20 @@ class PPUStep5MegaMoEExperts(PPUDeepGemmMegaMoEExperts):
             else:
                 topk_ids = torch.where(padding[:tokens, None], -1, topk_ids)
                 topk_weights = torch.where(padding[:tokens, None], 0, topk_weights)
+        if self.enable_eplb:
+            if padding is None:
+                raise RuntimeError(
+                    "Step5 EPLB requires the actual MegaMoE padding mask"
+                )
+            state = self.eplb_state
+            topk_ids = map_step5_eplb_routes(
+                topk_ids=topk_ids,
+                expert_load_view=state.expert_load_view,
+                logical_to_physical_map=state.logical_to_physical_map,
+                logical_replica_count=state.logical_replica_count,
+                record_enabled=state.should_record_tensor,
+                num_unpadded_tokens=None,
+            )
         if self.static_replica_table is not None:
             topk_ids = remap_topk_ids(
                 topk_ids, self.static_replica_table, get_ep_group().device_group.rank()

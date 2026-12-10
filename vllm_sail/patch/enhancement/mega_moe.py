@@ -73,13 +73,14 @@ def _install_step5():
     from vllm.models.step5.nvidia import mega_moe, model
     from vllm.platforms import current_platform
 
-    from vllm_sail.models.step5.mega_moe import (
-        PPUStep5BF16MoERunner,
-        PPUStep5MegaMoEExperts,
-    )
-
     from vllm_sail import envs as sail_envs
     from vllm_sail.models.step5.expert_layout import sync_static_metadata
+    from vllm_sail.models.step5.mega_moe import (
+        PPUStep5BF16MoERunner,
+        PPUStep5EplbMegaMoE,
+        PPUStep5EplbRoutedExperts,
+        PPUStep5MegaMoEExperts,
+    )
 
     original = mega_moe.Step5MegaMoE
     original_sp = model._step5_use_sequence_parallel
@@ -173,7 +174,12 @@ def _install_step5():
                 for candidate in (prefix, routed_prefix)
             )
         if not ignored:
-            return original(vllm_config, **kwargs)
+            wrapper = (
+                PPUStep5EplbMegaMoE
+                if vllm_config.parallel_config.enable_eplb
+                else original
+            )
+            return wrapper(vllm_config, **kwargs)
         # BF16 tail layers from the checkpoint are not requantized, and no
         # extra parameter-name hierarchy is added.
         fallback = copy(vllm_config)
@@ -188,6 +194,12 @@ def _install_step5():
             and parallel.use_sequence_parallel_moe
         )
         kwargs["quant_config"] = None
+        if parallel.enable_eplb:
+            kwargs.update(
+                enable_eplb=True,
+                num_redundant_experts=parallel.eplb_config.num_redundant_experts,
+                routed_experts_cls=PPUStep5EplbRoutedExperts,
+            )
         static = sail_envs.VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS != 0
         if static:
             from vllm_sail.models.step5.static_experts import (

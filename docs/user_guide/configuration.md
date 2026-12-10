@@ -75,6 +75,32 @@ unsupported-op stub. Its fused MTP kernel applies only to eligible batches;
 other batches use the existing Triton path. The new HGGC port still requires
 native build and device correctness verification before deployment.
 
+## Step5 dynamic EPLB
+
+Step5 MXFP4 MegaMoE uses upstream EPLB configuration.
+The following example runs EP8 with async NIXL:
+
+```bash
+export VLLM_MOE_SKIP_PADDING=1
+export VLLM_SAIL_MEGA_MOE_MMA_TYPE=mxf4xmxf4
+export VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS=0
+export VLLM_SAIL_MEGA_MOE_ULTRA_EP=0
+export VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP=0
+vllm serve /path/to/step5-mxfp4 --tensor-parallel-size 4 \
+  --data-parallel-size 2 --data-parallel-size-local 2 --pipeline-parallel-size 1 \
+  --enable-expert-parallel --moe-backend deep_gemm_mega_moe \
+  --all2all-backend deepep_low_latency --enable-eplb \
+  --eplb-config '{"num_redundant_experts":32,"window_size":128,"step_interval":512,"use_async":true,"communicator":"nixl"}'
+```
+
+Async EPLB requires compatible PPU NIXL and thread-safe UCX. Host staging
+is not a fallback.
+
+Expert capacity is fixed at startup: `(352 + num_redundant_experts)` must
+divide evenly across EP ranks, with at most 128 physical experts per rank and
+`step_interval >= window_size`. EP64 requires async NIXL; synchronous
+`pynccl`/`torch_nccl` is diagnostic-only for EP8/EP32.
+
 ## Simulated MoE routing
 
 Set `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fused_uniform_random` for PPU
