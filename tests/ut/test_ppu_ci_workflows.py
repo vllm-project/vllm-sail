@@ -2205,7 +2205,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "light_perf:typo",
             "true",
             None,
-            "Unknown light perf policy",
+            "unknown recipe policy key",
         ),
         ("workflow_dispatch", "glm-5.3-mxfp4-tp4", "true", None, "Use recipe:"),
         ("workflow_dispatch", "glm-5.3", "true", None, "Use recipe:"),
@@ -2297,7 +2297,7 @@ def test_accuracy_nightly_routes_selected_models(
         "needs.resolve-image.result": "skipped",
         "needs.select.outputs.recipe_models": values.get("recipe_models", ""),
         "needs.select.outputs.run_recipe": values.get("run_recipe", "false"),
-        "needs.select.outputs.run_light_perf": values.get("run_light_perf", ""),
+        "needs.select.outputs.light_perf_models": values.get("light_perf_models", ""),
     }
     context.update(
         {
@@ -2328,8 +2328,16 @@ def test_accuracy_nightly_routes_selected_models(
             is False
         )
     assert "accuracy" not in jobs
-    assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
+    light_perf = jobs["recipe-light-perf"]
+    assert (
+        light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
+    )
+    expect_light_perf = (
         scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
+    )
+    assert bool(expression(light_perf["if"], context)) == expect_light_perf
+    assert values.get("light_perf_models", "") == (
+        "deepseek-v4.1-flash" if expect_light_perf else ""
     )
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]

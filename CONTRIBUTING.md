@@ -250,15 +250,18 @@ enabling the default-branch cron fan-out.
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to
-`light_perf:deepseek-v4.1-flash` and build wheels from the selected ref. This runs
-the DeepSeek-V4.1-Flash TP8 prefill cases on eight M890 devices. Future decode
+`light_perf:<policy-slug>` and build wheels from the selected ref. Use
+`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 prefill
+cases on eight M890 devices. Future decode
 coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
-checked-in baseline. The default-branch cron also runs Light Perf when
-`PPU_RECIPE_PUBLIC_ENABLED=true`, through `SCHEDULED_LIGHT_PERF_ENABLED` in
-`ppu-accuracy-nightly.yaml`.
+checked-in baseline. The default-branch cron runs every eligible M890 policy
+with a `light_perf` tier when `PPU_RECIPE_PUBLIC_ENABLED=true`, through
+`SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`. Each selected
+policy runs every `--case` in its benchmark preset. Record the median for each
+case in the policy's baseline under `tests/e2e/perf/baselines/890p/`.
 
 To see the complete M890 benchmark command before running it, resolve the
 policy's `prefill_light_perf` preset from the repository root.

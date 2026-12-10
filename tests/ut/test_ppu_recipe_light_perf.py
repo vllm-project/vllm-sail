@@ -1005,7 +1005,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         "NOTIFY_LEGACY_RESULT": "skipped",
         "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"}]}',
         "NOTIFY_LEGACY_MATRIX": "",
-        "NOTIFY_LIGHT_PERF_SELECTED": "true",
+        "NOTIFY_LIGHT_PERF_MODELS": "deepseek-v4.1-flash,atlas",
     }.items():
         monkeypatch.setenv(key, value)
     assert runner.publish() == 0
@@ -1017,6 +1017,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     light_perf_job = (
         "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
     )
+    atlas_perf_job = "Lightweight Performance Regression / Light perf atlas"
     artifact = tmp_path / "ppu-recipe-model_sanity-atlas-123-1"
     artifact.mkdir()
     runner.write_json(
@@ -1029,9 +1030,15 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
             "micro_e2e": "pass",
         },
     )
+    atlas_perf_artifact = tmp_path / "ppu-recipe-light_perf-atlas-123-1"
+    atlas_perf_artifact.mkdir()
+    runner.write_json(
+        atlas_perf_artifact / "summary.json", runner.assess(baseline, baseline)
+    )
     jobs = {
         recipe_job: JobExecution("success", 1, 201, 60),
         light_perf_job: JobExecution("failure", 1, 202, 720),
+        atlas_perf_job: JobExecution("success", 1, 203, 60),
     }
     monkeypatch.setattr(
         "ppu_notify_nightly.run_jobs",
@@ -1042,6 +1049,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
     assert [(row["model"], row["status"]) for row in rows] == [
         ("atlas", "pass"),
         ("deepseek-v4.1-flash-light-perf", "fail"),
+        ("atlas-light-perf", "pass"),
     ]
     markdown = make_payload(report, {}, 0, version="main")["markdown"]
     assert markdown["title"] == "[vllm-sail | main] PPU Nightly 晨报"
@@ -1050,7 +1058,7 @@ def test_one_regressed_case_is_reported_to_nightly(tmp_path, monkeypatch, module
         in markdown["text"]
     )
     assert "actions/runs/123/job/202" in markdown["text"]
-    monkeypatch.setenv("NOTIFY_LIGHT_PERF_SELECTED", "")
+    monkeypatch.setenv("NOTIFY_LIGHT_PERF_MODELS", "")
     assert collect(tmp_path)["results"] == rows[:1]
 
 
@@ -1158,7 +1166,12 @@ def test_nightly_attributes_light_perf_failures(tmp_path, modules, reason, phase
         artifact / "summary.json",
         {"status": "fail", "failure_reason": reason, "cases": []},
     )
-    assert light_perf_evidence(tmp_path, "123", 1) == ("fail", phase, None, None)
+    assert light_perf_evidence(tmp_path, POLICY.stem, "123", 1) == (
+        "fail",
+        phase,
+        None,
+        None,
+    )
 
 
 @pytest.mark.parametrize("launch_signal", [None, signal.SIGTERM, signal.SIGINT])
@@ -1267,7 +1280,7 @@ def test_nightly_selection(
     }
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert (values.get("run_light_perf") == "true") is light_perf
+    assert values["light_perf_models"] == (POLICY.stem if light_perf else "")
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"
         assert values.get("run_recipe_810e") != "true"
@@ -1321,23 +1334,34 @@ def test_nightly_rejects_unprefixed_model_key(tmp_path):
     assert not output.exists()
 
 
-@pytest.mark.parametrize("scheduled", [False, True])
-def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, scheduled):
+@pytest.mark.parametrize(
+    "scheduled, light_perf_policies",
+    [(False, ()), (True, ()), (True, (POLICY.stem, "extra-light-perf"))],
+)
+def test_nightly_light_perf_uses_policies_from_target(
+    tmp_path, scheduled, light_perf_policies
+):
     target = tmp_path / "target"
     policy = yaml.safe_load(POLICY.read_text())
-    # Simulate an earlier checkout that contains the serving recipe and its fast tier.
-    policy["tiers"] = {"fast_sanity": policy["tiers"]["fast_sanity"]}
     for path in (
         CI_DIR / "ppu_recipe.py",
         CI_DIR / "ppu_e2e_select.py",
         ROOT / policy["recipe"],
+        ROOT / "tests/ppu/policy/datasets/gsm8k.yaml",
     ):
         copy = target / path.relative_to(ROOT)
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(path.read_bytes())
     target_policy = target / POLICY.relative_to(ROOT)
     target_policy.parent.mkdir(parents=True)
+    if not light_perf_policies:
+        policy["tiers"].pop("light_perf")
     target_policy.write_text(yaml.safe_dump(policy))
+    if "extra-light-perf" in light_perf_policies:
+        policy["tiers"].pop("model_sanity")
+        target_policy.with_name("extra-light-perf.yaml").write_text(
+            yaml.safe_dump(policy)
+        )
 
     flow = yaml.safe_load(
         (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
@@ -1363,6 +1387,12 @@ def test_nightly_rejects_light_perf_when_target_has_no_policy_tier(tmp_path, sch
         capture_output=True,
         text=True,
     )
+    if scheduled:
+        assert selection.returncode == 0, selection.stderr
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["light_perf_models"] == ",".join(light_perf_policies)
+        assert values["run_recipe"] == "true"
+        return
     assert selection.returncode != 0
     assert (
         "Light perf policy is unavailable for the selected target_ref"
