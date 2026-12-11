@@ -42,9 +42,9 @@ Derive phases: pin & adaptation → first sanity → fix iteration / second-roun
 
 | Bucket | Content |
 |---|---|
-| **有效产品缺陷** | Functional, accuracy, stability, performance, dependency-pinning defects in framework or operator libraries |
-| **测试配置 / 文档 / 环境问题** | Test commands vs best-practice drift, version-contract changes not synced to test cases, unsupported configurations, hardware individual faults, eval-tool parsing issues |
-| **Feature / 任务单** | Feature gaps and task items, listed separately, never counted as defects |
+| **Valid product defects** | Functional, accuracy, stability, performance, dependency-pinning defects in framework or operator libraries |
+| **Test configuration / docs / environment** | Test commands vs best-practice drift, version-contract changes not synced to test cases, unsupported configurations, hardware individual faults, eval-tool parsing issues |
+| **Feature / task items** | Feature gaps and task items, listed separately, never counted as defects |
 
 The split is the report's core honesty discipline: a release with many test-configuration issues has a process problem, not necessarily a code-quality problem. Within product defects, group by fix module (framework vs each operator library). Flag version-contract drift (env enums, renamed variables, removed runners) as its own sub-group — it is the strongest argument for versioned model recipes.
 
