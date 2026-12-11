@@ -202,7 +202,11 @@ after verifying the commands on the default branch.
 
 ### On-demand PR Nightly accuracy
 
-Repository writers can request real-weight Nightly accuracy coverage on a PR:
+Only GitHub users listed in the repository Actions variable `CI_TRUSTED_USERS`
+can request real-weight PR Nightly accuracy coverage. PR Nightly requires no
+review approval. Write, maintain and admin access alone do not grant access.
+Set the variable to comma-separated GitHub logins without spaces (case-insensitive).
+An empty or unset list disables PR Nightly requests.
 
 - Single case: `/ci run nightly <case>`
 - Multiple cases: `/ci run nightly <case1>,<case2>` (comma- or space-separated)
@@ -222,7 +226,7 @@ selection and the same run's wheels to that commit. Multiple cases execute
 through the Recipe Model Sanity lane. It reports the case results and
 Actions link on the PR, with published accuracy and failure details when
 available. It is a separate on-demand run outside the required `PPU CI` status.
-Use GitHub Actions to cancel or rerun it.
+Listed users with GitHub Actions rerun permission can also rerun it.
 
 ### Scheduled and DevOps Nightly accuracy
 

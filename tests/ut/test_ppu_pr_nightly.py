@@ -246,6 +246,14 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "default_branch" in jobs["validate"]["if"]
     validate_step = next(step for step in jobs["validate"]["steps"] if "run" in step)
     assert validate_step["env"]["INPUTS_JSON"] == "${{ toJSON(inputs) }}"
+    assert validate_step["env"]["CI_TRUSTED_USERS"] == "${{ vars.CI_TRUSTED_USERS }}"
+    for job in ("select", "build", "recipe", "report"):
+        guard = jobs[job]["if"]
+        assert "github.run_attempt == '1'" in guard
+        assert (
+            "contains(format(',{0},', vars.CI_TRUSTED_USERS), format(',{0},', github.triggering_actor))"
+            in guard
+        )
     assert (
         validate_step["env"]["DEFAULT_BRANCH"]
         == "${{ github.event.repository.default_branch }}"
@@ -574,7 +582,6 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
         PR,
         SHA,
         FakeGitHub,
-        permission,
     )
     from tests.ut.test_ppu_ci_command import (
         ROOT as REPO_ROOT,
@@ -589,7 +596,6 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
     }
     gh = FakeGitHub()
     gh.add("GET", REPO_ROOT + "/pulls/7", PR)
-    permission(gh, value="write")
     gh.add(
         "GET",
         REPO_ROOT + "/issues/comments/42",
@@ -602,6 +608,9 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
     )
     env = {
         **ENV,
+        "CI_TRUSTED_USERS": "author",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_ACTOR": "github-actions[bot]",
         "GITHUB_API_URL": "https://api.github.example",
         "GITHUB_EVENT_PATH": str(tmp_path / "missing-event.json"),
         "INPUTS_JSON": json.dumps(inputs),

@@ -2858,11 +2858,12 @@ def test_reuse_discovery_has_a_finite_page_budget(github_output):
     assert len([c for c in gh.calls if c[1] == ROOT + RUNS]) <= 10
 
 
-def nightly_setup(body, permission_value="write"):
+def nightly_setup(body, permission_value="read", trusted_users="other,AuThOr"):
     from scripts.ci.ppu_pr_nightly import WORKFLOW, NightlyController
 
     current, gh, sleeps = command_setup(body=body, value=permission_value)
-    control = NightlyController(gh, current.event, current.env, sleeps.append)
+    env = {**current.env, "CI_TRUSTED_USERS": trusted_users, "GITHUB_RUN_ATTEMPT": "1"}
+    control = NightlyController(gh, current.event, env, sleeps.append)
     gh.page(
         f"/actions/workflows/{WORKFLOW}/runs",
         [],
@@ -2921,17 +2922,27 @@ def test_nightly_command_dispatches_exact_cases_and_head_without_formal_status(
             "write",
             "Too many Nightly cases",
         ),
-        ("/ci run nightly glm-5.3", "read", "write permission"),
-        ("/ci run nightly all", "read", "write permission"),
+        ("/ci run nightly glm-5.3", "read", "CI_TRUSTED_USERS"),
+        ("/ci run nightly all", "write", "CI_TRUSTED_USERS"),
+        ("/ci run nightly all", "maintain", "CI_TRUSTED_USERS"),
+        ("/ci run nightly all", "admin", "CI_TRUSTED_USERS"),
     ],
 )
 def test_nightly_help_invalid_and_ready_author_do_not_dispatch(body, access, message):
-    control, gh, path = nightly_setup(body, access)
+    control, gh, path = nightly_setup(body, access, trusted_users="other,author2")
     control.command()
     assert message in reply(gh)
     assert reactions(gh) == ["eyes", "-1"]
     assert not gh.writes(path)
     assert states(gh) == []
+
+
+@pytest.mark.parametrize("trusted_users", ["", " , \n"])
+def test_empty_nightly_allowlist_denies_admin(trusted_users):
+    control, gh, path = nightly_setup("/ci run nightly all", "admin", trusted_users)
+    control.command()
+    assert "CI_TRUSTED_USERS" in reply(gh)
+    assert not gh.writes(path)
 
 
 @pytest.mark.parametrize(
@@ -3010,10 +3021,12 @@ def test_nightly_dispatcher_still_routes_formal_ci_as_before():
         ("issue", "glm-5.3", "/ci run nightly glm-5.3"),
         ("command", "glm-5.3", "/ci run"),
         ("command", "glm-5.3,deepseek-v4-flash", "/ci run nightly glm-5.3"),
-        ("write", "glm-5.3", "/ci run nightly glm-5.3"),
+        ("removed", "glm-5.3", "/ci run nightly glm-5.3"),
+        ("unlisted-dispatcher", "glm-5.3", "/ci run nightly glm-5.3"),
+        ("unlisted-rerunner", "glm-5.3", "/ci run nightly glm-5.3"),
     ],
 )
-def test_nightly_executor_binds_writer_comment_to_current_pr_head(
+def test_nightly_executor_binds_listed_requester_and_comment_to_current_pr_head(
     problem, case_id, comment_body
 ):
     from scripts.ci.ppu_pr_nightly import NightlyController
@@ -3027,8 +3040,16 @@ def test_nightly_executor_binds_writer_comment_to_current_pr_head(
     }
     gh.add("GET", ROOT + "/pulls/7", pr)
     gh.add("GET", ROOT + "/issues/comments/42", comment)
-    permission(gh, value="read" if problem == "write" else "write")
-    control = NightlyController(gh, current.event, current.env)
+    env = {
+        **current.env,
+        "CI_TRUSTED_USERS": "other" if problem == "removed" else "AuThOr",
+        "GITHUB_ACTOR": "outsider"
+        if problem == "unlisted-dispatcher"
+        else "github-actions[bot]",
+        "GITHUB_RUN_ATTEMPT": "2" if problem == "unlisted-rerunner" else "1",
+        "GITHUB_TRIGGERING_ACTOR": "outsider",
+    }
+    control = NightlyController(gh, current.event, env)
     if problem == "none":
         control.validate()
     else:
