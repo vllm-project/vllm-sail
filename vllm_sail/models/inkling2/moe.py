@@ -317,7 +317,7 @@ class PPUInkling2MoE(Inkling2MoE):
         self.experts = PPUInkling2Experts(config, f"{prefix}.experts", quant_config)
         self.gate = Inkling2Gate(config)
         for param in (self.gate.weight, self.gate.bias):
-            set_weight_attrs(param, {"weight_loader": _load_full})
+            param.weight_loader = _load_full
         self.routing_captures = nn.ModuleList(
             Inkling2RoutingCapture(visit) for visit in visit_ids
         )
