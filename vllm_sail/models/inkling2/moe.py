@@ -178,8 +178,8 @@ class PPUInkling2Experts(nn.Module):
                 f"{sorted(required - self._loaded_parameters)}"
             )
         if self.weight_format == "fp8":
-            self.w13_runtime_scale = self.w13_weight_scale.contiguous()
-            self.w2_runtime_scale = self.w2_weight_scale.contiguous()
+            self.w13_runtime_scale = self.w13_weight_scale.detach().contiguous()
+            self.w2_runtime_scale = self.w2_weight_scale.detach().contiguous()
             return
         if self.backend == "w4a4":
             from deep_gemm import preprocess_mxfp4_scales
