@@ -326,6 +326,17 @@ def fused_sigmoid_gating_delta_rule_update(
             # a genuine failure and is re-raised unchanged.
             if "No kernel instantiation" not in str(exc):
                 raise
+            # The Triton fallback below looks up ssm_state_indices once per
+            # token (stride_indices_tok) during in-place state writeback. A 1D
+            # table holds a single slot per sequence, so reusing it is safe only
+            # when each sequence spans at most one token -- exactly T == 1 when
+            # cu_seqlens is None, and not cheaply knowable otherwise, so any
+            # larger T is treated as multi-token. Falling back there would read
+            # past the table or into another sequence's slot, so re-raise the
+            # original PLA error. 2D spec tables carry a real per-token stride
+            # and remain safe.
+            if ssm_state_indices.ndim == 1 and T > 1:
+                raise
     # PPU MODIFICATION: end
 
     o = q.new_empty(NK, *v.shape)
