@@ -280,36 +280,63 @@ def fused_sigmoid_gating_delta_rule_update(
         and K == 128
         and V == 128
     ):
-        o_cuda = cuda_k_last(
-            A_log,
-            a.contiguous(),
-            dt_bias,
-            beta,
-            threshold,
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            b.contiguous(),
-            initial_state,
-            ssm_state_indices,
-            scale,
-            use_qk_l2norm_in_kernel,
-            cu_seqlens,
-            is_kda,
-            is_spec,  # disable_state_update: True for spec decode (per-timestep
-            # writes to 2D slots already cover all state updates; skip
-            # redundant final write-back), False for non-spec decode
-            # (fast decode path writes state directly).
-            None,  # intermediate_states_buffer (vLLM uses main state pool)
-            None,  # intermediate_state_indices
-            num_accepted_tokens,  # cache_steps_or_num_accept: None for non-spec
-            # (no accepted tokens), tensor for spec decode
-            None,  # retrieve_parent_token (vLLM does not use eagle tree)
-            None,  # lower_bound (KDA-only)
-            False,  # is_sglang: vLLM reserves slot 0 (NULL_BLOCK_ID), unlike
-            # sglang whose PAD_SLOT_ID is -1 with slot 0 a valid row.
-        )
-        return o_cuda, initial_state
+        try:
+            o_cuda = cuda_k_last(
+                A_log,
+                a.contiguous(),
+                dt_bias,
+                beta,
+                threshold,
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                b.contiguous(),
+                initial_state,
+                ssm_state_indices,
+                scale,
+                use_qk_l2norm_in_kernel,
+                cu_seqlens,
+                is_kda,
+                is_spec,  # disable_state_update: True for spec decode (per-timestep
+                # writes to 2D slots already cover all state updates; skip
+                # redundant final write-back), False for non-spec decode
+                # (fast decode path writes state directly).
+                None,  # intermediate_states_buffer (vLLM uses main state pool)
+                None,  # intermediate_state_indices
+                num_accepted_tokens,  # cache_steps_or_num_accept: None for non-spec
+                # (no accepted tokens), tensor for spec decode
+                None,  # retrieve_parent_token (vLLM does not use eagle tree)
+                None,  # lower_bound (KDA-only)
+                False,  # is_sglang: vLLM reserves slot 0 (NULL_BLOCK_ID), unlike
+                # sglang whose PAD_SLOT_ID is -1 with slot 0 a valid row.
+            )
+            return o_cuda, initial_state
+        except RuntimeError as exc:
+            # The external PLA CUDA kernel (pla.decode.fused_sigmoid_gating_
+            # delta_rule_forward_k_last) compiles only a finite set of
+            # (BV, WN, SN, HV_PER_CTA) tile instantiations. A decode shape
+            # outside that set makes it raise, before any kernel launch,
+            # "No kernel instantiation for BV=.. WN=.. SN=.. HV_PER_CTA=..".
+            # Treat that as an unsatisfied fast-path call and fall back to the
+            # Triton GDN decode kernel below -- the contract this module
+            # already documents ("Unsatisfied calls fall back to Triton") and
+            # applies to every static gating condition -- instead of failing a
+            # shape the native Triton path handles. initial_state is untouched
+            # because the error precedes the launch. Any other RuntimeError is
+            # a genuine failure and is re-raised unchanged.
+            if "No kernel instantiation" not in str(exc):
+                raise
+            # The Triton fallback below looks up ssm_state_indices once per
+            # token (stride_indices_tok) during in-place state writeback. A 1D
+            # table holds a single slot per sequence, so reusing it is safe only
+            # when each sequence spans at most one token -- exactly T == 1 when
+            # cu_seqlens is None, and not cheaply knowable otherwise, so any
+            # larger T is treated as multi-token. Falling back there would read
+            # past the table or into another sequence's slot, so re-raise the
+            # original PLA error. 2D spec tables carry a real per-token stride
+            # and remain safe.
+            if ssm_state_indices.ndim == 1 and T > 1:
+                raise
     # PPU MODIFICATION: end
 
     o = q.new_empty(NK, *v.shape)
