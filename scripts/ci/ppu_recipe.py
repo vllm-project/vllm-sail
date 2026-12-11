@@ -179,6 +179,10 @@ FORBIDDEN_RECIPE_FLAGS = frozenset(
         "--tokenizer-path",
     }
 )
+LIGHT_PERF_PRESETS = {
+    "prefill_light_perf": "prefill",
+    "decode_light_perf": "decode",
+}
 ALLOWED_PRESET_SLOTS = frozenset(
     {
         "decode",
@@ -189,9 +193,9 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "pd_decode",
         "pd_prefill",
         "prefill",
-        "prefill_light_perf",
         "prefill_long",
         "tp8",
+        *LIGHT_PERF_PRESETS,
     }
 )
 LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
@@ -3975,7 +3979,25 @@ def _resolve_recipe_from_doc(
         topo_devices_per_node=int(eff_topology["devices_per_node"]),
         validate_cluster_layout=False,
     )
-    if (tier == "light_perf" or forward_command is not None) and (
+    if eff_preset == "decode_light_perf":
+        if (
+            eff_topology["kind"] != "single_node"
+            or dp_val <= 1
+            or dp_local_val != dp_val
+            or ppu_count != dp_val
+            or _flag_value(ordered, "--all2all-backend") != "deepep_low_latency"
+            or not _effective_bool_flag(
+                ordered,
+                "--enable-expert-parallel",
+                ("--no-enable-expert-parallel", "--disable-expert-parallel"),
+                context=resolved_ctx,
+            )
+        ):
+            raise ValidationError(
+                "The light_perf decode policy requires single-node DP+EP with "
+                "deepep_low_latency and one device per DP rank"
+            )
+    elif (tier == "light_perf" or forward_command is not None) and (
         dp_val != 1
         or int(_flag_value(ordered, "--tensor-parallel-size") or "1") < 2
         or (forward_command is not None and eff_topology["kind"] != "single_node")
@@ -4465,7 +4487,9 @@ def _validate_preset_settings(
     context: str,
 ) -> None:
     if "command" in settings:
-        _validate_forward_command(settings["command"], context=f"{context}.command")
+        _validate_forward_command(
+            settings["command"], context=f"{context}.command", preset=preset
+        )
     if "topology" in settings:
         pd_roles = {"pd_prefill": "prefill", "pd_decode": "decode"}
         topo = _validate_topology_block(
@@ -4519,15 +4543,18 @@ def _validate_preset_settings(
     )
 
 
-def _validate_forward_command(raw: Any, *, context: str) -> None:
+def _validate_forward_command(
+    raw: Any, *, context: str, preset: str = "prefill_light_perf"
+) -> None:
     command = _check_str_list(raw, context=context)
     if command[:3] != _FORWARD_BENCH_PREFIX:
         raise ValidationError(f"{context} must start with 'vllm bench forward'")
     case_names: set[str] = set()
     entries = _parse_flag_entries(command[3:])
     # The retention job collects this file relative to the benchmark working directory.
-    if _flag_value(entries, "--output-json") != "prefill.json":
-        raise ValidationError(f"{context}: expected --output-json prefill.json")
+    output_name = f"{LIGHT_PERF_PRESETS[preset]}.json"
+    if _flag_value(entries, "--output-json") != output_name:
+        raise ValidationError(f"{context}: expected --output-json {output_name}")
     for flag, value, _ in entries:
         if flag not in _FORWARD_BENCH_FLAGS:
             raise ValidationError(
@@ -4934,7 +4961,7 @@ def validate_serving_recipe_structure(
         if pname not in ALLOWED_PRESET_SLOTS:
             raise ValidationError(f"{context}.presets: unknown preset slot {pname!r}")
         preset_context = f"{context}.presets.{pname}"
-        command_fields = {"command"} if pname == "prefill_light_perf" else set()
+        command_fields = {"command"} if pname in LIGHT_PERF_PRESETS else set()
         _check_keys(
             pcfg,
             allowed=_PRESET_SETTINGS

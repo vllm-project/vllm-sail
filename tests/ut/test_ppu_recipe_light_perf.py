@@ -403,6 +403,52 @@ def test_recipe_preset_resolves_only_the_tp_prefill_command(tmp_path, modules):
     ]
 
 
+@pytest.mark.parametrize(
+    "invalid, error",
+    [
+        (None, None),
+        ("backend", "requires single-node DP\\+EP"),
+        ("expert_parallel", "requires single-node DP\\+EP"),
+        ("output", "expected --output-json decode.json"),
+    ],
+)
+def test_decode_light_perf_preset_validation(tmp_path, modules, invalid, error):
+    recipe, _ = modules
+    doc = recipe._load_yaml(
+        ROOT / "tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml"
+    )
+    preset = dict(doc["presets"]["dp_ep_low_latency"])
+    preset["args"] = list(preset["args"])
+    if invalid == "backend":
+        preset["args"][preset["args"].index("--all2all-backend") + 1] = "naive"
+    elif invalid == "expert_parallel":
+        preset["args"].remove("--enable-expert-parallel")
+    preset["command"] = [
+        "vllm",
+        "bench",
+        "forward",
+        "--routing",
+        "balanced",
+        "--case",
+        "decode_128=16*1@4097",
+        "--output-json",
+        "../decode.json" if invalid == "output" else "decode.json",
+    ]
+    doc["presets"]["decode_light_perf"] = preset
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(doc))
+
+    if error:
+        with pytest.raises(recipe.ValidationError, match=error):
+            recipe.resolve_recipe(path, preset="decode_light_perf", tier="light_perf")
+    else:
+        resolved = recipe.resolve_recipe(
+            path, preset="decode_light_perf", tier="light_perf"
+        )
+        assert resolved["dp_size"] == resolved["ppu_count"] == 8
+        assert resolved["argv"][:3] == ["vllm", "bench", "forward"]
+
+
 def test_policy_validation_rejects_non_tp_light_perf_recipe(tmp_path, modules):
     recipe, _ = modules
     policy = recipe._load_yaml(POLICY)
