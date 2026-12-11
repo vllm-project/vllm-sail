@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "fixture": "m31-flash-fp8-dp8ep8-dspark7-fp8kv",
+  "max_num_seqs": 256,
+  "max_model_len": 16384,
+  "warmup": 2,
+  "reps": 8,
+  "seed": 0,
+  "shapes": [
+    {
+      "name": "decode-512",
+      "prompt_tokens": 16,
+      "max_tokens": 512,
+      "concurrency": 1,
+      "weight": 0.4
+    },
+    {
+      "name": "batch64-decode",
+      "prompt_tokens": 16,
+      "max_tokens": 256,
+      "concurrency": 64,
+      "weight": 0.4
+    },
+    {
+      "name": "batch128-decode",
+      "prompt_tokens": 16,
+      "max_tokens": 256,
+      "concurrency": 128,
+      "weight": 0.2
+    }
+  ]
+}

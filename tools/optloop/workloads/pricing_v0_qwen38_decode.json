@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "fixture": "qwen38-fp8-dp8ep8-mtp3-cudagraph",
+  "max_num_seqs": 40,
+  "max_model_len": 24576,
+  "warmup": 2,
+  "reps": 8,
+  "seed": 0,
+  "shapes": [
+    {
+      "name": "decode-512",
+      "prompt_tokens": 16,
+      "max_tokens": 512,
+      "concurrency": 1,
+      "weight": 0.4
+    },
+    {
+      "name": "batch8-decode",
+      "prompt_tokens": 512,
+      "max_tokens": 256,
+      "concurrency": 8,
+      "weight": 0.4
+    },
+    {
+      "name": "batch32-decode",
+      "prompt_tokens": 128,
+      "max_tokens": 256,
+      "concurrency": 32,
+      "weight": 0.2
+    }
+  ]
+}

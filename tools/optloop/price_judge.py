@@ -44,6 +44,13 @@ def price_rows(base_rows, cand_rows, z=3.0, floor=0.02, max_cv=0.15):
                     "verdict": "INCONCLUSIVE",
                     "reason": f"{name}: {side} cv {r['cv']:.3f} > {max_cv} "
                     "(increase reps or wait for a free card)",
+                    "cv_fail": {
+                        "shape": name,
+                        "side": side,
+                        "cv": r["cv"],
+                        "mean": r["mean"],
+                        "reps_s": r.get("reps_s", []),
+                    },
                 }
 
     per_shape, guards = {}, []
@@ -112,8 +119,17 @@ def main():
         help="relative band floor (default 0.02), logged in report",
     )
     ap.add_argument("--z", type=float, default=3.0)
+    ap.add_argument(
+        "--reps",
+        type=int,
+        default=None,
+        help="override timed reps (default: baseline meta reps); more reps "
+        "dilute occasional slow reps that inflate cv at small rep counts",
+    )
     ap.add_argument("--report", default=None, help="write full JSON report here")
     args = ap.parse_args()
+    if args.reps is not None and args.reps < 2:
+        ap.error("--reps must be >= 2")
 
     with open(args.baseline) as f:
         meta = json.loads(f.readline())
@@ -143,7 +159,7 @@ def main():
             args.url,
             args.model,
             wl,
-            reps=meta["reps"],
+            reps=args.reps if args.reps is not None else meta["reps"],
             log=lambda m: print(m, flush=True),
         )
     except RuntimeError as e:
@@ -164,6 +180,7 @@ def main():
     result["baseline"] = args.baseline
     result["candidate_model"] = args.model
     result["workload_sha256"] = wsha
+    result["reps_candidate"] = args.reps if args.reps is not None else meta["reps"]
     result["config_tag_baseline"] = meta.get("config_tag", "")
     result["vllm_version_candidate"] = C.server_version(args.url)
     if args.report:
