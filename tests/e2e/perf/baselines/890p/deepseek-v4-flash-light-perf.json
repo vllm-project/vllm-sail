@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "prefill_16k": {
+      "median_us": 763880.625
+    },
+    "prefill_4k": {
+      "median_us": 207071.1875
+    }
+  },
+  "schema_version": 1
+}

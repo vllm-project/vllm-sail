@@ -82,6 +82,40 @@ presets:
       features:
         spec_decoding: false
     args: []
+  prefill_light_perf:
+    hardware: zhenwu_m890
+    remove_args:
+      - --seed
+    select:
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: false
+    args:
+      - --max-model-len=102656
+      - --max-num-batched-tokens=102656
+      - --max-num-seqs=1
+    command:
+      - vllm
+      - bench
+      - forward
+      - --seed
+      - "0"
+      - --kv-len-jitter
+      - "0"
+      - --routing
+      - balanced
+      - --exclude-sampler
+      - --iters
+      - "20"
+      - --samples
+      - "5"
+      - --case
+      - prefill_4k=4096
+      - --case
+      - prefill_16k=16384
+      - --output-json
+      - prefill.json
   decode_nographs:
     hardware: zhenwu_810e
     variants:
@@ -126,6 +160,63 @@ presets:
   dp_ep_low_latency:
     <<: *single_node_decode
     hardware: zhenwu_m890
+  decode_light_perf:
+    hardware: zhenwu_m890
+    remove_args:
+      - --tensor-parallel-size
+      - --seed
+    select:
+      features:
+        tool_calling: false
+        reasoning: false
+        spec_decoding: false
+    args:
+      - --tokenizer-mode
+      - deepseek_v4
+      - --reasoning-config
+      - '{"reasoning_parser": "deepseek_v4", "reasoning_start_str": "", "reasoning_end_str": ""}'
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --kv-cache-dtype
+      - fp8
+      - --block-size
+      - "256"
+      - --distributed-timeout-seconds
+      - "3600"
+      - --cpu-distributed-timeout-seconds
+      - "3600"
+      - --compilation-config
+      - '{"cudagraph_mode": "FULL_DECODE_ONLY", "custom_ops": ["all"]}'
+      - --max-model-len=4352
+      - --max-num-batched-tokens=8192
+      - --max-num-seqs=32
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "6000"
+    command:
+      - vllm
+      - bench
+      - forward
+      - --seed
+      - "0"
+      - --kv-len-jitter
+      - "0"
+      - --routing
+      - balanced
+      - --exclude-sampler
+      - --iters
+      - "20"
+      - --samples
+      - "5"
+      # Global concurrency 128/256 maps to 16/32 requests on each DP rank.
+      - --case
+      - decode_128=16*1@4097
+      - --case
+      - decode_256=32*1@4097
+      - --output-json
+      - decode.json
 notes: >-
   The M890 MXFP4 baseline and dp_ep_low_latency preset back the existing TP8
   and single-node DP8+EP policies. The prefill and decode slots expose the TP8

@@ -114,12 +114,24 @@ def _parse_sample_kv_transfer_config(raw: str) -> dict:
     return parsed
 
 
-def _sample_vllm_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vllm serve")
-    parser.add_argument("model_tag")
-    parser.add_argument("--served-model-name")
-    parser.add_argument("--host")
-    parser.add_argument("--port", type=int)
+def _sample_vllm_parser(*, forward: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vllm bench forward" if forward else "vllm serve"
+    )
+    if forward:
+        parser.add_argument("--model", required=True)
+        parser.add_argument("--case", action="append", required=True)
+        parser.add_argument("--kv-len-jitter", type=float)
+        parser.add_argument("--routing", choices=["auto", "real", "balanced", "zipf"])
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--output-json", required=True)
+    else:
+        parser.add_argument("model_tag")
+        parser.add_argument("--served-model-name")
+        parser.add_argument("--host")
+        parser.add_argument("--port", type=int)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--tensor-parallel-size", type=int)
     parser.add_argument("--pipeline-parallel-size", type=int)
@@ -284,13 +296,18 @@ def _assert_default_model_flags(recipe, resolved):
     ]
 
 
-def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
+def test_checked_in_recipes_and_policies_validate_cleanly(monkeypatch) -> None:
     files = _yaml_files()
     assert files
     full_report = ppu_recipe.validate_paths(files, vllm_parser_mode="skip")
     assert len(full_report["validated_files"]) == len(files)
     assert full_report["checked_combinations"] >= 35
     # The CPU stub covers the pilot flags. The runtime parser validates new recipes.
+    monkeypatch.setattr(
+        ppu_recipe,
+        "_build_vllm_forward_parser",
+        lambda: _sample_vllm_parser(forward=True),
+    )
     report = ppu_recipe.validate_paths(
         [
             RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
@@ -1406,17 +1423,22 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
 
 
 @pytest.mark.parametrize(
-    "hardware,tier,cache_hit,expected_map",
+    "hardware,cache_hit,expected_map",
     [
-        ("zhenwu_810e", "fast_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", False, True),
-        ("zhenwu_810e", "model_sanity", True, False),
-        ("zhenwu_m890", "fast_sanity", False, False),
-        ("zhenwu_810e", "light_perf", False, False),
+        ("zhenwu_810e", False, True),
+        ("zhenwu_810e", True, False),
+        ("zhenwu_m890", False, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen/Qwen3.8-Flash-Next",
+        "T-HEAD/DeepSeek-V4.1-Flash-1017-W8A8-INT8",
     ],
 )
 def test_810e_offline_assets_map(
-    tmp_path, monkeypatch, hardware, tier, cache_hit, expected_map
+    tmp_path, monkeypatch, hardware, cache_hit, expected_map, model
 ):
     class LocalEntryNotFoundError(Exception):
         pass
@@ -1424,9 +1446,11 @@ def test_810e_offline_assets_map(
     snapshot_download = Mock(side_effect=None if cache_hit else LocalEntryNotFoundError)
 
     catalog = CI_DIR / "ppu_recipe_810e_checkpoints.json"
-    model = "Qwen/Qwen3.8-Flash-Next"
     entry = json.loads(catalog.read_text())[model]
-    checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
+    if "path" in entry:
+        checkpoint = tmp_path / "checkpoints" / entry["path"]
+    else:
+        checkpoint = tmp_path / "checkpoints/LLM/Qwen/v1" / entry["checkpoint_name"]
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     output = tmp_path / "assets.json"
@@ -1440,7 +1464,7 @@ def test_810e_offline_assets_map(
         "huggingface_hub.errors",
         SimpleNamespace(LocalEntryNotFoundError=LocalEntryNotFoundError),
     )
-    monkeypatch.setattr(sys, "argv", ["-", model, tier, str(catalog), str(output)])
+    monkeypatch.setattr(sys, "argv", ["-", model, str(catalog), str(output)])
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_cache"))
     monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
     script = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text()

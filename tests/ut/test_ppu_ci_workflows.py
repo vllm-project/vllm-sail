@@ -2200,12 +2200,14 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "",
         ),
         ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
+        ("workflow_dispatch", "light_perf:deepseek-v4-flash-dp-ep", "true", None, ""),
+        ("workflow_dispatch", "light_perf:all", "true", None, ""),
         (
             "workflow_dispatch",
             "light_perf:typo",
             "true",
             None,
-            "Unknown light perf policy",
+            "unknown recipe policy key",
         ),
         ("workflow_dispatch", "glm-5.3-mxfp4-tp4", "true", None, "Use recipe:"),
         ("workflow_dispatch", "glm-5.3", "true", None, "Use recipe:"),
@@ -2250,6 +2252,7 @@ def test_accuracy_nightly_routes_selected_models(
         "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'" in jobs["recipe-model-sanity"]["if"]
     )
     recipe_enabled = enabled.lower() == "true"
+    scheduled_recipe_enabled = event == "schedule" and recipe_enabled
     script = selector["run"].replace("python3 -", f'"{sys.executable}" -', 1)
     result = run_shell(
         script,
@@ -2259,9 +2262,10 @@ def test_accuracy_nightly_routes_selected_models(
             **os.environ,
             "MODELS": models,
             "RECIPE_PUBLIC_ENABLED": enabled,
-            "SCHEDULED_RECIPE_ENABLED": str(
-                event == "schedule" and recipe_enabled
-            ).lower(),
+            "SCHEDULED_RECIPE_ENABLED": str(scheduled_recipe_enabled).lower(),
+            "SCHEDULED_LIGHT_PERF_ENABLED": selector["env"][
+                "SCHEDULED_LIGHT_PERF_ENABLED"
+            ],
         },
     )
     assert jobs["build"]["needs"] == "select"
@@ -2295,7 +2299,7 @@ def test_accuracy_nightly_routes_selected_models(
         "needs.resolve-image.result": "skipped",
         "needs.select.outputs.recipe_models": values.get("recipe_models", ""),
         "needs.select.outputs.run_recipe": values.get("run_recipe", "false"),
-        "needs.select.outputs.run_light_perf": values.get("run_light_perf", ""),
+        "needs.select.outputs.light_perf_models": values.get("light_perf_models", ""),
     }
     context.update(
         {
@@ -2326,9 +2330,20 @@ def test_accuracy_nightly_routes_selected_models(
             is False
         )
     assert "accuracy" not in jobs
-    assert bool(expression(jobs["recipe-light-perf"]["if"], context)) == (
-        models.strip() == "light_perf:deepseek-v4.1-flash"
+    light_perf = jobs["recipe-light-perf"]
+    assert (
+        light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
+    if scheduled_recipe_enabled or models.strip() == "light_perf:all":
+        expected_light_perf_models = (
+            "deepseek-v4-flash-dp-ep,deepseek-v4-flash,deepseek-v4.1-flash"
+        )
+    else:
+        _, _, expected_light_perf_models = models.strip().partition("light_perf:")
+    assert bool(expression(light_perf["if"], context)) == bool(
+        expected_light_perf_models
+    )
+    assert values.get("light_perf_models", "") == expected_light_perf_models
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
         if recipe_slugs:
