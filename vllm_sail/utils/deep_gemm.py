@@ -26,7 +26,6 @@ from vllm.utils.math_utils import cdiv
 
 import vllm_sail.envs as ppu_envs
 
-best_configs = None
 MAX_DECODE_BS = 1025
 CANDIDATE_Ms = [1, 2, 4, 8] + list(range(16, MAX_DECODE_BS, 16))
 

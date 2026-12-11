@@ -51,12 +51,6 @@ if not NVTX_PROFILE:
 
 DEFAULT_FA_VERSION = 2
 
-# Upstream `vllm.v1.attention.backends.fa_utils` imports this name from
-# `vllm.vllm_flash_attn` in its CUDA branch, which PPU enters (PlatformEnum.CUDA
-# plus the flash_attn shim). The FA4 compile-from-specs API is CUDA-only and
-# unused on PPU, so expose it as None; fa_utils stores None for it as well.
-compile_flash_attn_varlen_func_from_specs = None
-
 
 def _require_fa_version(fa_version: int) -> None:
     assert fa_version in (2, 3), f"Unsupported FA version: {fa_version}"
@@ -473,28 +467,6 @@ def sparse_attn_func(
             normalization factor).
     """
     raise RuntimeError("PPU FA do not support sparse_attn now")
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = torch.ops.flash_attn.fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        alibi_slopes,
-        dropout_p,
-        softmax_scale,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out
 
 
 def sparse_attn_varlen_func(
@@ -560,31 +532,3 @@ def sparse_attn_varlen_func(
             normalization factor).
     """
     raise RuntimeError("PPU FA do not support sparse_attn now")
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = torch.ops.flash_attn.varlen_fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        None,
-        alibi_slopes,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p,
-        softmax_scale,
-        False,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out

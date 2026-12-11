@@ -686,9 +686,7 @@ def test_every_unresolved_installation_has_a_feature_contract():
             )
             for method in ("__init__", "__eq__", "__hash__")
         ),
-        # Step5 kernel/launcher rebinding through one metadata helper; the
-        # targets and fallbacks are exercised in test_model_patches.py and
-        # test_step5_score_pipeline.py.
+        # Step5 kernel/launcher rebinding is exercised in test_model_patches.py.
         (
             "patch/enhancement/models/step5_indexer_fp16.py",
             "_install",

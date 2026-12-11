@@ -28,7 +28,6 @@ still import this harness only after their real-device guard chain.
 
 from __future__ import annotations
 
-import time
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
@@ -39,6 +38,7 @@ from tests.e2e.perf._baseline_store import (
     WARN_THRESHOLD,
     BaselineStore,
     MetricSample,
+    compute_cv,
 )
 
 #: Untimed iterations before measurement (plan PART 6.1).
@@ -53,17 +53,6 @@ class KernelMeasurement(NamedTuple):
     median_us: float
     p90_us: float
     cv: float
-
-
-def compute_cv(values: Sequence[float]) -> float:
-    """Coefficient of variation (std / mean); ``0.0`` for < 2 samples or zero mean.
-
-    Re-export of :func:`tests.e2e.perf._baseline_store.compute_cv` kept here
-    for backward-compatible imports.
-    """
-    from tests.e2e.perf._baseline_store import compute_cv as _cv
-
-    return _cv(values)
 
 
 def summarize(durations_us: Sequence[float]) -> tuple[float, float, float]:
@@ -112,13 +101,6 @@ def bench_kernel(
         starts[index].elapsed_time(stops[index]) * 1000.0 for index in range(iters)
     ]
     return summarize(durations)
-
-
-def wall_time_ms(call: Callable[[], Any]) -> float:
-    """Host wall-clock milliseconds of ``call`` (model-scale measurements)."""
-    start = time.perf_counter()
-    call()
-    return (time.perf_counter() - start) * 1000.0
 
 
 class PerfHarness:

@@ -8,8 +8,7 @@ Covers the schema-v2 accuracy golden behaviours:
 2. **Full golden lifecycle** — build → write → read → compare round-trip.
 3. **Pending-review separation** — naming and promotion semantics.
 4. **Checkpoint identity helpers** — :func:`_checkpoint_tail`,
-   :func:`_quantization_info`, :func:`_checkpoint_identity` from the
-   shared runner.
+   :func:`_quantization_info` from the shared runner.
 
 The module under test imports neither ``torch`` nor ``vllm``, so everything
 here runs on a plain CPU interpreter.

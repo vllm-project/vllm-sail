@@ -9,8 +9,7 @@ Provides:
 * **Offline LLM construction** — :func:`build_llm` / :func:`release_llm`
   with the fixed parameter table (``max_model_len=4096``, ``dtype=bf16``,
   ``gpu_memory_utilization=0.90``, ``enforce_eager=True``, ``seed=0``).
-* **Golden identity binding** — :func:`_checkpoint_tail`,
-  :func:`_assert_chip`, :func:`_assert_checkpoint_identity`.
+* **Checkpoint identity** — :func:`_checkpoint_tail`.
 * **Chip → TP mapping** — :func:`chip_key_for_capability`,
   :func:`tensor_parallel_for_chip`.
 
@@ -21,7 +20,6 @@ stays CPU-only.
 
 from __future__ import annotations
 
-import json
 import os
 import warnings
 from collections.abc import Mapping
@@ -36,7 +34,6 @@ DEFAULT_GPU_MEMORY_UTILIZATION = 0.90
 DEFAULT_ENFORCE_EAGER = True
 DEFAULT_SEED = 0
 DEFAULT_TRUST_REMOTE_CODE = True
-DEFAULT_TEMPERATURE = 0.0
 
 #: Environment variable that may override the fixed checkpoint path.
 MODEL_ROOT_ENV = "VLLM_SAIL_MODEL_ROOT"
@@ -345,89 +342,6 @@ def _quantization_info(llm: Any) -> dict[str, Any] | None:
     return info
 
 
-def _checkpoint_identity(checkpoint: Any, llm: Any = None) -> dict[str, Any] | None:
-    """Bundle identity fields for a golden record."""
-    if checkpoint is None and llm is None:
-        return None
-    return {
-        "checkpoint": (str(checkpoint) if checkpoint is not None else None),
-        "checkpoint_tail": _checkpoint_tail(checkpoint),
-        "quantization": _quantization_info(llm),
-    }
-
-
-# ===================================================================
-# Golden file path helpers
-# ===================================================================
-
-
-def _model_from_path(golden_path: Path, chip: str) -> str:
-    """Derive model key from ``<model>_<chip>.json``."""
-    stem = golden_path.stem
-    suffix = f"_{chip}"
-    if stem.endswith(suffix):
-        return stem[: -len(suffix)]
-    return stem
-
-
 def _pending_path(golden_path: Path) -> Path:
     """Pending-review sibling of a formal golden."""
     return golden_path.with_name(golden_path.stem + PENDING_REVIEW_SUFFIX)
-
-
-def _write_golden(record: Mapping[str, Any], golden_path: Path) -> None:
-    """Write a golden JSON record atomically."""
-    golden_path.parent.mkdir(parents=True, exist_ok=True)
-    golden_path.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n")
-
-
-# ===================================================================
-# Identity assertions
-# ===================================================================
-
-
-def _assert_chip(
-    expected: Mapping[str, Any],
-    chip: str,
-    golden_path: Path,
-) -> None:
-    """Fail when the golden's chip does not match the device."""
-    golden_chip = expected.get("chip")
-    if golden_chip != chip:
-        raise AssertionError(
-            f"golden chip mismatch: {golden_path} records "
-            f"chip={golden_chip!r} but the current device is "
-            f"{chip!r}; per-chip goldens must never be "
-            "cross-compared."
-        )
-
-
-def _assert_checkpoint_identity(
-    expected: Mapping[str, Any],
-    identity: Mapping[str, Any] | None,
-    golden_path: Path,
-) -> None:
-    """Fail when the golden was captured from a different ckpt."""
-    golden_tail = expected.get("checkpoint_tail")
-    if golden_tail is None:
-        warnings.warn(
-            f"golden {golden_path} carries no checkpoint "
-            "identity; it will be compared as-is.",
-            stacklevel=3,
-        )
-        return
-    actual_tail = (identity or {}).get("checkpoint_tail")
-    if actual_tail is None:
-        warnings.warn(
-            "this run provides no checkpoint identity; "
-            f"golden binding ({golden_tail!r}) not verified.",
-            stacklevel=3,
-        )
-        return
-    if golden_tail != actual_tail:
-        raise AssertionError(
-            f"golden checkpoint mismatch: golden {golden_path} "
-            f"is from {golden_tail!r}, current run uses {actual_tail!r}, "
-            "baseline does not match checkpoint; if switching baselines intentionally, "
-            "delete the old golden or re-capture with --update-golden."
-        )

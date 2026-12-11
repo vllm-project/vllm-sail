@@ -25,19 +25,16 @@ Covered:
 
 from __future__ import annotations
 
-import ast
-import copy
 import enum
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES
+from tests.support.source import checkout_function as extract
 from vllm_sail import envs as ppu_envs
 
-ROOT = Path(__file__).resolve().parents[2]
 CHIPS = sorted(CHIP_PROFILES)
 
 # Canonical env name -> its backward-compatible alias.
@@ -46,47 +43,6 @@ _ENV_ALIASES = {
     "VLLM_SAIL_DENSE_BACKEND": "VLLM_PPU_DENSE_BACKEND",
     "VLLM_SAIL_DENSE_BF16_DEEPGEMM": "VLLM_PPU_DENSE_BF16_DEEPGEMM",
 }
-
-
-# ---------------------------------------------------------------------------
-# AST extraction helpers (Python 3.9-safe; see test_backend_selection.py).
-# ---------------------------------------------------------------------------
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            node,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:

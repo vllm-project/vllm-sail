@@ -187,23 +187,6 @@ def _step5_resident_scores_enabled() -> bool:
     return value == "v1" or value in _TRUTHY
 
 
-def _int(name: str, default: int) -> Callable[[], int]:
-    """Read an integer env var, falling back to aliases only when unset."""
-
-    def _get() -> int:
-        source, raw = _read_env(name)
-        if raw is None or raw.strip() == "":
-            return default
-        try:
-            return int(raw.strip())
-        except ValueError:
-            raise ValueError(
-                f"Invalid value {raw!r} for {source}. Expected an integer."
-            ) from None
-
-    return _get
-
-
 def _choice(
     name: str, default: str | None, choices: tuple[str, ...]
 ) -> Callable[[], str | None]:

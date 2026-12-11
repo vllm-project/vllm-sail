@@ -26,15 +26,13 @@ and ``test_acext_deepgemm_gating``.
 from __future__ import annotations
 
 import ast
-import copy
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES, DeviceCapability, FakePPUPlatform
-
-ROOT = Path(__file__).resolve().parents[2]
+from tests.support.source import ROOT
+from tests.support.source import checkout_function as extract
 
 # ---------------------------------------------------------------------------
 # Authoritative hardware capability support matrix (user-confirmed).
@@ -49,53 +47,6 @@ ACEXT_SUPPORT: dict[str, frozenset[str]] = {
     "890p": frozenset(),
 }
 CHIPS = sorted(CHIP_PROFILES)
-
-
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                # Two single-type isinstance calls (not a tuple / `X | Y`) keep
-                # this Python 3.9-runnable: `ast.FunctionDef | ast.ClassDef`
-                # raises TypeError at runtime before 3.10.
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    """Compile one production function/method with ``namespace`` as globals.
-
-    Decorators (``@cache``, ``@classmethod``, ``@patch``) are stripped so the
-    bare body can run without vLLM/torch. ``from __future__ import annotations``
-    keeps annotations lazy, which is what lets this import on Python 3.9.
-    """
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            node,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:
