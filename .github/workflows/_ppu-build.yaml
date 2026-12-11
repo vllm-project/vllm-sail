@@ -8,7 +8,7 @@ on:
         type: string
         default: ""
       build_image:
-        description: Build image override (blank uses the default CI image)
+        description: Build image override (blank uses the PyTorch SDK image)
         type: string
         default: ""
       vllm_ref:
@@ -24,14 +24,9 @@ on:
         type: boolean
         default: false
       diagnostics_mode:
-        description: Diagnostics mode (blank retains full logs; public redacts console and artifacts)
+        description: Diagnostics mode (default public redacts console and artifacts; pass raw only for trusted non-public debugging)
         type: string
-        default: ""
-    secrets:
-      ci_registry_username:
-        required: false
-      ci_registry_token:
-        required: false
+        default: "public"
     outputs:
       image:
         description: Build image recorded for downstream tests
@@ -58,46 +53,9 @@ permissions:
 cache-mode: none
 
 jobs:
-  resolve-image:
-    name: Resolve default build image
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      runtime_image: ${{ steps.images.outputs.runtime_image }}
-      allow_registry_credentials: ${{ steps.images.outputs.allow_registry_credentials }}
-    steps:
-      - name: Check out trusted CI image config
-        if: github.event_name != 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          github-server-url: https://github.com
-          ref: ${{ github.sha }}
-          sparse-checkout: |
-            scripts/ci/ppu_ci_images.json
-            scripts/ci/ppu_ci_images.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Verify trusted CI revision
-        if: github.event_name != 'pull_request'
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
-
-      - name: Load default CI runtime image
-        id: images
-        if: github.event_name != 'pull_request'
-        env:
-          BUILD_IMAGE_OVERRIDE: ${{ inputs.build_image }}
-        run: >-
-          python3 -I scripts/ci/ppu_ci_images.py
-          --github-output "$GITHUB_OUTPUT"
-          --build-image-override "$BUILD_IMAGE_OVERRIDE"
-
   build:
     name: PPU wheel build
-    needs: resolve-image
-    runs-on: ubuntu-24.04
+    runs-on: sail-cluster
     timeout-minutes: 180
     outputs:
       image: ${{ steps.image.outputs.image }}
@@ -109,26 +67,11 @@ jobs:
     container:
       image: >-
         ${{ inputs.build_image ||
-        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        needs.resolve-image.outputs.runtime_image }}
-      credentials:
-        username: >-
-          ${{ github.repository == 'vllm-project/vllm-sail' &&
-          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
-          (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
-          secrets.ci_registry_username || '' }}
-        password: >-
-          ${{ github.repository == 'vllm-project/vllm-sail' &&
-          (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
-          (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
-          secrets.ci_registry_token || '' }}
+        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
     env:
       VLLM_SAIL_BUILD_IMAGE: >-
         ${{ inputs.build_image ||
-        (github.event_name == 'pull_request' && 'download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80') ||
-        needs.resolve-image.outputs.runtime_image }}
+        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts
@@ -143,8 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]]
-          # The hosted runner mounts its Docker socket into the job container.
-          # Inspect the running container by ID; a tag may have moved since pull.
+          # If the Docker socket is available, inspect by ID; a tag may have moved since pull.
           curl --fail --silent --show-error --max-time 10 --noproxy '*' \
             --unix-socket /var/run/docker.sock --get \
             --data-urlencode "filters={\"id\":[\"$CONTAINER_ID\"]}" \
@@ -206,6 +148,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CANDIDATE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           WORKFLOW_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$WORKFLOW_SHA"
           python3 -m scripts.ci.ppu_wheel_donors
@@ -295,7 +238,7 @@ jobs:
       - name: Build or repackage wheels
         shell: bash
         env:
-          # Hosted runners reach the upstream Rust distribution directly.
+          # Reach the upstream Rust distribution directly.
           RUSTUP_DIST_SERVER: https://static.rust-lang.org
           RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
           VLLM_SAIL_NATIVE_REUSE_ROOT: ${{ runner.temp }}/ppu-native-donors

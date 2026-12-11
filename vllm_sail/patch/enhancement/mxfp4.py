@@ -377,6 +377,8 @@ def install() -> None:
         a1_scale: torch.Tensor | None = None,
         a2_scale: torch.Tensor | None = None,
         layer=None,
+        moe_config=None,
+        activation_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16") + _ppu_backends("w4a16mma"):
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
@@ -428,6 +430,8 @@ def install() -> None:
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             layer=layer,
+            moe_config=moe_config,
+            activation_key=activation_key,
         )
 
     def _convert_ppu_weights(
@@ -530,6 +534,9 @@ def install() -> None:
         _cache_permute_indices: dict | None = None,
         activation=None,
         use_separated_a4w4: bool = False,
+        activation_quant_key=None,
+        requested_activation_key=None,
+        *,
         activation_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
@@ -570,6 +577,17 @@ def install() -> None:
                 w13_bias,
                 w2_bias,
             )
+        from inspect import signature
+
+        if activation_quant_key is None:
+            activation_quant_key = activation_key
+        if "activation_quant_key" in signature(_upstream_convert_weight).parameters:
+            activation_kwargs = {
+                "activation_quant_key": activation_quant_key,
+                "requested_activation_key": requested_activation_key,
+            }
+        else:
+            activation_kwargs = {"activation_key": activation_quant_key}
         return _upstream_convert_weight(
             mxfp4_backend,
             layer,
@@ -582,7 +600,7 @@ def install() -> None:
             _cache_permute_indices,
             activation=activation,
             use_separated_a4w4=use_separated_a4w4,
-            activation_key=activation_key,
+            **activation_kwargs,
         )
 
     @patch(
@@ -603,6 +621,8 @@ def install() -> None:
         w13_input_scale: torch.Tensor | None = None,
         w2_input_scale: torch.Tensor | None = None,
         _cache_permute_indices: dict | None = None,
+        activation=None,
+        activation_quant_key=None,
     ):
         if mxfp4_backend in _ppu_backends("w4a16"):
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
@@ -642,6 +662,11 @@ def install() -> None:
                 w13_bias,
                 w2_bias,
             )
+        from inspect import signature
+
+        activation_kwargs = {}
+        if "activation_quant_key" in signature(_upstream_convert_gpt_oss).parameters:
+            activation_kwargs["activation_quant_key"] = activation_quant_key
         return _upstream_convert_gpt_oss(
             mxfp4_backend,
             layer,
@@ -654,6 +679,8 @@ def install() -> None:
             w13_input_scale,
             w2_input_scale,
             _cache_permute_indices,
+            activation=activation,
+            **activation_kwargs,
         )
 
     @patch(

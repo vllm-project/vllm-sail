@@ -117,6 +117,19 @@ quantization and checkpoint-name mappings. These source adaptations still need
 device, model-load and inference verification; see the
 [verification guide](verification_guide.md).
 
+### MegaAttention output projection
+
+On Zhenwu M890, MegaAttention automatically selects the output format from the
+loaded `wo_a` weights. `DeepSeek-V4.1-Flash-1017` keeps the BF16 projection with
+dequantization. A checkpoint with per-channel FP8 `wo_a`, such as
+`DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken`,
+uses FlashMLA per-token FP8 output and FP32 scales directly in DeepGEMM's
+channelwise FP8 einsum for both prefill and decode.
+
+Enable MegaAttention with `VLLM_SAIL_FUSED_NORM_ROPE_ATTN=1` and
+`VLLM_SAIL_PPU_KV_MXFP8=1`. The direct FP8 projection requires FlashMLA-for-sail
+PR #59 or later and a DeepGEMM-for-sail build with channelwise FP8 einsum.
+
 ### MegaMoE
 
 On Zhenwu M890, select MegaMoE with expert parallelism:
@@ -167,7 +180,9 @@ scoring, including candidate masking. V4/V4.1 query producers use the selected
 operator's `weights_dtype` contract. The separate candidate-only
 `SparseMQAIndexer` path can be enabled for DeepSeek V4.1 on M890 with
 `--attention-config '{"indexer_sparse_logits":true,"indexer_kv_dtype":"mxfp4"}'`.
-It requires the SAIL DeepGEMM sparse APIs, the `deep_select==1.0.0` wheel,
+It requires the SAIL DeepGEMM sparse APIs from
+`deep_gemm==1.1.0+v1.1.0.ppu2.2.1`, the
+`deep_select==1.0.1+v1.0.1.ppu2.2.1` wheel,
 `VLLM_SAIL_USE_DEEPSELECT=1` (default), and top-k backend `auto` or
 `deep_select`. The candidate-source layer still uses dense scoring; later
 indexers score only its candidate blocks and return request-local token indices.

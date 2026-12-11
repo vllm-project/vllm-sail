@@ -42,7 +42,6 @@ python tools/render_env_docs.py --check
 | `VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT` | `1` | `0`, `1` | `VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT` | Fuse activation and the second MoE GEMM's input quantization into DeepGEMM's SiLU/SiTU kernel for FP8 and MXFP4 experts; BF16 experts, unquantized dense MLPs and shared experts use its values-only epilogue. |
 | `VLLM_SAIL_USE_PLA` | `1` | `0`, `1` | `VLLM_PPU_USE_PLA` | Allow PLA linear-attention paths where available. |
 | `VLLM_SAIL_USE_DEEPSELECT` | `1` | `0`, `1` | `VLLM_PPU_USE_DEEPSELECT` | Allow the SAIL DeepSelect top-k backend for sparse indexers on Zhenwu M890. |
-| `VLLM_SAIL_KIMI_K3_MOE_SEQUENCE_PARALLEL` | `1` | `0`, `1` | `VLLM_PPU_KIMI_K3_MOE_SEQUENCE_PARALLEL` | Shard MoE input tokens across TP ranks for Kimi K3 MegaMoE PP>1 configurations instead of replicating the full sequence on every rank; `0` restores the replicated-token path. |
 | `VLLM_GDN_DECODE_KERNEL` | `auto` | `auto`, `cuda`, `pla`, `triton` | — | Select the GDN decode kernel independently of prefill and KDA (shared upstream name). |
 | `VLLM_SAIL_QSA_KERNEL` | `auto` | `auto`, `cuda`, `triton` | `VLLM_PPU_QSA_KERNEL` | Select the Qwen4Exp QSA sparse-attention kernel (`cuda` selects FA3's QSA path when supported). |
 | `VLLM_SAIL_FUSED_RMSNORM_QUANT` | `0` | `0`, `1` | `VLLM_PPU_FUSED_RMSNORM_QUANT` | Enable supported fused RMSNorm and quantization paths. |
@@ -54,7 +53,7 @@ python tools/render_env_docs.py --check
 
 | Variable | Default | Values | Aliases | Description |
 | --- | --- | --- | --- | --- |
-| `VLLM_SAIL_MEGA_MOE_MMA_TYPE` | `fp8xfp4` | `fp4xfp4`, `fp8xfp4`, `bf16xfp4` | `VLLM_PPU_MEGA_MOE_MMA_TYPE` | Activation precision for DeepGEMM MegaMoE MXFP4 routed experts (`fp4xfp4`=W4A4, `fp8xfp4`=W4A8, `bf16xfp4`=W4A16). |
+| `VLLM_SAIL_MEGA_MOE_MMA_TYPE` | `fp8xfp4` | `fp4xfp4`, `fp8xfp4`, `bf16xfp4`, `int8xint8` | `VLLM_PPU_MEGA_MOE_MMA_TYPE` | Activation precision for DeepGEMM MegaMoE MXFP4 routed experts (`fp4xfp4`=W4A4, `fp8xfp4`=W4A8, `bf16xfp4`=W4A16). |
 | `VLLM_SAIL_DISABLE_MEGA_MHC` | `0` | `0`, `1` | `VLLM_PPU_DISABLE_MEGA_MHC`, `SAIL_DISABLE_MEGA_MHC` | Disable the PPU DeepGEMM Mega mHC kernel on Zhenwu M890 and fall back to the upstream TileLang mHC path. |
 | `VLLM_SAIL_FUSED_NORM_ROPE_ATTN` | `0` | `0`, `1` | `VLLM_PPU_FUSED_NORM_ROPE_ATTN` | Opt into the PPU fused norm-rope sparse-attention path; requires `VLLM_SAIL_PPU_KV_MXFP8=1`, a compatible `flash_mla` wheel, and supported V4.1 topology. |
 | `VLLM_SAIL_PPU_KV_MXFP8` | `0` | `0`, `1` | `VLLM_PPU_PPU_KV_MXFP8` | Select the 528-byte V4.1 MXFP8 KV record required by the fused decode kernel instead of the default 584-byte V4 record (read once per process). |
@@ -80,7 +79,9 @@ python tools/render_env_docs.py --check
 
 | Variable | Default | Values | Aliases | Description |
 | --- | --- | --- | --- | --- |
-| `VLLM_SAIL_STEP5_DSA_SCORES` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SCORES` | Opt into the resident-block Triton indexer scoring kernel on Zhenwu M890 (capability 8.9). |
+| `VLLM_SAIL_STEP5_DSA_SCORES` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SCORES` | Opt into the resident-block Triton indexer scoring kernel on Zhenwu M890 (capability 8.9). The v0.34 spelling `v1` also enables resident scoring. |
+| `VLLM_SAIL_STEP5_DSA_SCORE_DECODE` | `v0` | `v0`, `v1`, `v2` | `VLLM_PPU_STEP5_DSA_SCORE_DECODE` | Select the Step-5 M890 direct decode scorer: baseline (`v0`), resident (`v1`), or guarded MTP (`v2`). |
+| `VLLM_SAIL_STEP5_JOINT_PREPARE` | `0` | `0`, `1` | `VLLM_PPU_STEP5_JOINT_PREPARE` | Use the tuned joint-prepare launch for Step-5 TP4 MTP on M890. |
 | `VLLM_SAIL_STEP5_DSA_SELECTOR_PPU` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_SELECTOR_PPU` | Opt into the native HGGC FP32 radix region selector (`0 < topk <= 1024`). |
 | `VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND` | `flashinfer` | `flashinfer`, `native` | `VLLM_PPU_STEP5_DSA_PREFILL_BACKEND` | Select the Step-5 prefill/decode attention backend (`native` opts into the plugin's HGGC BF16 paged path). |
 | `VLLM_SAIL_STEP5_DSA_PREFILL_PPU` | `0` | `0`, `1` | `VLLM_PPU_STEP5_DSA_PREFILL_PPU` | Boolean selector for `native` (`1`) vs `flashinfer` (`0`) when `VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND` is unset. |

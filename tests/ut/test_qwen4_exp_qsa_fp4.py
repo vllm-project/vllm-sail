@@ -311,6 +311,9 @@ def test_fp4_avg_metadata_extra_matches_the_schedule_assert():
     from vllm_sail.utils import deep_gemm
 
     assert deep_gemm.fp4_avg_metadata_extra(3) == (3, 4, 128, torch.int8)
+    assert deep_gemm.fp4_avg_metadata_extra(3, 8) == (3, 8, 128, torch.int8)
+    with pytest.raises(ValueError, match="got 16"):
+        deep_gemm.fp4_avg_metadata_extra(3, 16)
 
 
 def test_require_fp4_mqa_avg_logits_needs_both_kernels(monkeypatch):
@@ -571,10 +574,15 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
                 hf_text_config=SimpleNamespace(indexer_compress_ratio=4)
             )
         )
-        with mock.patch.object(
-            qsa_fp4_patch, "get_current_vllm_config", lambda: config
+        with (
+            mock.patch.object(
+                qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: config
+            ),
+            mock.patch.object(
+                qsa_fp4_patch, "_upstream_block_sizes", return_value=[MultipleOf(512)]
+            ),
         ):
-            assert block_sizes(None) == [MultipleOf(64 * 4)]
+            assert block_sizes(None) == [MultipleOf(512)]
     with _gate(qsa_fp4_patch, False):
         assert block_sizes(compressed) == [MultipleOf(1)]
 
