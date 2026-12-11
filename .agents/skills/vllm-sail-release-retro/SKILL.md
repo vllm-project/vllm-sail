@@ -1,6 +1,6 @@
 ---
 name: vllm-sail-release-retro
-description: Write the DAY0 adaptation retrospective (复盘报告) for a vLLM SAIL release tag. Use after a release ships, when asked to produce or update a version retro / 复盘 / postmortem - collects issue-tracker work items and comments, reconstructs the release timeline from git history and nightly image tags, classifies issues into three counting buckets, and drafts the six-section report with bottleneck analysis, corrective actions, owners, and residual risks.
+description: Write the DAY0 adaptation retrospective report for a vLLM SAIL release tag. Use after a release ships, when asked to produce or update a version retro / postmortem - collects issue-tracker work items and comments, reconstructs the release timeline from git history and nightly image tags, classifies issues into three counting buckets, and drafts the six-section report with bottleneck analysis, corrective actions, owners, and residual risks.
 ---
 
 # Write a vLLM SAIL Release Retrospective
@@ -13,7 +13,7 @@ Keep the report, evidence bundles, and drafts **outside** the repository. The re
 
 Every claim binds to evidence: issue ID + status, PR number, image tag, commit SHA, or dated comment. Reconstruct; do not guess.
 
-- Root cause and fix come from the issue's comment thread, not from inference. If a closed issue has no recorded fix PR or retest evidence, mark it "根因归档不完整" and list it as a process finding.
+- Root cause and fix come from the issue's comment thread, not from inference. If a closed issue has no recorded fix PR or retest evidence, mark it "incomplete root-cause archive" and list it as a process finding.
 - AI-generated analysis in issue comments is a lead, not a conclusion; it needs human confirmation before being archived as root cause.
 - Count each issue once. Duplicates count toward the total but not toward defect counts; note which issue they duplicate.
 - Compare against the previous release's retro: total days, issue counts by bucket, and which corrective actions actually landed.
@@ -52,12 +52,12 @@ The split is the report's core honesty discipline: a release with many test-conf
 
 Use [references/report-template.md](references/report-template.md). Six sections:
 
-1. **任务耗时** — phase table with dates, days, and evidence; improvements vs previous release.
-2. **问题分类** — three-bucket counts, duplicate handling, per-module breakdown, comparison paragraph.
-3. **Aone 明细** — per-category tables: issue ID, status/severity, model/symptom, root cause + fix PR + retested image date.
-4. **超时卡点与整改措施** — each bottleneck: evidence → corrective action → suggested owner. End with a day-budget decomposition: where days can be compressed and what the next release can realistically target.
-5. **遗留风险清单** — every open/new issue as of the report date: severity, risk, owner, concrete close plan (patch release, upstream tracking, doc CR).
-6. **依赖库版本记录** — locked versions of operator libraries, mid-window changes with PR/date, cross-checked against the release notes.
+1. **Task timeline** — phase table with dates, days, and evidence; improvements vs previous release.
+2. **Issue classification** — three-bucket counts, duplicate handling, per-module breakdown, comparison paragraph.
+3. **Issue detail** — per-category tables: issue ID, status/severity, model/symptom, root cause + fix PR + retested image date.
+4. **Bottlenecks and corrective actions** — each bottleneck: evidence → corrective action → suggested owner. End with a day-budget decomposition: where days can be compressed and what the next release can realistically target.
+5. **Residual risks** — every open/new issue as of the report date: severity, risk, owner, concrete close plan (patch release, upstream tracking, doc CR).
+6. **Dependency version record** — locked versions of operator libraries, mid-window changes with PR/date, cross-checked against the release notes.
 
 ### Stage 6: Review and archive
 
@@ -67,5 +67,5 @@ Review with the version owner before circulating: classification disputes (defec
 
 1. Never inflate or deflate defect counts by reclassifying without evidence; state the counting rule in the report header.
 2. Never claim a fix is verified without a retested image tag or explicit retest record.
-3. Every residual risk has a named owner and a close plan; "跟踪中" alone is not a plan.
+3. Every residual risk has a named owner and a close plan; "tracking" alone is not a plan.
 4. Keep internal identifiers, private paths, and hostnames out of anything published to the open-source repository; the retro itself stays internal.

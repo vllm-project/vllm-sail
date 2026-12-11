@@ -1,78 +1,78 @@
-# 复盘报告模板（vX.Y.Z DAY0 适配）
+# Retrospective Report Template (vX.Y.Z DAY0 Adaptation)
 
-> 数据口径：Aone 项目空间 <space-id>，标题含 <version strings> 的工作项共 **N 条**（含描述与全部评论核对）；
-> 时间线依据 vllm-sail `releases/vX.Y.Z` 分支 git 历史、nightly 镜像 tag 与缺陷单交叉还原。
-> 正式发布：**YYYY-MM-DD**。
+> Data scope: issue-tracker project space <space-id>, work items whose titles contain <version strings>, **N items** total (descriptions and all comments cross-checked).
+> Timeline reconstructed from the vllm-sail `releases/vX.Y.Z` branch git history, nightly image tags, and issue records.
+> Official release: **YYYY-MM-DD**.
 
-## 一、任务耗时
+## 1. Task Timeline
 
-**总耗时：MM-DD → MM-DD，共 N 天**（标准：框架适配发布 < 7 天；对比上一版本）
+**Total: MM-DD -> MM-DD, N days** (target: framework adaptation release < 7 days; compare with the previous release)
 
-| 阶段 | 时间 | 耗时（天） | 说明（提交/PR/镜像 tag 证据） |
+| Phase | Dates | Days | Notes (commit / PR / image-tag evidence) |
 |---|---|---|---|
-| 版本锁定、适配、首个 0day 镜像 | | | |
-| 0day 第一轮 sanity 及修复 | | | |
-| 修复迭代 + 第二轮测试 | | | |
-| 收敛 + forward-port 回 main | | | |
-| whl 重发 + 正式发布 | | | |
-| （发布后尾巴） | | — | |
+| Pin lock, adaptation, first 0day image | | | |
+| 0day first-round sanity and fixes | | | |
+| Fix iteration + second-round tests | | | |
+| Convergence + forward-port to main | | | |
+| Wheel re-release + official release | | | |
+| (Post-release tail) | | — | |
 
-**与上一版本对比的改善**（逐条 ✅，附证据；上一版本整改项是否落地）
+**Improvements vs the previous release** (one line each, with evidence; state whether the previous release's corrective actions landed)
 
-## 二、问题分类（N 条，三口径统计）
+## 2. Issue Classification (N items, three counting buckets)
 
-| 口径 | 数量 | 说明 |
+| Bucket | Count | Notes |
 |---|---|---|
-| **有效产品缺陷** | | 功能 / 精度 / 稳定性 / 性能 / 依赖锁定 |
-| **测试配置 / 文档 / 环境问题** | | 命令与最佳实践 / 用例口径 / 硬件个体 / 工具解析 |
-| **Feature / 任务单** | | 单列，不计缺陷 |
-| 重复单（Duplicate） | | 计入总数不重复计缺陷，注明重复于哪条 |
-| **总计** | | |
+| **Valid product defects** | | functional / accuracy / stability / performance / dependency pinning |
+| **Test configuration / docs / environment** | | commands vs best practice, case scope, individual hardware faults, eval-tool parsing |
+| **Feature / task items** | | listed separately, never counted as defects |
+| Duplicates | | counted in the total only; note which issue they duplicate |
+| **Total** | | |
 
-按修复模块（有效缺陷）：vllm-sail x、<算子库> y、依赖锁定 z。
+By fix module (valid defects): vllm-sail x, <operator library> y, dependency pinning z.
 
-> 对比段落：总数变化、第一大来源占比、版本契约变化未同步的条数、最大改进杠杆。
+> Comparison paragraph: total-count change, largest source and its share, count of version-contract changes not synced to test cases, biggest improvement lever.
 
-## 三、Aone 明细
+## 3. Issue Detail
 
-### 3.1 功能缺陷
+### 3.1 Functional defects
 
-| Aone | 状态/级别 | 模型/现象 | 根因与修复（fix PR + 复测镜像日期） |
+| Issue | Status/Severity | Model / symptom | Root cause and fix (fix PR + retested image date) |
 |---|---|---|---|
 
-### 3.2 精度缺陷
-### 3.3 稳定性缺陷
-### 3.4 性能缺陷
-### 3.5 测试配置 / 文档 / 环境问题
+### 3.2 Accuracy defects
+### 3.3 Stability defects
+### 3.4 Performance defects
+### 3.5 Test configuration / docs / environment
 
-分子组：A. 版本契约变化未同步测试用例；B. 最佳实践文档/测试命令错误；C. 网络/环境配置；D. 用例口径/不支持配置。
+Sub-groups: A. version-contract changes not synced to test cases; B. best-practice doc / test-command errors; C. network / environment configuration; D. case scope / unsupported configurations.
 
-| Aone | 现象 | 处置 |
+| Issue | Symptom | Resolution |
 |---|---|---|
 
-### 3.6 软件环境 / 依赖锁定
-### 3.7 Feature gap / 任务单（单列）
+### 3.6 Software environment / dependency pinning
+### 3.7 Feature gaps / task items (listed separately)
 
-| Aone | 状态 | 内容 | 依赖与去向（owner） |
+| Issue | Status | Content | Dependencies and destination (owner) |
 |---|---|---|---|
 
-## 四、超时卡点与整改措施（N 天 vs 7 天目标）
+## 4. Bottlenecks and Corrective Actions (N days vs 7-day target)
 
-| 卡点 | 证据 | 整改措施 | 建议 owner |
+| Bottleneck | Evidence | Corrective action | Suggested owner |
 |---|---|---|---|
 
-**耗时分解**：逐阶段指出可压缩天数与前置条件。
-**结论**：下一版本在哪些整改落地后可逼近多少天；7 天目标还差什么。
+**Day-budget decomposition**: per phase, days compressible and the prerequisites.
+**Conclusion**: what the next release can realistically target once the listed actions land; what the 7-day target still requires.
 
-## 五、遗留风险清单（截至 MM-DD）
+## 5. Residual Risks (as of MM-DD)
 
-| Aone | 级别/状态 | 风险 | owner | 建议动作（补丁版本/上游跟踪/文档 CR） |
+| Issue | Severity/Status | Risk | Owner | Recommended action (patch release / upstream tracking / doc CR) |
 |---|---|---|---|---|
 
-## 六、依赖库版本记录（release note 核对）
+## 6. Dependency Version Record (cross-checked against release notes)
 
-| 依赖 | 锁定版本 | 期间变动（PR + 日期） | 备注（与 release note 核对结果） |
+| Dependency | Locked version | Mid-window changes (PR + date) | Notes (release-note cross-check result) |
 |---|---|---|---|
 
 ---
-*数据来源：a1 CLI（工作项 + 评论全量）、releases/vX.Y.Z git 历史、nightly 镜像 tag、算子库 CHANGELOG。统计口径沿用上一版本复盘评审结论。*
+*Data sources: issue-tracker CLI (work items + full comments), releases/vX.Y.Z git history, nightly image tags, operator-library CHANGELOGs. Counting convention follows the previous release's retro review conclusion.*
