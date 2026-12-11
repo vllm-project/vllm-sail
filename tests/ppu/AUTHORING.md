@@ -101,10 +101,14 @@ Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
 long-context serving overrides distinct from the variant baseline and `prefill`
 slot—empty or no-op placeholder declarations are rejected by validation.
 
-For a single-node TP prefill benchmark, declare a `prefill_light_perf` preset.
+Declare `prefill_light_perf` for single-node TP prefill or `decode_light_perf`
+for single-node DP+EP decode with `deepep_low_latency` and one device per DP rank.
 Use `select.features` and `args` for the engine configuration. Put the
 `vllm bench forward` command, sampling options and repeated `--case` arguments
-in `command`. Use `--output-json prefill.json` so CI can retain the rank results.
+in `command`. Use `--output-json prefill.json` or `--output-json decode.json`
+for the corresponding preset so CI can retain the rank results.
+Decode cases describe the requests on one DP rank. In DP8, a global concurrency
+of 128 with a 4,096-token prefix and one query token is `decode_128=16*1@4097`.
 Select the preset with `tiers.light_perf.preset` in the model policy. The baseline
 stores the median latency in microseconds for each case.
 When variants need different shapes, put the full benchmark `command` and its

@@ -142,7 +142,7 @@ def _check_benchmark_oom(log):
         if match := RANK_OOM.match(line):
             rank = match[1].decode("ascii")
             raise BenchmarkOutOfMemory(
-                f"Light perf rank {rank} ran out of device memory (see prefill.log)"
+                f"Light perf rank {rank} ran out of device memory (see {Path(log.name).name})"
             )
         remaining -= len(line)
 
@@ -204,7 +204,13 @@ def positive(value):
 
 
 def read_measurements(
-    path, expected, rank_count, *, routing="zipf", sample_count=ITERS * SAMPLES
+    path,
+    expected,
+    rank_count,
+    *,
+    routing="zipf",
+    sample_count=ITERS * SAMPLES,
+    timing_scope=None,
 ):
     from _baseline_store import compute_cv
 
@@ -225,6 +231,10 @@ def read_measurements(
             if (
                 rank["finite"] is not True
                 or rank["routing"] != routing
+                or (
+                    timing_scope is not None
+                    and rank.get("timing_scope") != timing_scope
+                )
                 or latency["timer"] != "graph_events_rank_max"
                 or latency["median"] != median
                 or latency["count"] != sample_count
@@ -379,6 +389,7 @@ def run(args):
 
     import torch
     from ppu_recipe import (
+        LIGHT_PERF_PRESETS,
         _build_vllm_forward_parser,
         _load_yaml,
         redact_and_verify_public_payload,
@@ -422,16 +433,21 @@ def run(args):
     provenance = json.loads((output.parent / "provenance.json").read_text())
     stack = json.loads(args.image_stack.read_text())
     forward_parser = _build_vllm_forward_parser(load_plugins=groups is None)
+    timing_scope = None
     if groups is None:
+        stage = LIGHT_PERF_PRESETS[benchmark["preset"]]
         forward_args = forward_parser.parse_args(benchmark["argv"][3:])
         argv = [*_torchrun_prefix(count), "--no-python", *benchmark["argv"]]
         cases = forward_args.case
         routing = forward_args.routing
         sample_count = forward_args.iters * forward_args.samples
+        if forward_args.exclude_sampler and not forward_args.speculative_config:
+            timing_scope = "target_only"
         result_path = output / forward_args.output_json
         cwd = output
-        command_config = {"benchmark_args": {"prefill": resolved["argv"][1:]}}
+        command_config = {"benchmark_args": {stage: resolved["argv"][1:]}}
     else:
+        stage = "prefill"
         options = forward_parser._option_string_actions
         # Legacy groups support wheels that predate Zipf routing and timed sampling.
         routing = "zipf" if "zipf" in options["--routing"].choices else "balanced"
@@ -476,7 +492,7 @@ def run(args):
     }
     write_json(
         output / "commands.json",
-        {"argv": {"prefill": argv}, "env": benchmark["server_env"]},
+        {"argv": {stage: argv}, "env": benchmark["server_env"]},
     )
     env = {**os.environ, **benchmark["server_env"]}
     expected = {}
@@ -484,7 +500,7 @@ def run(args):
         case = parse_case(raw)
         expected[case.name] = [asdict(req) for req in case.requests]
     try:
-        with (output / "prefill.log").open("w") as log:
+        with (output / f"{stage}.log").open("w") as log:
             run_benchmark(argv, env, log, cwd=cwd)
     except BenchmarkOutOfMemory as error:
         print(error, file=sys.stderr)
@@ -508,7 +524,12 @@ def run(args):
         )
         return 1
     current["metrics"] = read_measurements(
-        result_path, expected, count, routing=routing, sample_count=sample_count
+        result_path,
+        expected,
+        count,
+        routing=routing,
+        sample_count=sample_count,
+        timing_scope=timing_scope,
     )
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)

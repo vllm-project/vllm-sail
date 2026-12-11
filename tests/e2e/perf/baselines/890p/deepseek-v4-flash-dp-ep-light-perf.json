@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "decode_128": {
+      "median_us": 24909.8359375
+    },
+    "decode_256": {
+      "median_us": 26576.84375
+    }
+  },
+  "schema_version": 1
+}

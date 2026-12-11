@@ -2200,6 +2200,8 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "",
         ),
         ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
+        ("workflow_dispatch", "light_perf:deepseek-v4-flash-dp-ep", "true", None, ""),
+        ("workflow_dispatch", "light_perf:all", "true", None, ""),
         (
             "workflow_dispatch",
             "light_perf:typo",
@@ -2332,13 +2334,16 @@ def test_accuracy_nightly_routes_selected_models(
     assert (
         light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
-    expect_light_perf = (
-        scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
+    if scheduled_recipe_enabled or models.strip() == "light_perf:all":
+        expected_light_perf_models = (
+            "deepseek-v4-flash-dp-ep,deepseek-v4-flash,deepseek-v4.1-flash"
+        )
+    else:
+        _, _, expected_light_perf_models = models.strip().partition("light_perf:")
+    assert bool(expression(light_perf["if"], context)) == bool(
+        expected_light_perf_models
     )
-    assert bool(expression(light_perf["if"], context)) == expect_light_perf
-    assert values.get("light_perf_models", "") == (
-        "deepseek-v4.1-flash" if expect_light_perf else ""
-    )
+    assert values.get("light_perf_models", "") == expected_light_perf_models
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
         if recipe_slugs:

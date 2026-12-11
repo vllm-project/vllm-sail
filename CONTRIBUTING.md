@@ -251,9 +251,11 @@ enabling the default-branch cron fan-out.
 
 In the **PPU accuracy nightly** Action, set `models` to
 `light_perf:<policy-slug>` and build wheels from the selected ref. Use
-`light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 prefill
-cases on eight M890 devices. Future decode
-coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
+`light_perf:all` to run all M890 Light Perf policies. DeepSeek-V4.1-Flash
+and DeepSeek-V4-Flash TP8 prefill use `light_perf:deepseek-v4.1-flash`
+and `light_perf:deepseek-v4-flash` respectively.
+`light_perf:deepseek-v4-flash-dp-ep` runs DeepSeek-V4-Flash decode at
+global concurrency 128 and 256 with the `deepep_low_latency` backend.
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its

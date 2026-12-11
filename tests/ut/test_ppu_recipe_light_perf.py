@@ -565,6 +565,7 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
     rank = {
         "finite": True,
         "routing": routing,
+        "timing_scope": "target_only",
         "latency_us": {
             "timer": "graph_events_rank_max",
             "median": 100,
@@ -583,7 +584,13 @@ def test_result_validation_and_comparison(tmp_path, modules, routing):
             }
         ],
     )
-    metrics = runner.read_measurements(path, expected, 8, routing=routing)
+    metrics = runner.read_measurements(
+        path, expected, 8, routing=routing, timing_scope="target_only"
+    )
+    with pytest.raises(ValueError, match="rank evidence"):
+        runner.read_measurements(
+            path, expected, 8, routing=routing, timing_scope="target_and_sampler"
+        )
     wrong_routing = "balanced" if routing == "zipf" else "zipf"
     with pytest.raises(ValueError, match="rank evidence"):
         runner.read_measurements(path, expected, 8, routing=wrong_routing)
@@ -666,6 +673,7 @@ def test_run_light_perf_with_both_policy_formats(
             parser.add_argument("--samples", type=int)
             parser.add_argument("--case", action="append")
             parser.add_argument("--output-json")
+            parser.set_defaults(speculative_config=None)
 
     imports = {
         "torch": SimpleNamespace(
@@ -733,6 +741,7 @@ def test_run_light_perf_with_both_policy_formats(
         8,
         routing=routing,
         sample_count=6 if kind == "preset" else 100,
+        timing_scope="target_only" if kind == "preset" else None,
     )
     assert summary["status"] == "pass"
     if capture:
@@ -756,12 +765,22 @@ def test_run_light_perf_with_both_policy_formats(
 @pytest.mark.parametrize(
     "capture, mounted", [(True, False), (True, True), (False, False)]
 )
+@pytest.mark.parametrize(
+    "policy_slug, stage, routing",
+    [
+        (POLICY.stem, "prefill", "zipf"),
+        ("deepseek-v4-flash", "prefill", "balanced"),
+        ("deepseek-v4-flash-dp-ep", "decode", "balanced"),
+    ],
+)
 def test_run_launches_resolved_preset_and_round_trips_baseline(
-    tmp_path, monkeypatch, modules, capture, mounted
+    tmp_path, monkeypatch, modules, capture, mounted, policy_slug, stage, routing
 ):
     recipe, runner = modules
-    policy = recipe._load_yaml(POLICY)
-    baseline = json.loads(BASELINE.read_text())
+    policy_path = POLICY.with_name(f"{policy_slug}.yaml")
+    baseline_file = BASELINE.with_name(f"{policy_slug}-light-perf.json")
+    policy = recipe._load_yaml(policy_path)
+    baseline = json.loads(baseline_file.read_text())
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
     for name in (
@@ -778,8 +797,8 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     else:
         config["quantization_config"] = quant
     runner.write_json(checkpoint / "config.json", config)
-    baseline_name = BASELINE.name
-    baseline_path = tmp_path / BASELINE.relative_to(ROOT)
+    baseline_name = baseline_file.name
+    baseline_path = tmp_path / baseline_file.relative_to(ROOT)
     baseline_path.parent.mkdir(parents=True)
     if not capture:
         runner.write_json(baseline_path, baseline)
@@ -792,7 +811,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
 
     resolved = recipe.resolve_recipe(
         ROOT / policy["recipe"],
-        policy_path=POLICY,
+        policy_path=policy_path,
         tier="light_perf",
         model_dir=checkpoint,
     )
@@ -812,6 +831,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         parser.add_argument("--iters", type=int)
         parser.add_argument("--samples", type=int)
         parser.add_argument("--case", action="append")
+        parser.set_defaults(speculative_config=None)
 
     imports = {
         "torch": SimpleNamespace(
@@ -849,7 +869,7 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     monkeypatch.setattr(runner, "read_measurements", measurements)
     args = SimpleNamespace(
         recipe=ROOT / policy["recipe"],
-        policy=POLICY,
+        policy=policy_path,
         results_dir=tmp_path / "results",
         image_stack=image_stack,
         capture_baseline=capture,
@@ -858,9 +878,8 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     )
     if mounted:
         args.assets_map = tmp_path / "assets.json"
-        runner.write_json(
-            args.assets_map, {"deepseek-v4.1-flash-mxfp4": str(checkpoint)}
-        )
+        model_asset = recipe._load_yaml(args.recipe)["ppu"]["assets"]["model"]
+        runner.write_json(args.assets_map, {model_asset: str(checkpoint)})
         imports["huggingface_hub"].snapshot_download = Mock(side_effect=AssertionError)
     if not capture:
         misplaced = baseline_path.parents[1] / "810e" / baseline_name
@@ -885,12 +904,14 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
         *resolved["argv"],
     ]
     assert launch.call_args.kwargs["cwd"] == args.results_dir
+    assert Path(launch.call_args.args[2].name).name == f"{stage}.log"
     measurements.assert_called_once_with(
-        args.results_dir / "prefill.json",
+        args.results_dir / f"{stage}.json",
         dict.fromkeys(baseline["metrics"], []),
         8,
-        routing="zipf",
+        routing=routing,
         sample_count=100,
+        timing_scope="target_only",
     )
     summary = json.loads((args.results_dir / "summary.json").read_text())
     assert summary["status"] == "pass"
@@ -898,6 +919,9 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
     assert measurement["config"]["hardware"] == resolved["hardware"]
     assert measurement["config"]["precision"] == resolved["precision"]
     assert measurement["config"]["variant"] == resolved["variant"]
+    assert set(measurement["config"]["benchmark_args"]) == {stage}
+    commands = json.loads((args.results_dir / "commands.json").read_text())
+    assert commands["argv"] == {stage: launch.call_args.args[0]}
     if mounted:
         assert measurement["provenance"]["checkpoint_source"] == "mounted_checkpoint"
     assert "config_mismatch" not in summary
@@ -913,6 +937,8 @@ def test_run_launches_resolved_preset_and_round_trips_baseline(
             case["case"]: case["status"] for case in summary["cases"]
         } == dict.fromkeys(baseline["metrics"], "PASS")
 
+    if policy_path != POLICY:
+        return
     runner.write_json(
         checkpoint / "config.json",
         {
@@ -1250,7 +1276,8 @@ def test_light_perf_timeout_or_cancellation_stops_launcher(
     assert all(signal.getsignal(sig) == handler for sig, handler in handlers.items())
 
 
-def test_light_perf_rank_oom_stops_hung_launcher(tmp_path, monkeypatch, modules):
+@pytest.mark.parametrize("stage", ["prefill", "decode"])
+def test_light_perf_rank_oom_stops_hung_launcher(tmp_path, monkeypatch, modules, stage):
     _, runner = modules
     launch = subprocess.Popen
     processes = []
@@ -1274,8 +1301,8 @@ def test_light_perf_rank_oom_stops_hung_launcher(tmp_path, monkeypatch, modules)
         "time.sleep(60)\n",
     ]
     with (
-        (tmp_path / "prefill.log").open("w") as log,
-        pytest.raises(runner.BenchmarkOutOfMemory, match="rank 3"),
+        (tmp_path / f"{stage}.log").open("w") as log,
+        pytest.raises(runner.BenchmarkOutOfMemory, match=rf"rank 3.*{stage}\.log"),
     ):
         runner.run_benchmark(argv, os.environ, log)
     assert len(processes) == 1
@@ -1326,7 +1353,10 @@ def test_nightly_selection(
     }
     subprocess.run([sys.executable, "-B", "-c", script], cwd=ROOT, env=env, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    assert values["light_perf_models"] == (POLICY.stem if light_perf else "")
+    selected = POLICY.stem
+    if scheduled:
+        selected = f"deepseek-v4-flash-dp-ep,deepseek-v4-flash,{selected}"
+    assert values["light_perf_models"] == (selected if light_perf else "")
     if models.startswith("light_perf:"):
         assert not values.get("matrix") and values.get("run_recipe") != "true"
         assert values.get("run_recipe_810e") != "true"
@@ -1381,11 +1411,16 @@ def test_nightly_rejects_unprefixed_model_key(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "scheduled, light_perf_policies",
-    [(False, ()), (True, ()), (True, (POLICY.stem, "extra-light-perf"))],
+    "scheduled, models, light_perf_policies",
+    [
+        (False, "light_perf:deepseek-v4.1-flash", ()),
+        (False, "light_perf:all", ()),
+        (True, "", ()),
+        (True, "", (POLICY.stem, "extra-light-perf")),
+    ],
 )
 def test_nightly_light_perf_uses_policies_from_target(
-    tmp_path, scheduled, light_perf_policies
+    tmp_path, scheduled, models, light_perf_policies
 ):
     target = tmp_path / "target"
     policy = yaml.safe_load(POLICY.read_text())
@@ -1424,7 +1459,7 @@ def test_nightly_light_perf_uses_policies_from_target(
             **os.environ,
             "TARGET_SHA": "b" * 40,
             "GITHUB_OUTPUT": str(output),
-            "MODELS": "" if scheduled else "light_perf:deepseek-v4.1-flash",
+            "MODELS": models,
             "SKIP_WHEEL_BUILD": "false",
             "RECIPE_PUBLIC_ENABLED": "true",
             "SCHEDULED_RECIPE_ENABLED": str(scheduled).lower(),
@@ -1444,5 +1479,10 @@ def test_nightly_light_perf_uses_policies_from_target(
         "Light perf policy is unavailable for the selected target_ref"
         in selection.stderr
     )
-    assert "has no tier 'light_perf'" in selection.stderr
+    error = (
+        "no M890 policy defines light_perf"
+        if models == "light_perf:all"
+        else "has no tier 'light_perf'"
+    )
+    assert error in selection.stderr
     assert not output.exists()

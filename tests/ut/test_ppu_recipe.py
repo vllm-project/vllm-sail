@@ -114,12 +114,24 @@ def _parse_sample_kv_transfer_config(raw: str) -> dict:
     return parsed
 
 
-def _sample_vllm_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="vllm serve")
-    parser.add_argument("model_tag")
-    parser.add_argument("--served-model-name")
-    parser.add_argument("--host")
-    parser.add_argument("--port", type=int)
+def _sample_vllm_parser(*, forward: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="vllm bench forward" if forward else "vllm serve"
+    )
+    if forward:
+        parser.add_argument("--model", required=True)
+        parser.add_argument("--case", action="append", required=True)
+        parser.add_argument("--kv-len-jitter", type=float)
+        parser.add_argument("--routing", choices=["auto", "real", "balanced", "zipf"])
+        parser.add_argument("--exclude-sampler", action="store_true")
+        parser.add_argument("--iters", type=int)
+        parser.add_argument("--samples", type=int)
+        parser.add_argument("--output-json", required=True)
+    else:
+        parser.add_argument("model_tag")
+        parser.add_argument("--served-model-name")
+        parser.add_argument("--host")
+        parser.add_argument("--port", type=int)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--tensor-parallel-size", type=int)
     parser.add_argument("--pipeline-parallel-size", type=int)
@@ -284,13 +296,18 @@ def _assert_default_model_flags(recipe, resolved):
     ]
 
 
-def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
+def test_checked_in_recipes_and_policies_validate_cleanly(monkeypatch) -> None:
     files = _yaml_files()
     assert files
     full_report = ppu_recipe.validate_paths(files, vllm_parser_mode="skip")
     assert len(full_report["validated_files"]) == len(files)
     assert full_report["checked_combinations"] >= 35
     # The CPU stub covers the pilot flags. The runtime parser validates new recipes.
+    monkeypatch.setattr(
+        ppu_recipe,
+        "_build_vllm_forward_parser",
+        lambda: _sample_vllm_parser(forward=True),
+    )
     report = ppu_recipe.validate_paths(
         [
             RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
