@@ -4017,13 +4017,83 @@ def test_kernel_perf_label_is_independent_of_ci_gate():
 def test_perf_regression_is_weekly_and_has_no_update_baseline():
     config = workflow("perf-regression.yaml")
     assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
-    assert "workflow_dispatch" in config[True]
+    assert set(config[True]) == {"schedule", "workflow_dispatch"}
     dispatch_inputs = config[True]["workflow_dispatch"]["inputs"]
-    assert "update_baseline" not in dispatch_inputs
+    assert set(dispatch_inputs) == {"image"}
+    assert dispatch_inputs["image"]["required"] is False
+    assert dispatch_inputs["image"]["type"] == "string"
+    assert "default" not in dispatch_inputs["image"]
+
+    assert config["permissions"] == {"contents": "read", "actions": "read"}
+    build = config["jobs"]["build"]
+    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
+    assert build["with"] == {"pr_head_sha": "${{ github.sha }}"}
+    perf = config["jobs"]["perf"]
+    assert perf["needs"] == "build"
+    assert {entry["chip"] for entry in perf["strategy"]["matrix"]["include"]} == {
+        "810e",
+        "890p",
+    }
+    image = "${{ inputs.image || needs.build.outputs.image }}"
+    assert perf["container"] == {"image": image}
+    scheduler = next(
+        step
+        for step in perf["steps"]
+        if step.get("uses", "").startswith("t-head/ppu-scheduler-action@")
+    )
+    assert scheduler["with"]["image"] == image
+    assert "credentials" not in scheduler["with"]
+    assert "secrets" not in perf
+    assert not re.search(r"\bsecrets\s*[.\[]", yaml.safe_dump(perf), re.IGNORECASE)
     # The extra_env should not contain UPDATE_BASELINE
     perf_text = (WORKFLOWS / "perf-regression.yaml").read_text()
     assert "UPDATE_BASELINE" not in perf_text
     assert "update-baseline" not in perf_text.lower().replace("update_baseline", "")
+
+
+@pytest.mark.parametrize("rewrite_remains", [False, True])
+def test_perf_regression_git_mirror_cleanup_is_quiet(tmp_path, rewrite_remains):
+    perf = workflow("perf-regression.yaml")["jobs"]["perf"]
+    cleanup = next(
+        step
+        for step in perf["steps"]
+        if step.get("name") == "Disable internal GitHub mirror rewrite"
+    )
+    assert perf["steps"].index(cleanup) < perf["steps"].index(checkouts(perf)[0])
+    mirror = "https://mirror.example.invalid/"
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GITHUB_REPOSITORY": "example/project",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+    for scope in ("SYSTEM", "GLOBAL"):
+        config = tmp_path / scope.lower()
+        config.write_text(f'[url "{mirror}"]\n\tinsteadOf = https://github.com/\n')
+        env[f"GIT_CONFIG_{scope}"] = str(config)
+    if rewrite_remains:
+        env.update(
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0=f"url.{mirror}.insteadOf",
+            GIT_CONFIG_VALUE_0="https://github.com/",
+        )
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", cleanup["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == int(rewrite_remains)
+    assert result.stderr == ""
+    for scope in ("SYSTEM", "GLOBAL"):
+        assert "insteadOf" not in Path(env[f"GIT_CONFIG_{scope}"]).read_text()
+    if rewrite_remains:
+        assert result.stdout.startswith("::error::")
+        assert mirror not in result.stdout
+        assert "github.com" not in result.stdout
+    else:
+        assert result.stdout == ""
 
 
 def test_perf_regression_script_has_no_update_baseline():

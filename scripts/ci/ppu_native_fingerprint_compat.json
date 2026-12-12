@@ -4,7 +4,7 @@
     "previous": "cce4c5efc3299d688dca53eb43c2ddbd244704130d47ac1959f081329da1292e"
   },
   "scripts/ci/build_ppu_wheels.sh": {
-    "current": "6e48c98567d899cd9662cd061e1d42269c7745b30c991ac3fa3ddec645518602",
+    "current": "c81c25140a54b0c21b00c513b15f8a53847ccc1f513d1e52304d49ff67195e54",
     "previous": "39a9a9aa6688ca65d1f9499b8324301f3a6de45b98195edadfc977f4ae86aead"
   },
   "scripts/ci/ppu_wheel_manifest.py": {

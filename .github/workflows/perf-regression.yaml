@@ -10,9 +10,8 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: Runtime container image the PPU pod runs
-        required: true
-        default: reg.docker.alibaba-inc.com/ai-tmp/llm:pytorch2.13.0-ubuntu24.04-cuda13.0-vllm0.27.0-py312-ppu202609111952
+        description: Runtime image override (blank uses the build image)
+        required: false
         type: string
   # Weekly Monday 20:00 UTC = Tuesday 04:00 CST.
   schedule:
@@ -46,7 +45,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     timeout-minutes: 90
     container:
-      image: ${{ inputs.image || 'reg.docker.alibaba-inc.com/ai-tmp/llm:pytorch2.13.0-ubuntu24.04-cuda13.0-vllm0.27.0-py312-ppu202609111952' }}
+      image: ${{ inputs.image || needs.build.outputs.image }}
     strategy:
       fail-fast: false
       matrix:
@@ -65,13 +64,18 @@ jobs:
         shell: bash
         run: |
           for scope in system global; do
-            echo "=== ${scope} insteadOf before ==="
-            git config --${scope} --get-regexp '^url\..*\.insteadof$' 2>/dev/null || true
             while IFS= read -r section; do
               [ -n "${section}" ] || continue
               git config --${scope} --unset-all "${section}.insteadOf" 2>/dev/null || true
             done < <(git config --${scope} --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '$2 ~ /github\.com/ {sub(/\.insteadof$/, "", $1); print $1}')
           done
+          # Resolve the checkout URL without contacting the remote or logging it.
+          github_url="https://github.com/${GITHUB_REPOSITORY}"
+          if ! resolved_url="$(git ls-remote --get-url "$github_url" 2>/dev/null)" ||
+             [ "$resolved_url" != "$github_url" ]; then
+            echo "::error::Could not verify that the GitHub URL rewrite is disabled"
+            exit 1
+          fi
 
       - name: Require disabled cache access
         uses: actions/github-script@v7
@@ -115,7 +119,7 @@ jobs:
       - name: Run perf regression (${{ matrix.chip }} kernel)
         uses: t-head/ppu-scheduler-action@main
         with:
-          image: ${{ inputs.image || 'reg.docker.alibaba-inc.com/ai-tmp/llm:pytorch2.13.0-ubuntu24.04-cuda13.0-vllm0.27.0-py312-ppu202609111952' }}
+          image: ${{ inputs.image || needs.build.outputs.image }}
           nnodes: 0
           nproc_per_node: ${{ matrix.nproc }}
           namespace: ppu-sched
