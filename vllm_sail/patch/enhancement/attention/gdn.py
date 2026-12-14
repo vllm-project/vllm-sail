@@ -312,31 +312,22 @@ def fused_sigmoid_gating_delta_rule_update(
             )
             return o_cuda, initial_state
         except RuntimeError as exc:
-            # The external PLA CUDA kernel (pla.decode.fused_sigmoid_gating_
-            # delta_rule_forward_k_last) compiles only a finite set of
-            # (BV, WN, SN, HV_PER_CTA) tile instantiations. A decode shape
-            # outside that set makes it raise, before any kernel launch,
-            # "No kernel instantiation for BV=.. WN=.. SN=.. HV_PER_CTA=..".
-            # Treat that as an unsatisfied fast-path call and fall back to the
-            # Triton GDN decode kernel below -- the contract this module
-            # already documents ("Unsatisfied calls fall back to Triton") and
-            # applies to every static gating condition -- instead of failing a
-            # shape the native Triton path handles. initial_state is untouched
-            # because the error precedes the launch. Any other RuntimeError is
-            # a genuine failure and is re-raised unchanged.
+            # PLA detects a missing instantiation before launch, so the
+            # in-place state is still safe to reuse. Propagate other failures.
             if "No kernel instantiation" not in str(exc):
                 raise
-            # The Triton fallback below looks up ssm_state_indices once per
-            # token (stride_indices_tok) during in-place state writeback. A 1D
-            # table holds a single slot per sequence, so reusing it is safe only
-            # when each sequence spans at most one token -- exactly T == 1 when
-            # cu_seqlens is None, and not cheaply knowable otherwise, so any
-            # larger T is treated as multi-token. Falling back there would read
-            # past the table or into another sequence's slot, so re-raise the
-            # original PLA error. 2D spec tables carry a real per-token stride
-            # and remain safe.
-            if ssm_state_indices.ndim == 1 and T > 1:
-                raise
+            # Triton writes one slot per token, but a 1D table only has one
+            # per sequence. KDA also advances a by HV instead of HV * K on
+            # the second token, even with a 2D table.
+            if T > 1 and (ssm_state_indices.ndim == 1 or is_kda):
+                # With cu_seqlens, T counts the whole batch. Empty sequences
+                # can hide a multi-token row even when T == N. Only read
+                # device lengths on this miss path and never during capture.
+                if cu_seqlens is None or torch.cuda.is_current_stream_capturing():
+                    raise
+                cu_seqlens = cu_seqlens.contiguous()
+                if cu_seqlens.diff().amax().item() > 1:
+                    raise
     # PPU MODIFICATION: end
 
     o = q.new_empty(NK, *v.shape)
