@@ -316,18 +316,41 @@ def fused_sigmoid_gating_delta_rule_update(
             # in-place state is still safe to reuse. Propagate other failures.
             if "No kernel instantiation" not in str(exc):
                 raise
-            # Triton writes one slot per token, but a 1D table only has one
-            # per sequence. KDA also advances a by HV instead of HV * K on
-            # the second token, even with a 2D table.
-            if T > 1 and (ssm_state_indices.ndim == 1 or is_kda):
-                # With cu_seqlens, T counts the whole batch. Empty sequences
-                # can hide a multi-token row even when T == N. Only read
-                # device lengths on this miss path and never during capture.
-                if cu_seqlens is None or torch.cuda.is_current_stream_capturing():
-                    raise
-                cu_seqlens = cu_seqlens.contiguous()
-                if cu_seqlens.diff().amax().item() > 1:
-                    raise
+            # The Triton fallback's state write-back indexes ssm_state_indices
+            # as [i_n * stride_indices_seq + i_t] with a unit per-token stride,
+            # so every token of a sequence needs a valid, in-bounds slot.
+            if is_kda:
+                # KDA advances `a` by HV rather than HV * K on a sequence's
+                # second token, so a multi-token sequence is wrong regardless
+                # of the index table. Fall back only when every sequence holds
+                # <= 1 token; the per-sequence counts are not known during
+                # capture, so re-raise there instead of a host-side reduction.
+                if T > 1:
+                    if cu_seqlens is None or torch.cuda.is_current_stream_capturing():
+                        raise
+                    cu_seqlens = cu_seqlens.contiguous()
+                    if cu_seqlens.diff().amax().item() > 1:
+                        raise
+            elif ssm_state_indices.ndim == 1:
+                # A 1D table holds one slot per sequence. Broadcast it to a
+                # contiguous (N, T) table so the write-back reuses that slot
+                # for every one of the sequence's tokens and stays in bounds
+                # for any token count. This is capture-safe -- a device-side
+                # copy with no host synchronization -- so full-cudagraph decode
+                # with batch size > 1 falls back instead of re-raising.
+                ssm_state_indices = ssm_state_indices[:, None].expand(N, T).contiguous()
+            elif ssm_state_indices.stride(1) == 0 or ssm_state_indices.shape[1] < 2:
+                # A 2D spec table must carry a distinct slot per accepted
+                # token. A broadcast view (zero token stride) or a
+                # single-column table cannot, so falling back would read past
+                # the table or alias slots -- re-raise the original PLA error.
+                raise
+            else:
+                # A genuine multi-column 2D spec table already addresses a
+                # distinct slot per token; make it contiguous so the
+                # i_n * shape[1] + i_t write-back indexes each row's own
+                # storage and any non-unit token stride is materialized.
+                ssm_state_indices = ssm_state_indices.contiguous()
     # PPU MODIFICATION: end
 
     o = q.new_empty(NK, *v.shape)

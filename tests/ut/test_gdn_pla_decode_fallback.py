@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device-free dispatch tests for GDN and KDA after a PLA instantiation miss."""
+"""Device-free dispatch tests for GDN and KDA after a PLA instantiation miss.
+
+The PLA fast path wraps the external CUDA kernel in ``try/except RuntimeError``.
+On a ``"No kernel instantiation"`` miss it may fall back to the in-function
+Triton kernel, whose state write-back reads
+``ssm_state_indices[i_n * stride_indices_seq + i_t]`` with a *unit* per-token
+stride. These tests pin the fallback's shape handling:
+
+* a 1D table (one slot per sequence) is broadcast to a contiguous ``(N, T)``
+  table, so the fallback is capture-safe and never re-raises;
+* a genuine multi-column 2D spec table falls back after ``contiguous()``;
+* a 2D table that cannot cover its tokens (zero token stride, or a single
+  column) re-raises instead of reading past itself;
+* a KDA sequence that may hold more than one token re-raises, because its
+  recurrence cannot be reproduced by the Triton fallback;
+* any error that is not an instantiation miss propagates unchanged.
+"""
 
 from __future__ import annotations
 
@@ -19,10 +35,11 @@ MISS = "No kernel instantiation for BV=16 WN=4 SN=4 HV_PER_CTA=1"
 class Tensor:
     """Minimal tensor double exposing only what the extracted body touches."""
 
-    def __init__(self, shape, dtype="fp32", ndim=None):
+    def __init__(self, shape, dtype="fp32", ndim=None, strides=None):
         self.shape = tuple(shape)
         self.dtype = dtype
         self.ndim = len(self.shape) if ndim is None else ndim
+        self._strides = strides
 
     def contiguous(self):
         return self
@@ -31,12 +48,23 @@ class Tensor:
         return Tensor(shape, self.dtype)
 
     def stride(self, dimension=None):
+        if self._strides is not None:
+            return self._strides if dimension is None else self._strides[dimension]
         if dimension is None:
             return tuple(1 for _ in range(self.ndim))
         return 1
 
     def squeeze(self, dimension):
         return self
+
+    def __getitem__(self, index):
+        # The body slices only as ssm_state_indices[:, None], adding a trailing
+        # axis before broadcasting a 1D table to (N, T).
+        assert index == (slice(None), None), index
+        return Tensor((self.shape[0], 1), self.dtype)
+
+    def expand(self, *shape):
+        return Tensor(shape, self.dtype)
 
 
 class Offsets(Tensor):
@@ -71,9 +99,9 @@ def _run(
 
     The tensor shapes and dtypes satisfy every static gating condition (FP32
     state, int32 indices, ``K == V == 128``), so control always reaches the
-    ``cuda_k_last`` call. With offsets, ``T`` is the flattened token count. Returns
-    ``(result, state, launches)`` where ``launches`` records every Triton kernel
-    launch, so a test can assert whether the fallback path ran.
+    ``cuda_k_last`` call. With offsets, ``T`` is the flattened token count.
+    Returns ``(result, state, launches)`` where ``launches`` records every
+    Triton kernel launch, so a test can assert whether the fallback ran.
     """
     launches = []
 
@@ -127,94 +155,6 @@ def _run(
     return result, initial_state, launches
 
 
-def test_instantiation_miss_falls_back_to_triton(modules):
-    """A single-token 1D decode routes an instantiation miss to the Triton path."""
-
-    result, state, launches = _run(modules, _miss)
-    out, final_state = result
-    assert isinstance(out, Tensor)  # Triton path allocated the output buffer
-    assert final_state is state  # inplace_final_state keeps initial_state
-    assert len(launches) == 1  # the fallback launched the Triton kernel
-
-
-@pytest.mark.parametrize(
-    ("offsets", "is_kda"),
-    [(range(65), False), (range(17), True), ([0, 1, 1, 2], False)],
-    ids=["decode64", "kda_decode16", "padded"],
-)
-def test_flattened_single_token_batch_falls_back(modules, offsets, is_kda):
-    cu = Offsets(offsets)
-    (_, final_state), state, launches = _run(
-        modules, _miss, cu_seqlens=cu, is_kda=is_kda
-    )
-    assert final_state is state
-    [(_, kwargs)] = launches
-    assert kwargs["cu_seqlens"] is cu
-    assert kwargs["N"] == len(offsets) - 1
-    assert kwargs["T"] == offsets[-1]
-    assert kwargs["IS_KDA"] is is_kda
-    assert kwargs["ssm_state_indices"].ndim == 1
-
-
-@pytest.mark.parametrize(
-    ("offsets", "is_kda", "capturing"),
-    [
-        (None, False, False),
-        ([0, 0, 2], False, False),  # T == N does not imply one token per sequence.
-        (None, True, False),
-        ([0, 2, 3], True, False),
-        ([0, 1, 2], False, True),
-    ],
-    ids=["1d", "1d-empty-and-multi", "kda-2d", "kda-varlen", "capture"],
-)
-def test_unsafe_or_unverified_fallback_reraises(modules, offsets, is_kda, capturing):
-    error = RuntimeError(MISS)
-
-    def pla_k_last(*args):
-        raise error
-
-    cu = Offsets(offsets) if offsets is not None else None
-    batch = len(offsets) - 1 if offsets is not None else 1
-    with pytest.raises(RuntimeError) as caught:
-        _run(
-            modules,
-            pla_k_last,
-            tokens=2,
-            indices=Tensor((batch, 2), "int32") if is_kda else None,
-            cu_seqlens=cu,
-            is_kda=is_kda,
-            capturing=capturing,
-        )
-    assert caught.value is error
-
-
-def test_instantiation_miss_2d_spec_falls_back_to_triton(modules):
-    """A 2D spec table has a per-token stride, so a multi-token miss falls back."""
-
-    result, state, launches = _run(
-        modules,
-        _miss,
-        cu_seqlens=Offsets([0, 2]),
-        indices=Tensor((1, 2), "int32", ndim=2),
-        num_accepted_tokens=Tensor((1,), "int32", ndim=1),
-        capturing=True,
-    )
-    out, final_state = result
-    assert isinstance(out, Tensor)  # Triton path allocated the output buffer
-    assert final_state is state
-    assert len(launches) == 1  # spec decode still falls back safely
-
-
-def test_other_runtime_error_propagates(modules):
-    """Any RuntimeError that is not an instantiation miss is re-raised."""
-
-    def pla_k_last(*args):
-        raise RuntimeError("CUDA error: an illegal memory access was encountered")
-
-    with pytest.raises(RuntimeError, match="illegal memory access"):
-        _run(modules, pla_k_last)
-
-
 def test_pla_success_returns_without_triton(modules):
     """A satisfied PLA call returns its result without the Triton fallback."""
     sentinel = object()
@@ -224,3 +164,126 @@ def test_pla_success_returns_without_triton(modules):
     assert out is sentinel  # PLA fast-path result is returned unchanged
     assert final_state is state
     assert launches == []  # the Triton fallback did not run
+
+
+def test_other_runtime_error_propagates(modules):
+    """A RuntimeError that is not an instantiation miss is re-raised as-is."""
+
+    def pla_k_last(*args):
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        _run(modules, pla_k_last)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "tokens", "capturing"),
+    [
+        (None, 1, False),  # single-token decode
+        (None, 2, False),  # one sequence, two tokens
+        ([0, 1, 2], 0, True),  # batched decode captured in a cudagraph
+        ([0, 0, 2], 0, False),  # an empty row beside a two-token row
+        (range(65), 0, False),  # 64-way batched decode
+    ],
+    ids=["single", "multi-token", "capture", "empty-and-multi", "decode64"],
+)
+def test_1d_miss_broadcasts_and_falls_back(modules, offsets, tokens, capturing):
+    """A 1D table is broadcast to a contiguous (N, T) table, never re-raised."""
+    cu = Offsets(offsets) if offsets is not None else None
+    (_, final_state), state, launches = _run(
+        modules, _miss, tokens=tokens, cu_seqlens=cu, capturing=capturing
+    )
+    assert final_state is state  # inplace_final_state keeps initial_state
+    [(_, kwargs)] = launches  # the fallback launched exactly once
+    indices = kwargs["ssm_state_indices"]
+    assert indices.ndim == 2  # the 1D table was widened
+    assert indices.shape == (kwargs["N"], kwargs["T"])  # to a contiguous (N, T)
+
+
+@pytest.mark.parametrize(
+    "offsets",
+    [None, range(17)],
+    ids=["single", "decode16"],
+)
+def test_kda_single_token_falls_back(modules, offsets):
+    """KDA falls back when every sequence holds at most one token."""
+    cu = Offsets(offsets) if offsets is not None else None
+    (_, final_state), state, launches = _run(
+        modules, _miss, tokens=1, cu_seqlens=cu, is_kda=True
+    )
+    assert final_state is state
+    [(_, kwargs)] = launches
+    assert kwargs["IS_KDA"] is True
+    assert kwargs["ssm_state_indices"].ndim == 1  # KDA keeps the 1D table
+
+
+@pytest.mark.parametrize(
+    ("offsets", "capturing"),
+    [
+        (None, False),  # cu_seqlens unknown -> cannot prove single-token
+        ([0, 2, 3], False),  # a sequence carries two tokens
+        ([0, 1, 2], True),  # captured: per-sequence counts are off-limits
+    ],
+    ids=["no-cu", "varlen-multi", "capture"],
+)
+def test_kda_multi_token_reraises(modules, offsets, capturing):
+    """KDA re-raises the original miss when a sequence may hold >1 token."""
+    error = RuntimeError(MISS)
+
+    def pla_k_last(*args):
+        raise error
+
+    cu = Offsets(offsets) if offsets is not None else None
+    with pytest.raises(RuntimeError) as caught:
+        _run(
+            modules,
+            pla_k_last,
+            tokens=2,
+            cu_seqlens=cu,
+            is_kda=True,
+            capturing=capturing,
+        )
+    assert caught.value is error  # the original PLA error, unwrapped
+
+
+def test_2d_spec_table_falls_back(modules):
+    """A genuine multi-column 2D spec table falls back after contiguous()."""
+    result, state, launches = _run(
+        modules,
+        _miss,
+        cu_seqlens=Offsets([0, 2]),
+        indices=Tensor((1, 2), "int32", ndim=2),
+        num_accepted_tokens=Tensor((1,), "int32", ndim=1),
+        capturing=True,  # 2D spec has no capture restriction
+    )
+    out, final_state = result
+    assert isinstance(out, Tensor)  # Triton path allocated the output buffer
+    assert final_state is state
+    assert len(launches) == 1  # spec decode still falls back safely
+    assert launches[0][1]["ssm_state_indices"].ndim == 2
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        Tensor((2, 2), "int32", ndim=2, strides=(1, 0)),  # broadcast view
+        Tensor((2, 1), "int32", ndim=2),  # single column
+    ],
+    ids=["zero-token-stride", "single-column"],
+)
+def test_2d_unsafe_table_reraises(modules, indices):
+    """A 2D table that cannot cover its tokens re-raises the original miss."""
+    error = RuntimeError(MISS)
+
+    def pla_k_last(*args):
+        raise error
+
+    with pytest.raises(RuntimeError) as caught:
+        _run(
+            modules,
+            pla_k_last,
+            cu_seqlens=Offsets([0, 2]),
+            indices=indices,
+            num_accepted_tokens=Tensor((2,), "int32", ndim=1),
+        )
+    assert caught.value is error  # re-raised rather than corrupting state
