@@ -4094,12 +4094,85 @@ def test_reuse_checks_planned_job_results():
         assert (result.returncode == 0) is ok
 
 
-def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
+@pytest.mark.parametrize(
+    "models,scheduled,skip,override,expected",
+    [
+        ("upstream_reuse", False, False, "", True),
+        ("upstream_reuse", False, True, "", None),
+        ("upstream_reuse", False, False, "some-tag", None),
+        ("recipe:all", False, False, "", False),
+        ("", True, False, "", True),
+    ],
+)
+def test_nightly_reuse_selection(tmp_path, models, scheduled, skip, override, expected):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    step = find_step(jobs["select"]["steps"], id="select")
+    output = tmp_path / "output"
+    result = run_shell(
+        step["run"].replace("python3 -", f'"{sys.executable}" -', 1),
+        cwd=ROOT,
+        output=output,
+        env={
+            **os.environ,
+            "MODELS": models,
+            "SCHEDULED_REUSE": str(scheduled).lower(),
+            "SKIP_WHEEL_BUILD": str(skip).lower(),
+            "IMAGE_OVERRIDE": override,
+            "RECIPE_PUBLIC_ENABLED": "true",
+            "SCHEDULED_RECIPE_ENABLED": str(scheduled).lower(),
+            "SCHEDULED_LIGHT_PERF_ENABLED": "false",
+        },
+    )
+    if expected is None:
+        assert result.returncode != 0 and "Upstream reuse requires" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    info = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert info["run_reuse"] == str(expected).lower()
+    if models == "upstream_reuse":
+        assert (
+            info["run_recipe"] == info["run_recipe_810e"] == info["full_run"] == "false"
+        )
+        assert not info["light_perf_models"]
+    for ref, enabled in [("main", True), ("releases/v0.34.0", False)]:
+        assert (
+            expression(
+                step["env"]["SCHEDULED_REUSE"],
+                {"github.event_name": "schedule", "github.ref": "refs/heads/" + ref},
+            )
+            is enabled
+        )
+    job = jobs["upstream-reuse"]
+    assert (
+        job["with"]["pr_head_sha"]
+        == job["with"]["wheel_source_sha"]
+        == "${{ needs.select.outputs.target_sha }}"
+    )
+    assert (
+        job["with"]["scope"] == "all"
+        and job["with"]["build_run_id"] == "${{ github.run_id }}"
+    )
+    assert "upstream-reuse" in jobs["notify-summary"]["needs"]
+    assert (
+        expression(
+            job["if"],
+            {
+                "needs.select.result": "success",
+                "needs.build.result": "success",
+                "needs.select.outputs.run_reuse": info["run_reuse"],
+                "inputs.skip_wheel_build": skip,
+            },
+        )
+        is expected
+    )
+
+
+def test_upstream_reuse_only_runs_in_the_authorized_pipeline_and_nightly():
     texts = {path.name: path.read_text() for path in WORKFLOWS.glob("*.y*ml")}
     callers = {
         name for name, text in texts.items() if "_ppu-upstream-reuse.yaml" in text
     }
-    assert callers == {"ppu-build-and-test.yaml"}
+    assert callers == {"ppu-build-and-test.yaml", "ppu-accuracy-nightly.yaml"}
     runners = {
         name
         for name, text in texts.items()
