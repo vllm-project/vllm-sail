@@ -27,6 +27,7 @@ from vllm.models.inkling2.nvidia.moe import (
 from vllm.models.inkling2.nvidia.ops.moe_sm90 import swiglu
 from vllm.models.inkling2.nvidia.ops.seq_parallel import SeqParallel
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     deepgemm_moe_permute,
@@ -44,6 +45,21 @@ from vllm_sail.utils.deep_gemm import (
     m_grouped_fp8_gemm_nt_nopad,
     m_grouped_w4a16_gemm_nt_nopad,
 )
+
+
+@triton.jit
+def _scatter_local_gammas(
+    LocalIds, InvPerm, Gammas, SortedGammas, num_slots, BLOCK: tl.constexpr
+):
+    slot = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    active = slot < num_slots
+    local = tl.load(LocalIds + slot, mask=active, other=-1) >= 0
+    # DeepGEMM only writes InvPerm for local slots. Never read a skipped
+    # index, and mark those slots for consumers of the unreduced output.
+    dst = tl.load(InvPerm + slot, mask=local, other=0)
+    gamma = tl.load(Gammas + slot, mask=local, other=0.0)
+    tl.store(SortedGammas + dst, gamma, mask=local)
+    tl.store(InvPerm + slot, -1, mask=active & ~local)
 
 
 def _load_full(param: nn.Parameter, loaded: torch.Tensor) -> None:
@@ -250,14 +266,14 @@ class PPUInkling2Experts(nn.Module):
         if not self._runtime_scales_ready:
             raise RuntimeError("Inkling2 requires process_weights_after_loading")
         valid = (ids >= 0) & (ids < self.num_experts) & (src2dst.view_as(ids) >= 0)
-        safe_ids = torch.where(valid, ids, 0)
+        local_ids = torch.where(valid, ids, -1)
         fp8 = self.weight_format == "fp8"
         w4a4 = not fp8 and self.backend == "w4a4"
         a1, a1_scale = self._quantize(x)
         a1, a1_scale, expert_ids, inv_perm, counts = deepgemm_moe_permute(
             aq=a1,
             aq_scale=a1_scale,
-            topk_ids=safe_ids,
+            topk_ids=local_ids,
             local_num_experts=self.num_experts,
             expert_map=None,
             expert_tokens_meta=None,
@@ -266,12 +282,9 @@ class PPUInkling2Experts(nn.Module):
         )
         rows = a1.shape[0]
         sorted_gamma = torch.empty(rows, dtype=torch.float32, device=x.device)
-        sorted_gamma.scatter_(
-            0,
-            inv_perm.reshape(-1).to(torch.int64),
-            torch.where(valid.reshape(-1), gammas, 0.0),
+        _scatter_local_gammas[(triton.cdiv(local_ids.numel(), 256),)](
+            local_ids, inv_perm, gammas, sorted_gamma, local_ids.numel(), BLOCK=256
         )
-        sorted_rows = torch.arange(rows, dtype=torch.int32, device=x.device)
         gate_up = x.new_empty((rows, 2 * self.intermediate_size))
         self._grouped_gemm(
             a1,
@@ -282,8 +295,9 @@ class PPUInkling2Experts(nn.Module):
             counts,
         )
         del a1, a1_scale
+        # swiglu uses the sign of this argument to skip unused sorted rows.
         activated = swiglu(
-            gate_up, sorted_gamma, sorted_rows, self.gate_cap, self.up_cap
+            gate_up, sorted_gamma, expert_ids, self.gate_cap, self.up_cap
         )
         del gate_up
         a2, a2_scale = self._quantize(activated)
@@ -297,13 +311,12 @@ class PPUInkling2Experts(nn.Module):
             expert_ids,
             counts,
         )
-        local_src2dst = torch.where(valid.reshape(-1), inv_perm.reshape(-1), -1)
         if not reduce:
-            return down, local_src2dst
+            return down, inv_perm.reshape(-1)
         out = x.new_empty(x.shape)
         deepgemm_unpermute_and_reduce(
             a=down,
-            topk_ids=torch.where(valid, ids, -1),
+            topk_ids=local_ids,
             topk_weights=torch.ones_like(ids, dtype=torch.float32),
             inv_perm=inv_perm,
             expert_map=None,

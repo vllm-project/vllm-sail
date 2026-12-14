@@ -410,6 +410,44 @@ def test_grouped_gamma_permutation_and_real_tp_reduce(moe_module, moe_mode):
     )
 
 
+@pytest.mark.parametrize("all_invalid", [False, True])
+def test_grouped_gemms_skip_nonlocal_and_padding_slots(
+    moe_module, moe_mode, monkeypatch, all_invalid
+):
+    import torch
+
+    layer = _make_moe(moe_module)
+    _load_sparse_experts(layer)
+    experts = layer.experts
+    gemm = experts._grouped_gemm
+    observed = []
+
+    def record_counts(activation, scale, weight, out, expert_ids, counts):
+        observed.append((expert_ids.cpu(), counts.cpu()))
+        gemm(activation, scale, weight, out, expert_ids, counts)
+
+    monkeypatch.setattr(experts, "_grouped_gemm", record_counts)
+    x = torch.full((2, 256), 0.5, dtype=torch.bfloat16, device="cuda")
+    ids = torch.full((2, 8), -1, dtype=torch.int32, device="cuda")
+    rows = torch.full((16,), -1, dtype=torch.int32, device="cuda")
+    if not all_invalid:
+        ids[0, :3] = torch.tensor([0, 1, 0], dtype=torch.int32, device="cuda")
+        rows[:2] = torch.arange(2, dtype=torch.int32, device="cuda")
+    gamma = torch.ones(16, dtype=torch.float32, device="cuda")
+    routing = (ids, gamma, rows)
+    _, mapping = experts(x, routing, None, None, reduce=False)
+    assert torch.equal(mapping < 0, rows < 0)
+    expected = torch.zeros(experts.num_experts, dtype=torch.int32, device="cpu")
+    if not all_invalid:
+        expected[:2] = 1
+    assert len(observed) == 2
+    for expert_ids, counts in observed:
+        assert torch.equal(counts, expected)
+        assert (expert_ids >= 0).sum() == expected.sum()
+    reduced = experts(x, routing, None, None, reduce=True)
+    assert torch.count_nonzero(reduced if all_invalid else reduced[1]) == 0
+
+
 def test_mxfp4_graph_replay_sees_reloaded_scales(moe_module, moe_mode):
     import torch
     from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
