@@ -30,57 +30,24 @@ import ast
 import copy
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES
+from tests.support.source import ROOT, definition
+from tests.support.source import checkout_function as extract
 from vllm_sail import envs as ppu_envs
 
-ROOT = Path(__file__).resolve().parents[2]
 CHIPS = sorted(CHIP_PROFILES)
 ACEXT_PATH = "vllm_sail/model_executor/layers/fused_moe/experts/acext.py"
 PPU_KERNEL_PATH = "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py"
 DEEP_GEMM_PATH = "vllm_sail/utils/deep_gemm.py"
 
 
-# ---------------------------------------------------------------------------
-# AST extraction helpers (Python 3.9-safe; see test_backend_selection.py).
-# ---------------------------------------------------------------------------
 def _future_import() -> ast.ImportFrom:
     return ast.ImportFrom(
         module="__future__", names=[ast.alias(name="annotations")], level=0
     )
-
-
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(body=[_future_import(), node], type_ignores=[])
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:
@@ -132,7 +99,7 @@ def _acext_availability(
 
     tree = ast.parse((ROOT / ACEXT_PATH).read_text())
     gate = copy.deepcopy(next(n for n in tree.body if isinstance(n, ast.If)))
-    predicate = copy.deepcopy(_find_def(tree, "is_acext_supported"))
+    predicate = definition(ROOT / ACEXT_PATH, "is_acext_supported")
     predicate.decorator_list = []
     namespace: dict = {"current_platform": platform_double(chip)}
     module_ast = ast.Module(body=[_future_import(), gate, predicate], type_ignores=[])
@@ -447,9 +414,7 @@ def test_kimi_k3_dsa_packed_weights_follow_the_bf16_dense_switch(
 
 
 @pytest.mark.parametrize("n,k", _DSA_PACKED_SHAPES)
-@pytest.mark.parametrize(
-    "operand", [{"dtype": "fp8"}, {"contiguous": False}]
-)
+@pytest.mark.parametrize("operand", [{"dtype": "fp8"}, {"contiguous": False}])
 def test_kimi_k3_dsa_packed_weights_reject_unsupported_operands(
     monkeypatch, n, k, operand
 ) -> None:

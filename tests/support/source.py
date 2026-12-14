@@ -43,7 +43,8 @@ def definition(path: Path, name: str):
         matches = [
             child
             for child in node.body
-            if isinstance(child, ast.ClassDef | ast.FunctionDef) and child.name == part
+            if isinstance(child, (ast.ClassDef, ast.FunctionDef))  # noqa: UP038 (Python 3.9 test hosts)
+            and child.name == part
         ]
         assert len(matches) == 1, f"Missing or ambiguous definition {name!r} in {path}"
         node = matches[0]
@@ -65,6 +66,11 @@ def function(relative, name, namespace):
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     return namespace[node.name]
+
+
+def checkout_function(relative, name, namespace):
+    """Extract from this checkout even when the installed plugin is under test."""
+    return function(ROOT / relative, name, namespace)
 
 
 def load_moe_oracle(upstream, name, namespace):

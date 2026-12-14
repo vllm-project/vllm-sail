@@ -1,7 +1,6 @@
 pytest
 pytest-cov
 pytest-xdist
-coverage
 ruff
 pre-commit
 # tests/ut/test_packaging.py builds real wheel/sdist artifacts without isolation.

@@ -50,7 +50,6 @@ DEFAULT_UPSTREAM_REPO = "vllm-project/vllm"
 DEFAULT_UPSTREAM_URL = "https://github.com/vllm-project/vllm.git"
 DEFAULT_VERIFIED_PIN_FILE = REPO_ROOT / ".github" / "vllm-main-verified.commit"
 DEFAULT_RELEASE_TAG_FILE = REPO_ROOT / ".github" / "vllm-release-tag.commit"
-DEFAULT_KERNEL_MANIFEST = REPO_ROOT / "csrc" / "upstream" / "manifest.toml"
 PROBE_CRON = "30 22 * * *"
 DAILY_PIN_CRON = "41 1 * * *"
 
@@ -73,12 +72,6 @@ GITHUB_NOREPLY_EMAIL_RE = re.compile(
 VALID_GEARS = ("auto", "probe", "daily_pin_bump", "rc_qualify")
 SELECTED_GEARS = ("probe", "daily_pin_bump", "rc_qualify")
 VALID_STATUSES = ("pass", "fail", "skipped", "deferred", "noop", "infra_error")
-VALID_CLASSIFICATIONS = (
-    "none",
-    "infra_error",
-    "plugin_interface_break",
-    "sail_internal_patch_drift",
-)
 VALID_STAGES = (
     "none",
     "route",
