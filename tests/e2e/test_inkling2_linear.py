@@ -401,7 +401,8 @@ def test_fused_shards_use_actual_tensor_parallel_group(inkling2_runtime):
     assert attention.qkvr.tp_size == get_tensor_model_parallel_world_size()
     w, scales = _load(attention.qkvr, merged=True)
     offset = 0
-    for shard, global_size in enumerate(attention.qkvr.output_sizes):
+    for shard in attention.qkvr.shard_ids:
+        global_size = attention.qkvr.output_sizes[shard]
         size = global_size // attention.qkvr.tp_size
         start = attention.qkvr.tp_rank * size
         expected_w = (_weight(global_size, 256) + shard)[start : start + size]
@@ -413,6 +414,7 @@ def test_fused_shards_use_actual_tensor_parallel_group(inkling2_runtime):
             scales[offset : offset + size], expected_s, rtol=0, atol=0
         )
         offset += size
+    assert offset == w.shape[0] - attention.qkvr.padding_size
     wo, so = _load(attention.wo_ud, merged=False)
     size = attention.wo_ud.input_size_per_partition
     start = attention.wo_ud.tp_rank * size
