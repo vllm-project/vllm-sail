@@ -276,7 +276,7 @@ def test_890_cli_preserves_mega_moe_and_fp4_indexer(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["sanity", "--device", "890", "--dry-run"])
     assert sanity.main() == 0
     commands = [shlex.split(line) for line in capsys.readouterr().out.splitlines()]
-    assert len(commands) == 3
+    assert len(commands) == 5
     deepseek = next(argv for argv in commands if "deepseek_v41" in argv)
     assert "--enable-expert-parallel" in deepseek
     assert deepseek[deepseek.index("--moe-backend") + 1] == "deep_gemm_mega_moe"
@@ -285,6 +285,36 @@ def test_890_cli_preserves_mega_moe_and_fp4_indexer(monkeypatch, capsys):
         "indexer_kv_dtype": "mxfp4",
     }
     assert "DeepSeek-V4.1-Flash-1017-MoE-Quant" in deepseek[4]
+
+
+def test_890_hy4_flash_presets_keep_native_precision_and_matching_dfly():
+    presets = json.loads(sanity.CATALOG.with_name("ppu_sanity_890.json").read_text())
+    plain = next(p for p in presets if p["key"] == "hy4-flash_fp8_tp8")
+    draft = next(p for p in presets if p["key"] == "hy4-flash_fp8_tp8_dfly5")
+    assert plain["checkpoint"] == draft["checkpoint"]
+    assert plain["cards"] == draft["cards"] == 8
+    base = sanity.serve_command(plain, Path("/models/Hy4-flash-FP8"), 9985)
+    speculative = sanity.serve_command(draft, Path("/models/Hy4-flash-FP8"), 9985)
+    for argv in (base, speculative):
+        assert argv[argv.index("--max-model-len") + 1] == "32768"
+        assert argv[argv.index("--tensor-parallel-size") + 1] == "8"
+        assert argv[argv.index("--dtype") + 1] == "bfloat16"
+        assert argv[argv.index("--kv-cache-dtype") + 1] == "auto"
+        assert argv[argv.index("--moe-backend") + 1] == "ppu_deep_gemm"
+        assert "--quantization" not in argv
+        assert "--enable-expert-parallel" not in argv
+        assert json.loads(argv[argv.index("--engram-config") + 1]) == {
+            "cpu_offload": False
+        }
+        assert json.loads(argv[argv.index("--limit-mm-per-prompt") + 1]) == {
+            "image": 2,
+            "video": 0,
+        }
+    assert "--speculative-config" not in base
+    assert json.loads(speculative[speculative.index("--speculative-config") + 1]) == {
+        "method": "dfly",
+        "num_speculative_tokens": 5,
+    }
 
 
 def test_810e_v41_uses_1017_int8_checkpoint():
