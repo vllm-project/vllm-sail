@@ -1264,6 +1264,7 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
         "Name: vllm-sail\n"
         "Version: 0.0.0\n"
         "Provides-Extra: profiling\n"
+        "Requires-Dist: meteorjson>=3.13.0,<4\n"
         "Requires-Dist: transformers==5.19.0\n"
         'Requires-Dist: transformers>=5.18.0; python_version >= "3.10"\n'
         'Requires-Dist: transformers==5.20.0; python_version < "3.10"\n'
@@ -1333,6 +1334,10 @@ def test_runtime_lanes_check_wheel_dependencies_before_verifying_image_stack(
     expected = [[*pip, "--dry-run", "--no-index", *extra_args, *selected]]
     if not preinstalled:
         expected.append([*pip, *extra_args, *selected])
+    expected.append(["-", "meteorjson", ""])
+    expected.append([*pip, "--dry-run", "--no-index", "meteorjson<4,>=3.13.0"])
+    if not preinstalled:
+        expected.append([*pip, "meteorjson<4,>=3.13.0"])
     constraint = str(tmp_path / "image-constraints.txt")
     assert recorded[metadata_index + 1 : -1] == [
         [args, constraint] for args in expected
