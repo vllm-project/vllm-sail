@@ -34,6 +34,11 @@ on:
         required: false
         default: false
         type: boolean
+      capture_baseline:
+        description: "Collect private Light Perf measurements for one light_perf:<slug> on this workflow ref"
+        required: false
+        default: false
+        type: boolean
       notify:
         description: "Send Nightly summary notification on official branches (default: false; scheduled runs always notify)"
         required: false
@@ -139,6 +144,7 @@ jobs:
       full_run: ${{ steps.select.outputs.full_run }}
       run_reuse: ${{ steps.select.outputs.run_reuse }}
       light_perf_models: ${{ steps.select.outputs.light_perf_models }}
+      light_perf_keys: ${{ steps.select.outputs.light_perf_keys }}
       target_sha: ${{ steps.select.outputs.target_sha }}
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -151,11 +157,19 @@ jobs:
       - name: Validate dispatch inputs
         id: validate_inputs
         env:
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          MODELS: ${{ inputs.models }}
           TARGET_REF: ${{ inputs.target_ref }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
         run: |
+          if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+            if [[ "${GITHUB_EVENT_NAME:-}" != workflow_dispatch || -n "$TARGET_REF" || "$SKIP_WHEEL_BUILD" != false || ! "$MODELS" =~ ^light_perf:[a-z0-9][a-z0-9.-]*$ || "$MODELS" == light_perf:all ]]; then
+              echo "Capture requires one light_perf:<slug>, a blank target_ref and wheels built by this dispatch." >&2
+              exit 1
+            fi
+          fi
           if [[ -n "$TARGET_REF" ]]; then
             if [[ "$TARGET_REF" == -* || "$TARGET_REF" == *".."* || "$TARGET_REF" == refs/pull/* || ! "$TARGET_REF" =~ ^[A-Za-z0-9._/@-]+$ ]]; then
               echo "Invalid target_ref input." >&2
@@ -350,7 +364,12 @@ jobs:
                   matrix = select.build_recipe_matrix(models, "light_perf", hardware="zhenwu_m890")
               except ValueError as error:
                   sys.exit(f"Light perf policy is unavailable for the selected target_ref: {error}")
-              return ",".join(entry["key"] for entry in matrix["include"])
+              entries = matrix["include"]
+              # The reusable workflow selects policies. Reports identify jobs,
+              # which can include several presets for the same policy.
+              with output.open("a", encoding="utf-8") as handle:
+                  handle.write("light_perf_keys=" + ",".join(e["key"] for e in entries) + "\n")
+              return ",".join(dict.fromkeys(Path(e["policy_path"]).stem for e in entries))
 
           if requested == "upstream_reuse":
               if skip_wheel_build or os.environ.get("IMAGE_OVERRIDE"):
@@ -602,6 +621,7 @@ jobs:
       build_run_id: ${{ github.run_id }}
       models: ${{ needs.select.outputs.light_perf_models }}
       light_perf: true
+      capture_baseline: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_baseline == true }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
@@ -717,7 +737,7 @@ jobs:
           NOTIFY_IMAGE_RESULT: ${{ needs.resolve-image.result }}
           NOTIFY_REUSE_RESULT: ${{ needs.select.outputs.run_reuse == 'true' && needs.upstream-reuse.result || '' }}
           NOTIFY_RECIPE_RESULT: ${{ needs.recipe-model-sanity.result }}
-          NOTIFY_LIGHT_PERF_MODELS: ${{ needs.select.outputs.light_perf_models }}
+          NOTIFY_LIGHT_PERF_MODELS: ${{ needs.select.outputs.light_perf_keys }}
           NOTIFY_RECIPE_MATRIX: ${{ needs.select.outputs.recipe_matrix }}
           NOTIFY_RECIPE_810E_MATRIX: ${{ needs.select.outputs.recipe_810e_matrix }}
           PPU_CI_NOTIFY_TARGETS_JSON: ${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}

@@ -2871,6 +2871,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         "image_tag",
         "image_digest",
         "skip_wheel_build",
+        "capture_baseline",
         "notify",
     }
     for name, spec in inputs.items():

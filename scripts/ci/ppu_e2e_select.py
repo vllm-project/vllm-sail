@@ -10,6 +10,7 @@ implementation changes also select derived policies running DP with EP enabled.
 Explicit slugs select those policies; ``--include-all`` disables PR pruning.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -308,44 +309,57 @@ def _recipe_entries(
         ppu_recipe.validate_serving_recipe_structure(
             rec_doc, context=str(rec_path), validate_expansions=False
         )
-        resolved = ppu_recipe._resolve_recipe_from_doc(
-            rec_doc,
-            recipe_label=str(rec_path),
-            policy=pol_doc,
-            policy_label=str(pol_path),
-            tier=tier,
+        presets = (
+            pol_doc["tiers"][tier].get("presets", [None])
+            if tier == "light_perf"
+            else [None]
         )
-        eff_max_devices = (
-            max_devices
-            if max_devices is not None
-            else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
-        )
-        incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
-            resolved, hardware=hardware, max_devices=eff_max_devices
-        )
-        if incompat_reason is not None:
-            if requested:
-                raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
-            continue
-        yield (
-            {
-                "key": slug,
-                "policy_path": pol_path.relative_to(active_root).as_posix(),
-                "recipe_path": rec_path.relative_to(active_root).as_posix(),
-                "variant": resolved["variant"],
-                "hardware": resolved["hardware"],
-                "model_id": resolved["hf_model_id"],
-                "golden_model_key": resolved["golden_model_key"],
-                "ppu_count": int(resolved["ppu_count"]),
-                "config_digest": resolved["config_digest"],
-                **(
-                    {"preset": resolved["preset"]}
-                    if resolved["preset"] is not None
-                    else {}
-                ),
-            },
-            resolved,
-        )
+        for preset in presets:
+            resolved = ppu_recipe._resolve_recipe_from_doc(
+                rec_doc,
+                recipe_label=str(rec_path),
+                policy=pol_doc,
+                policy_label=str(pol_path),
+                tier=tier,
+                preset=preset,
+            )
+            eff_max_devices = (
+                max_devices
+                if max_devices is not None
+                else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
+            )
+            incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
+                resolved, hardware=hardware, max_devices=eff_max_devices
+            )
+            if incompat_reason is not None:
+                if requested:
+                    raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
+                continue
+            key = slug
+            if (
+                tier == "light_perf"
+                and resolved["preset"] in ppu_recipe.LIGHT_PERF_PRESETS
+            ):
+                key += "-" + resolved["preset"].lower().replace("_", "-")
+            yield (
+                {
+                    "key": key,
+                    "policy_path": pol_path.relative_to(active_root).as_posix(),
+                    "recipe_path": rec_path.relative_to(active_root).as_posix(),
+                    "variant": resolved["variant"],
+                    "hardware": resolved["hardware"],
+                    "model_id": resolved["hf_model_id"],
+                    "golden_model_key": resolved["golden_model_key"],
+                    "ppu_count": int(resolved["ppu_count"]),
+                    "config_digest": resolved["config_digest"],
+                    **(
+                        {"preset": resolved["preset"]}
+                        if resolved["preset"] is not None
+                        else {}
+                    ),
+                },
+                resolved,
+            )
 
 
 def _normalize_repo_path(raw: str) -> str:
@@ -461,6 +475,64 @@ def is_asset_only_changed_files(changed_files) -> bool:
     return asset_only
 
 
+def select_capture_cases(resolved: dict, case_names: list) -> dict:
+    """Restrict a resolved forward command to an ordered subset of its cases."""
+    import ppu_recipe
+
+    cases = ppu_recipe.light_perf_cases(resolved)
+    selected = set(case_names)
+    if not selected or case_names != [name for name in cases if name in selected]:
+        raise ValueError("Expected a nonempty ordered subset of the preset cases")
+    if len(case_names) == len(cases):
+        return resolved
+    values = {cases[name] for name in selected}
+    argv = resolved["argv"]
+    filtered = [
+        entry
+        for entry in ppu_recipe._parse_flag_entries(argv[3:])
+        if entry[0] != "--case" or entry[1] in values
+    ]
+    digest = hashlib.sha256(
+        json.dumps([resolved["config_digest"], case_names]).encode()
+    ).hexdigest()
+    return {
+        **resolved,
+        "argv": argv[:3] + ppu_recipe._render_entries(filtered),
+        "config_digest": digest,
+    }
+
+
+def _capture_entries(runnable):
+    """Run base shapes first, then isolate long contexts by increasing batch."""
+    import ppu_recipe
+
+    jobs = []
+    for entry, resolved in runnable:
+        if resolved["preset"] not in ppu_recipe.LIGHT_PERF_PRESETS:
+            raise ValueError("Baseline capture requires scenario presets")
+        base = []
+        groups = []
+        for name, case in ppu_recipe.light_perf_cases(resolved).items():
+            if ppu_recipe.light_perf_max_prefix(case) < 128 * 1024:
+                base.append(name)
+            else:
+                # Each long shape gets its own process. Forward writes JSON only
+                # after the final case, so a later OOM would lose earlier samples.
+                batch = max(n for n, *_ in ppu_recipe._light_perf_requests(case))
+                groups.append((batch, [name], f"long-{len(groups) + 1}"))
+        if base:
+            groups.append((0, base, "base"))
+        for priority, names, suffix in groups:
+            job = {
+                **entry,
+                "key": f"{entry['key']}-{suffix}",
+                "capture_cases": ",".join(names),
+                "config_digest": select_capture_cases(resolved, names)["config_digest"],
+            }
+            jobs.append((priority, job))
+    return [job for _, job in sorted(jobs, key=lambda item: item[0])]
+
+
 def build_recipe_matrix(
     models: str,
     tier: str = "fast_sanity",
@@ -470,6 +542,7 @@ def build_recipe_matrix(
     changed_files=None,
     include_all: bool = False,
     pr_default: bool = False,
+    capture_baseline: bool = False,
     repo_root=None,
 ) -> dict:
     """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
@@ -488,6 +561,12 @@ def build_recipe_matrix(
             repo_root=active_root,
         )
     )
+    if capture_baseline:
+        if tier != "light_perf" or not models.strip() or "," in models:
+            raise ValueError("Baseline capture requires one light_perf policy")
+        return {"include": _capture_entries(runnable)}
+    if tier == "light_perf" and len({e["key"] for e, _ in runnable}) != len(runnable):
+        raise ValueError("Duplicate light_perf job key")
     prune_for_pr = pr_default or changed_files is not None
     if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
         return {"include": [entry for entry, _ in runnable]}
@@ -531,6 +610,7 @@ def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
         pr_default = False
+        capture_baseline = False
         hardware = "zhenwu_m890"
         changed_files = None
         repo_root = None
@@ -540,6 +620,9 @@ def main(argv: list) -> int:
             token = argv[idx]
             if token == "--include-all":
                 include_all = True
+                idx += 1
+            elif token == "--capture-baseline":
+                capture_baseline = True
                 idx += 1
             elif token == "--pr-default":
                 pr_default = True
@@ -583,6 +666,7 @@ def main(argv: list) -> int:
             changed_files=changed_files,
             include_all=include_all,
             pr_default=pr_default,
+            capture_baseline=capture_baseline,
             repo_root=repo_root,
         )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")

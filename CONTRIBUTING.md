@@ -253,16 +253,25 @@ enabling the default-branch cron fan-out.
 In the **PPU accuracy nightly** Action, set `models` to
 `light_perf:<policy-slug>` and build wheels from the selected ref. Use
 `light_perf:deepseek-v4.1-flash` to run the DeepSeek-V4.1-Flash TP8 prefill
-cases on eight M890 devices. Future decode
-coverage belongs to DP+EP recipes using the `deepep_low_latency` backend.
+cases on eight M890 devices. The same selector accepts policies with multiple
+[Light Perf presets](tests/ppu/AUTHORING.md#light-perf).
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
 checked-in baseline. The default-branch cron runs every eligible M890 policy
 with a `light_perf` tier when `PPU_RECIPE_PUBLIC_ENABLED=true`, through
 `SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`. Each selected
-policy runs every `--case` in its benchmark preset. Record the median for each
-case in the policy's baseline under `tests/e2e/perf/baselines/890p/`.
+policy runs every `--case` in each selected preset. Record each case median
+in the corresponding preset baseline under `tests/e2e/perf/baselines/890p/`.
+
+For initial measurements of scenario presets, manually dispatch the same
+Nightly workflow on the development branch with `capture_baseline=true`.
+Choose a single `light_perf:<policy-slug>`, leave `target_ref` blank and build
+wheels in that run. CI groups the shorter cases by preset, then runs each
+case with at least 128K history separately. A successful capture requires
+private retention and reports `captured`. Review `results/measurement.json`
+and `results/forward.json` before committing any medians. Rerun the complete
+presets with capture disabled to verify the regression gate.
 
 To see the complete M890 benchmark command before running it, resolve the
 policy's `prefill_light_perf` preset from the repository root.

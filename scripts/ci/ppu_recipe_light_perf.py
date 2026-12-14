@@ -142,7 +142,7 @@ def _check_benchmark_oom(log):
         if match := RANK_OOM.match(line):
             rank = match[1].decode("ascii")
             raise BenchmarkOutOfMemory(
-                f"Light perf rank {rank} ran out of device memory (see prefill.log)"
+                f"Light perf rank {rank} ran out of device memory (see {Path(log.name).name})"
             )
         remaining -= len(line)
 
@@ -204,7 +204,13 @@ def positive(value):
 
 
 def read_measurements(
-    path, expected, rank_count, *, routing="zipf", sample_count=ITERS * SAMPLES
+    path,
+    expected,
+    rank_count,
+    *,
+    routing="zipf",
+    sample_count=ITERS * SAMPLES,
+    expected_tokens=None,
 ):
     from _baseline_store import compute_cv
 
@@ -222,6 +228,15 @@ def read_measurements(
             raise ValueError("Invalid benchmark median or rank count")
         for rank in ranks:
             latency = rank["latency_us"]
+            if expected_tokens is not None and (
+                rank.get("timing_scope") != "target_only"
+                or type(rank.get("num_tokens")) is not int
+                or rank.get("num_tokens") != expected_tokens[name]
+                or latency["samples_us"] != ranks[0]["latency_us"]["samples_us"]
+            ):
+                raise ValueError(
+                    f"Unexpected timing scope, tokens or rank samples for {name}"
+                )
             if (
                 rank["finite"] is not True
                 or rank["routing"] != routing
@@ -310,8 +325,9 @@ def baseline_chip(resolved, devices):
 
 
 def verify_checkpoint_precision(resolved, checkpoint):
+    """Check the V4.1 export and return its SWA prefix replay window."""
     if resolved["model_id"] != "deepseek-ai/DeepSeek-V4.1-Flash":
-        return
+        return 0
     from vllm_sail.models.deepseek_v41.config import is_w8a8_int8_export
 
     config = json.loads((checkpoint / "config.json").read_text())
@@ -334,19 +350,46 @@ def verify_checkpoint_precision(resolved, checkpoint):
         raise ValueError(
             f"Expected a DeepSeek V4.1 {precision} checkpoint for {resolved['hardware']}"
         )
+    return config.get("sliding_window", text_config.get("sliding_window"))
+
+
+def scheduled_tokens(case, replay_window):
+    """Match bench forward's prefix replay accounting, per DP rank."""
+    total = 0
+    for req in case.requests:
+        total += req.query_len
+        if req.prefix_hit:
+            if type(replay_window) is not int or replay_window < 0:
+                raise ValueError("Expected a checkpoint SWA window for prefix hits")
+            total += min(req.prefix_len, replay_window)
+    return total
+
+
+def _resolve_benchmark(args, **kwargs):
+    from ppu_recipe import resolve_recipe
+
+    resolved = resolve_recipe(
+        args.recipe,
+        policy_path=args.policy,
+        tier="light_perf",
+        preset=getattr(args, "preset", None),
+        **kwargs,
+    )
+    cases = getattr(args, "capture_cases", None)
+    if cases is None:
+        return resolved
+    if not args.capture_baseline:
+        raise ValueError("--capture-cases requires --capture-baseline")
+    from ppu_e2e_select import select_capture_cases
+
+    return select_capture_cases(resolved, cases.split(","))
 
 
 def resolve_benchmark_checkpoint(args, resolved):
     from huggingface_hub import snapshot_download
-    from ppu_recipe import resolve_recipe
 
     if args.assets_map is not None:
-        benchmark = resolve_recipe(
-            args.recipe,
-            policy_path=args.policy,
-            tier="light_perf",
-            assets_map_path=args.assets_map,
-        )
+        benchmark = _resolve_benchmark(args, assets_map_path=args.assets_map)
         checkpoint = Path(benchmark["resolved_model"])
         if not checkpoint.is_absolute():
             raise ValueError(
@@ -368,9 +411,7 @@ def resolve_benchmark_checkpoint(args, resolved):
             raise ValueError("Local checkpoint paths require explicit baseline capture")
         checkpoint = args.local_checkpoint
         info = {"checkpoint_source": "local_export", "checkpoint_revision": None}
-    benchmark = resolve_recipe(
-        args.recipe, policy_path=args.policy, tier="light_perf", model_dir=checkpoint
-    )
+    benchmark = _resolve_benchmark(args, model_dir=checkpoint)
     return benchmark, checkpoint, info
 
 
@@ -379,10 +420,10 @@ def run(args):
 
     import torch
     from ppu_recipe import (
+        LIGHT_PERF_PRESETS,
         _build_vllm_forward_parser,
         _load_yaml,
         redact_and_verify_public_payload,
-        resolve_recipe,
     )
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
@@ -390,7 +431,7 @@ def run(args):
     output = args.results_dir
     output.mkdir(parents=True, exist_ok=True)
     policy = _load_yaml(args.policy)
-    resolved = resolve_recipe(args.recipe, policy_path=args.policy, tier="light_perf")
+    resolved = _resolve_benchmark(args)
     groups = policy["tiers"]["light_perf"].get("groups")
     count = resolved["ppu_count"]
     if not current_platform.is_ppu():
@@ -399,7 +440,11 @@ def run(args):
         torch.cuda.get_device_name(rank) for rank in range(torch.cuda.device_count())
     ]
     chip = baseline_chip(resolved, devices)
-    baseline_name = f"{args.policy.stem}-light-perf.json"
+    preset = resolved["preset"]
+    scenario = preset in LIGHT_PERF_PRESETS
+    key = preset if scenario else "prefill"
+    suffix = "-" + preset.lower().replace("_", "-") if scenario else ""
+    baseline_name = f"{args.policy.stem}{suffix}-light-perf.json"
     baseline = None
     if not args.capture_baseline:
         path = ROOT / "tests/e2e/perf/baselines" / chip / baseline_name
@@ -407,7 +452,7 @@ def run(args):
     benchmark, checkpoint, checkpoint_info = resolve_benchmark_checkpoint(
         args, resolved
     )
-    verify_checkpoint_precision(resolved, checkpoint)
+    replay_window = verify_checkpoint_precision(resolved, checkpoint)
     # The mounted export and the CI cache can use different directory layouts.
     checkpoint_files = (
         "config.json",
@@ -430,7 +475,7 @@ def run(args):
         sample_count = forward_args.iters * forward_args.samples
         result_path = output / forward_args.output_json
         cwd = output
-        command_config = {"benchmark_args": {"prefill": resolved["argv"][1:]}}
+        command_config = {"benchmark_args": {key: resolved["argv"][1:]}}
     else:
         options = forward_parser._option_string_actions
         # Legacy groups support wheels that predate Zipf routing and timed sampling.
@@ -476,15 +521,20 @@ def run(args):
     }
     write_json(
         output / "commands.json",
-        {"argv": {"prefill": argv}, "env": benchmark["server_env"]},
+        {"argv": {key: argv}, "env": benchmark["server_env"]},
     )
     env = {**os.environ, **benchmark["server_env"]}
     expected = {}
+    tokens = {}
     for raw in cases:
         case = parse_case(raw)
         expected[case.name] = [asdict(req) for req in case.requests]
+        if scenario:
+            tokens[case.name] = scheduled_tokens(case, replay_window)
+            if tokens[case.name] > int(forward_args.max_num_batched_tokens):
+                raise ValueError(f"{case.name} exceeds the token budget with replay")
     try:
-        with (output / "prefill.log").open("w") as log:
+        with result_path.with_suffix(".log").open("w") as log:
             run_benchmark(argv, env, log, cwd=cwd)
     except BenchmarkOutOfMemory as error:
         print(error, file=sys.stderr)
@@ -508,13 +558,22 @@ def run(args):
         )
         return 1
     current["metrics"] = read_measurements(
-        result_path, expected, count, routing=routing, sample_count=sample_count
+        result_path,
+        expected,
+        count,
+        routing=routing,
+        sample_count=sample_count,
+        **({"expected_tokens": tokens} if scenario else {}),
     )
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)
 
     if baseline is not None:
         summary = assess(current, baseline)
+    elif getattr(args, "capture_cases", None) is not None:
+        # K8s transports fixed, allowlisted paths only. Local capture below
+        # additionally writes a file ready to promote into baselines/.
+        summary = capture_summary(current["metrics"], args.capture_cases)
     else:
         if any(metric["cv"] > MAX_CV for metric in current["metrics"].values()):
             raise ValueError("Cannot capture unstable light perf measurements")
@@ -530,7 +589,40 @@ def run(args):
         write_json(output / baseline_name, captured)
         summary = {"status": "pass", "failure_reason": "not_applicable", "cases": []}
     write_json(output / "summary.json", summary)
-    return 0 if summary["status"] == "pass" else 1
+    return 0 if summary["status"] in {"pass", "captured"} else 1
+
+
+def capture_summary(metrics, capture_cases):
+    """Project validated metrics onto the exact cases selected for this job."""
+    names = capture_cases.split(",")
+    if (
+        not isinstance(metrics, dict)
+        or len(names) != len(metrics)
+        or set(names) != metrics.keys()
+        or not all(CASE_NAME.fullmatch(name) for name in names)
+    ):
+        raise ValueError("Unexpected light perf capture cases")
+    rows = []
+    for name in names:
+        metric = metrics[name]
+        cv = metric["cv"]
+        if (
+            not positive(metric["median_us"])
+            or type(cv) not in (int, float)
+            or not 0 <= cv <= MAX_CV
+        ):
+            raise ValueError(
+                "Cannot capture invalid or unstable light perf measurements"
+            )
+        rows.append({"case": name, "median_us": metric["median_us"]})
+    return {"status": "captured", "failure_reason": "not_applicable", "cases": rows}
+
+
+def _read_private_json(path, limit):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        raise ValueError("Expected bounded regular light perf result")
+    return json.loads(path.read_text())
 
 
 def publish():
@@ -543,16 +635,13 @@ def publish():
     public = Path(os.environ["PUBLIC_DIR"])
     status = "fail"
     reason = failure_reason(artifacts, "light_perf")
+    capture = os.environ.get("PPU_LIGHT_PERF_CAPTURE_BASELINE") == "true"
     rows = []
     config_mismatch = []
     try:
-        path = private / "summary.json"
         if not stat.S_ISDIR(private.lstat().st_mode):
             raise ValueError("Expected regular result directory")
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 64 * 1024:
-            raise ValueError("Expected bounded regular summary")
-        report = json.loads(path.read_text())
+        report = _read_private_json(private / "summary.json", 64 * 1024)
         if report["status"] == "fail" and report["failure_reason"] in {
             # Older target refs can fail this check before measuring.
             "light_perf_config_mismatch",
@@ -570,6 +659,24 @@ def publish():
         cases = report["cases"]
         if not isinstance(cases, list):
             raise ValueError("Expected a list of light perf results")
+        if capture or report["status"] == "captured":
+            if not capture or report["status"] != "captured":
+                raise ValueError("Mismatched light perf capture mode")
+            measurement = _read_private_json(
+                private / "measurement.json", 24 * 1024 * 1024
+            )
+            expected = capture_summary(
+                measurement["metrics"], os.environ["PPU_LIGHT_PERF_CAPTURE_CASES"]
+            )
+            if (
+                report == expected
+                and os.environ["RECIPE_OUTCOME"] == "success"
+                and os.environ["RETENTION_OUTCOME"] == "success"
+            ):
+                status = "captured"
+                reason = "not_applicable"
+                rows = expected["cases"]
+            cases = []
         for row in cases:
             if (
                 CASE_NAME.fullmatch(row["case"])
@@ -611,15 +718,23 @@ def publish():
         summary["config_mismatch"] = config_mismatch
     write_json(public / "summary.json", summary)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
+        title = "Baseline Capture" if capture else "Regression"
         stream.write(
-            f"### Lightweight Performance Regression\n\nResult: **{status}** ({reason})\n\n"
-            "A case fails when its median latency is more than 5% above baseline.\n\n"
+            f"### Lightweight Performance {title}\n\nResult: **{status}** ({reason})\n\n"
         )
+        if not capture:
+            stream.write(
+                "A case fails when its median latency is more than 5% above baseline.\n\n"
+            )
         if config_mismatch:
             stream.write(
                 f"Baseline configuration differs in {', '.join(config_mismatch)}.\n\n"
             )
-        if rows:
+        if capture and rows:
+            stream.write("| Case | Captured median (µs) |\n| --- | ---: |\n")
+            for row in rows:
+                stream.write(f"| {row['case']} | {row['median_us']} |\n")
+        elif rows:
             stream.write(
                 "| Case | Current (µs) | Baseline (µs) | Change | Result |\n"
                 "| --- | ---: | ---: | ---: | --- |\n"
@@ -640,7 +755,9 @@ def main():
     run_parser = sub.add_parser("run")
     for name in ("recipe", "policy", "results-dir", "image-stack"):
         run_parser.add_argument(f"--{name}", type=Path, required=True)
+    run_parser.add_argument("--preset")
     run_parser.add_argument("--capture-baseline", action="store_true")
+    run_parser.add_argument("--capture-cases", help="Comma-separated CI capture cases")
     checkpoints = run_parser.add_mutually_exclusive_group()
     checkpoints.add_argument("--local-checkpoint", type=Path)
     checkpoints.add_argument("--assets-map", type=Path)

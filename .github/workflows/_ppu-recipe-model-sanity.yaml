@@ -57,6 +57,10 @@ on:
         description: Run the lightweight performance regression tier
         type: boolean
         default: false
+      capture_baseline:
+        description: Isolate long Light Perf cases and retain measurements for review
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -139,6 +143,9 @@ jobs:
           MODELS: ${{ inputs.models }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           PR_MODE: ${{ inputs.pr_mode }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
+          WHEEL_SHA: ${{ inputs.wheel_source_sha }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           SELECTED_MATRIX: ${{ inputs.selected_matrix }}
           IMAGE_TAG: ${{ inputs.image_tag }}
@@ -147,6 +154,12 @@ jobs:
         run: |
           case "${HARDWARE:-zhenwu_m890}" in zhenwu_m890|zhenwu_810e) ;; *) exit 2 ;; esac
           test "$PR_MODE" != true
+          if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$TIER" = light_perf
+            test "$SOURCE_SHA" = "$GITHUB_SHA"
+            test "$WHEEL_SHA" = "$GITHUB_SHA"
+          fi
           if [[ "$TIER" == light_perf ]]; then
             test "${HARDWARE:-zhenwu_m890}" = zhenwu_m890
             test "${SKIP_WHEEL_BUILD:-false}" = false
@@ -194,6 +207,9 @@ jobs:
           PY
           else
             args=()
+            if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+              args+=(--capture-baseline)
+            fi
             if [[ "${HARDWARE:-zhenwu_m890}" != zhenwu_m890 ]]; then
               args+=(--hardware "$HARDWARE")
             fi
@@ -425,6 +441,8 @@ jobs:
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           VARIANT: ${{ matrix.model.variant || '' }}
           PRESET: ${{ matrix.model.preset || '' }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
           PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
@@ -458,6 +476,7 @@ jobs:
           WORKER_OUTCOME: ${{ steps.recipe.outcome }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           ARTIFACT_MODE: recipe-sanity
         run: |
           python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"
@@ -728,7 +747,9 @@ jobs:
         if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && inputs.light_perf
         env:
           RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
-          RETENTION_OUTCOME: ${{ steps.retain.outcome }}
+          RETENTION_OUTCOME: ${{ inputs.capture_baseline && steps.retain.outputs.retention != 'retained' && 'failure' || steps.retain.outcome }}
+          PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
+          PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
@@ -750,7 +771,7 @@ jobs:
         run: exit 1
 
       - name: Enforce light perf verdict
-        if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != 'pass'
+        if: always() && steps.publish-light-perf.outcome == 'success' && steps.publish-light-perf.outputs.status != (inputs.capture_baseline && 'captured' || 'pass')
         run: exit 1
 
       - name: Clean up isolated checkout directories
