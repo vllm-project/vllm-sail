@@ -274,7 +274,7 @@ def test_hy4_indexpool_fp8_paged_logits_group_select(runtime, heads):
     tail = upper[:, None] * ratio + torch.arange(ratio)
     tail = torch.where(active[:, None] & (tail <= logical[:, None]), tail, -1)
     candidates = torch.cat([history.flatten(1), tail], -1).int()
-    expected = candidates.gather(1, (candidates < 0).int().argsort(-1, stable=True))
+    expected = candidates.gather(1, (candidates < 0).int().argsort(dim=-1, stable=True))
     # Poison unspecified tails to expose selection outside the valid prefix.
     logits.masked_fill_((columns[None] >= upper[:, None]).cuda(), 1e6)
     out = torch.empty(rows, (budget + 1) * ratio, dtype=torch.int32, device="cuda")
