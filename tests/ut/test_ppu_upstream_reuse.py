@@ -380,6 +380,13 @@ def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
     assert "exceeded" in Path("summary.json").read_text()
 
 
+def test_checked_in_inventories_parse_on_bare_cpu():
+    modules = reuse.load_modules(reuse.ROOT, None)
+    selected, removed = reuse.selection(modules, "pr", ["vllm_sail/platform.py"])
+    assert selected and not removed
+    assert all(modules[name][0] for name in selected)
+
+
 def test_distributed_gather_includes_remote_xml_counts_and_logs(tmp_path):
     class Store(dict):
         set = dict.__setitem__
