@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from torch import nn
+from collections.abc import Iterable
+
+from torch import Tensor, nn
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.models.inkling2.nvidia.loop import (
@@ -36,6 +39,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 
 from vllm_sail.models.inkling2.attention import PPUInkling2Attention
+from vllm_sail.models.inkling2.contracts import is_draft_weight, main_checkpoint_weights
 from vllm_sail.models.inkling2.moe import PPUInkling2MoE
 from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
 
@@ -145,7 +149,9 @@ class PPUInkling2LoopModel(Inkling2LoopModel, PPUInkling2Model):
     dummy_inputs=Inkling2DummyInputsBuilder,
 )
 class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
-    allow_patterns_overrides = ["model*.safetensors"]
+    # Let DefaultModelLoader resolve and validate the index before skipping
+    # shards containing only DSpark tensors.
+    is_unused_checkpoint_weight = staticmethod(is_draft_weight)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
@@ -189,6 +195,29 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
             org_vocab_size=text_config.vocab_size,
             soft_cap=text_config.final_logit_softcapping,
         )
+
+    def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
+        loaded = super().load_weights(main_checkpoint_weights(weights))
+        # Direct updates may arrive in chunks. vLLM checks the combined set
+        # at finish, when the post-load hook also sees all QKVR shards.
+        if not direct_reload_active(self):
+            missing = set(dict(self.named_parameters())) - loaded
+            self._check_qkvr_shards()
+            if missing:
+                raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
+        return loaded
+
+    def _check_qkvr_shards(self) -> None:
+        missing = [
+            f"model.layers.{i}.attn.qkvr.{shard}"
+            for i, layer in enumerate(self.model.layers)
+            for shard in layer.attn.qkvr.pop_missing_shards()
+        ]
+        if missing:
+            raise ValueError(f"Missing checkpoint tensors: {missing}")
+
+    def process_weights_after_loading(self) -> None:
+        self._check_qkvr_shards()
 
 
 @MULTIMODAL_REGISTRY.register_processor(

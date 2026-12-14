@@ -401,6 +401,10 @@ def test_loaded_native_norms_against_exact_binary_reference(synthetic_model):
 def test_loader_selects_main_shards_without_separate_mtp(
     inkling2_runtime, tmp_path, looped
 ):
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
     from vllm.config import LoadConfig
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
@@ -414,30 +418,29 @@ def test_loader_selects_main_shards_without_separate_mtp(
         if looped
         else PPUInkling2ForConditionalGeneration
     )
-    main = {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
-    names = main | {"mtp.safetensors"}
-    for name in names:
-        (tmp_path / name).write_bytes(b"not loaded as tensors")
-    index = "model.safetensors.index.json"
-    (tmp_path / index).write_text(
-        json.dumps(
-            {
-                "weight_map": {
-                    f"tensor_{i}": name for i, name in enumerate(sorted(names))
-                }
-            }
-        ),
+    target = "model.llm.embed.weight"
+    shard = "model-00001-of-00001.safetensors"
+    draft = "layers.0.self_attn.q_proj.weight"
+    for name, key, value in (
+        (shard, target, 1),
+        ("mtp.safetensors", draft, 2),
+        ("model.safetensors", target, 3),  # stale, not in the index
+    ):
+        save_file({key: torch.tensor([value], device="cpu")}, tmp_path / name)
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(
+        json.dumps({"weight_map": {target: shard, draft: "mtp.safetensors"}}),
         encoding="utf-8",
     )
     loader = DefaultModelLoader(LoadConfig(load_format="safetensors"))
-    assert model.allow_patterns_overrides == ["model*.safetensors"]
-    folder, files, safetensors, index_file = loader._prepare_weights(
-        str(tmp_path), None, None, True, model.allow_patterns_overrides
-    )
-    assert folder == str(tmp_path) and safetensors and index_file == index
-    assert set(files) == {str(tmp_path / name) for name in main}
-    _, unfiltered, _, _ = loader._prepare_weights(str(tmp_path), None, None, True, None)
-    assert set(unfiltered) == {str(tmp_path / name) for name in names}
+    config = SimpleNamespace(model=str(tmp_path), revision=None)
+    weights = list(loader.get_all_weights(config, model))
+    assert len(weights) == 1 and weights[0][0] == target
+    assert weights[0][1].item() == 1
+
+    (tmp_path / shard).unlink()
+    with pytest.raises(FileNotFoundError, match=shard):
+        list(loader.get_all_weights(config, model))
 
 
 def test_full_48_visit_mapping_without_allocating_weights(inkling2_runtime):

@@ -4,6 +4,7 @@ import pytest
 
 from vllm_sail.models.inkling2.contracts import (
     QKVR_PROJECTIONS,
+    main_checkpoint_weights,
     normalize_channelwise_layers,
     parse_mixed_quant_config,
     projection_is_quantized,
@@ -23,6 +24,33 @@ def test_moe_backend_selection(argument, expected):
 def test_unsupported_moe_backend_is_not_silently_overridden(argument):
     with pytest.raises(NotImplementedError, match=argument):
         resolve_moe_backend(argument)
+
+
+def test_mixed_checkpoint_keeps_target_and_ignores_only_draft_tensors():
+    target = [
+        "model.llm.embed.weight",
+        "model.visual.layers.0.weight",
+        "model.layers.0.attn.wq_du.weight",
+        "lm_head.weight",
+        "unexpected",
+    ]
+    draft = [
+        "layers.0.self_attn.q_proj.weight",
+        "norm.weight",
+        "markov_head.rnn_proj.bias",
+        "fuse_weight",
+        "mask_embed",
+    ]
+    weights = [(name, object()) for name in target + draft]
+    assert list(main_checkpoint_weights(weights)) == weights[: len(target)]
+
+
+def test_duplicate_target_tensor_rejected_before_second_write():
+    name = "model.llm.layers.0.mlp.experts.w2_weight"
+    weights = main_checkpoint_weights([(name, 1), (name, 2)])
+    assert next(weights) == (name, 1)
+    with pytest.raises(ValueError, match="Duplicate Inkling2 checkpoint tensor"):
+        next(weights)
 
 
 def test_mixed_metadata_keeps_dense_selection_explicit():

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import re
-from collections.abc import Mapping, Sequence
-from typing import Literal
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Literal, TypeVar
+
+_T = TypeVar("_T")
 
 QKVR_PROJECTIONS = (
     "wq_du",
@@ -17,6 +19,28 @@ _PROJECTION = re.compile(
     r"(qkvr|wo_ud|wq_du|wr_du|gate_attn|attn_sink_proj|wk_dv|wv_dv)"
 )
 _EXPERT = re.compile(r"(?:model\.)?layers\.[0-9]+\.mlp\.experts")
+
+
+def is_draft_weight(name: str) -> bool:
+    # DSpark stores the decoder's state_dict without the enclosing "model.".
+    # Target keys are rooted at model.llm, model.visual, model or lm_head.
+    return name in ("fuse_weight", "mask_embed") or name.startswith(
+        ("layers.", "norm.", "markov_head.")
+    )
+
+
+def main_checkpoint_weights(
+    weights: Iterable[tuple[str, _T]],
+) -> Iterator[tuple[str, _T]]:
+    """Also handle mixed shards and loaders without shard-level filtering."""
+    seen: set[str] = set()
+    for name, tensor in weights:
+        if is_draft_weight(name):
+            continue
+        if name in seen:
+            raise ValueError(f"Duplicate Inkling2 checkpoint tensor: {name}")
+        seen.add(name)
+        yield name, tensor
 
 
 def resolve_moe_backend(backend: str) -> Literal["w4a4", "w4a16"]:
