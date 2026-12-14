@@ -99,6 +99,7 @@ class PPUInkling2Experts(nn.Module):
         ):
             raise ValueError("Inkling2 W4A16 requires H % 64 == 0 and I % 128 == 0")
         self._loaded_parameters: set[str] = set()
+        self._runtime_scales_ready = False
         self.shapes = (
             (2 * self.intermediate_size, self.hidden_size),
             (self.hidden_size, self.intermediate_size),
@@ -162,8 +163,8 @@ class PPUInkling2Experts(nn.Module):
         start = self.ep_rank * self.num_experts
         _load_full(param, loaded.narrow(0, start, self.num_experts))
         self._loaded_parameters.add(name)
-        self.w13_runtime_scale = None
-        self.w2_runtime_scale = None
+        # A captured graph still holds the addresses of both scale buffers.
+        self._runtime_scales_ready = False
 
     def process_weights_after_loading(self) -> None:
         required = {
@@ -180,6 +181,7 @@ class PPUInkling2Experts(nn.Module):
         if self.weight_format == "fp8":
             self.w13_runtime_scale = self.w13_weight_scale.detach().contiguous()
             self.w2_runtime_scale = self.w2_weight_scale.detach().contiguous()
+            self._runtime_scales_ready = True
             return
         if self.backend == "w4a4":
             from deep_gemm import preprocess_mxfp4_scales
@@ -187,8 +189,16 @@ class PPUInkling2Experts(nn.Module):
             preprocess = preprocess_mxfp4_scales
         else:
             preprocess = preprocess_mxfp4_w4a16_scales
-        self.w13_runtime_scale = preprocess(self.w13_weight_scale)
-        self.w2_runtime_scale = preprocess(self.w2_weight_scale)
+        for name in ("w13", "w2"):
+            attr = f"{name}_runtime_scale"
+            prepared = preprocess(getattr(self, f"{name}_weight_scale"))
+            # Keep the registered nonpersistent buffer alive across reloads.
+            current = getattr(self, attr)
+            if current is None:
+                setattr(self, attr, prepared)
+            else:
+                current.copy_(prepared)
+        self._runtime_scales_ready = True
 
     def _grouped_gemm(
         self,
@@ -237,7 +247,7 @@ class PPUInkling2Experts(nn.Module):
         ids, gammas, src2dst = routing
         if x.shape[0] == 0:
             return x if reduce else (x, src2dst)
-        if self.w13_runtime_scale is None or self.w2_runtime_scale is None:
+        if not self._runtime_scales_ready:
             raise RuntimeError("Inkling2 requires process_weights_after_loading")
         valid = (ids >= 0) & (ids < self.num_experts) & (src2dst.view_as(ids) >= 0)
         safe_ids = torch.where(valid, ids, 0)

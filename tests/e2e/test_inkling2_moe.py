@@ -410,6 +410,49 @@ def test_grouped_gamma_permutation_and_real_tp_reduce(moe_module, moe_mode):
     )
 
 
+def test_mxfp4_graph_replay_sees_reloaded_scales(moe_module, moe_mode):
+    import torch
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    layer = _make_moe(moe_module)
+    _load_sparse_experts(layer)
+    experts = layer.experts
+    scales = (experts.w13_runtime_scale, experts.w2_runtime_scale)
+    x = torch.full((2, 256), 0.5, dtype=torch.bfloat16, device="cuda")
+    rows = torch.arange(16, dtype=torch.int32, device="cuda")
+    ids = (rows % experts.num_experts).view(2, 8)
+    gamma = torch.ones(16, dtype=torch.float32, device="cuda")
+
+    def run():
+        down, mapping = experts(x, (ids, gamma, rows), None, None, reduce=False)
+        return down.index_select(0, mapping.long())
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        before = run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = run()
+
+    for name in ("w13", "w2"):
+        param = getattr(experts, f"{name}_weight_scale")
+        shape = (experts.num_experts * experts.ep_size, *param.shape[1:])
+        param.weight_loader(
+            param, torch.full(shape, 128, dtype=param.dtype, device="cpu")
+        )
+    with pytest.raises(RuntimeError, match="process_weights_after_loading"):
+        run()
+    finalize_model_weights(layer)
+    assert experts.w13_runtime_scale.data_ptr() == scales[0].data_ptr()
+    assert experts.w2_runtime_scale.data_ptr() == scales[1].data_ptr()
+    expected = run()
+    assert not torch.equal(before, expected)
+    graph.replay()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+
 def test_grouped_gemm_reads_loaded_local_mxfp4_weights(moe_module, moe_mode):
     import torch
     from vllm.distributed import get_tensor_model_parallel_rank
@@ -435,7 +478,7 @@ def test_grouped_gemm_reads_loaded_local_mxfp4_weights(moe_module, moe_mode):
     )
     experts.w2_weight.weight_loader(experts.w2_weight, weight)
     experts.w2_weight_scale.weight_loader(experts.w2_weight_scale, scale)
-    assert experts.w13_runtime_scale is None and experts.w2_runtime_scale is None
+    assert not experts._runtime_scales_ready
     finalize_model_weights(layer)
     x = torch.full((2, 256), 0.5, dtype=torch.bfloat16, device="cuda")
     ids_cpu = torch.tensor(
