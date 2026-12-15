@@ -5,9 +5,11 @@ from collections import namedtuple
 from dataclasses import dataclass, replace
 
 import pytest
-import torch
 
 from tests.support.source import function
+
+torch = pytest.importorskip("torch")
+pytestmark = pytest.mark.requires_runtime
 
 PATCH = "vllm_sail/patch/enhancement/models/hy_v4_flash.py"
 
