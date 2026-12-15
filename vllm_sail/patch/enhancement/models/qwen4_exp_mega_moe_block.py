@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen4Exp MegaMoE on PPU through the native block added in vLLM #64315.
 
-vLLM 0.35 ships an upstream ``Qwen4ExpMegaMoeBlock``
-(``vllm/models/qwen4_exp/nvidia/mega_moe.py``, PR #64315): the decoder layer
-constructs it when ``kernel_config.moe_backend`` is in
+The upstream decoder layer constructs ``Qwen4ExpMegaMoeBlock`` from
+``vllm/models/qwen4_exp/nvidia/mega_moe.py`` when ``kernel_config.moe_backend`` is in
 ``NATIVE_MEGA_MOE_BACKENDS``. On CUDA that block is fine; on PPU it is not
 usable as-is:
 
@@ -15,7 +14,7 @@ usable as-is:
   MXFP8 / MXFP4 checkpoint formats through ModelOpt/Quark introspection and
   DeepGEMM requantization casts — none of which applies to the qwen4-max m21
   MXFP4 checkpoint (packed uint8 + 1x32 UE8M0, matching the SAIL experts bank
-  contract exactly, verified m890-57 2026-11-23);
+  contract exactly, verified on Zhenwu M890 2026-11-23);
 * it routes with the unfused ``fused_topk``; PPU DeepGEMM-for-sail #252
   provides the fused ``bf16_mega_gate`` softmax kernel (2.8x faster than the
   unfused gate GEMM + top-k even at T=1 on M890P).
@@ -38,7 +37,7 @@ of ``Qwen4ExpSparseMoeBlock``:
   the shared expert attached (their forward adds it).
 
 Subclassing ``Qwen4ExpSparseMoeBlock`` keeps the decoder layer's
-``assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)`` on the 0.35 HC-SP
+``assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)`` on the HC-SP
 epilogue path true, and MTP (``mtp.py`` builds the same decoder layers, so
 the draft model sees the patched symbol through ``model.py``'s import)
 uses the same block: the MegaMoE kernel treats tokens as opaque rows, so the
@@ -144,8 +143,7 @@ def _make_expert_load_weights(experts):
 class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
     """Qwen4Exp MoE whose routed experts run as one PPU MegaMoE launch.
 
-    Subclasses the upstream ``Qwen4ExpSparseMoeBlock`` (not the 0.35
-    ``Qwen4ExpMegaMoeBlock``) so the decoder layer's HC-SP epilogue
+    Subclasses the upstream ``Qwen4ExpSparseMoeBlock`` so the HC-SP epilogue's
     isinstance check keeps passing. Skips the parent ``__init__`` entirely:
     the mega path rebuilds only what it consumes.
     """
@@ -512,7 +510,7 @@ def install() -> None:
         _MEGA_MODULE,
         "Qwen4ExpMegaMoeBlock",
         reason=(
-            "The upstream 0.35 Qwen4ExpMegaMoeBlock (vLLM #64315) rejects "
+            "The upstream Qwen4ExpMegaMoeBlock (vLLM #64315) rejects "
             "TP>1, has no MoE-SP entry and negotiates CUDA checkpoint "
             "formats; the PPU subclass rides HC-SP, supports MoE-SP, "
             "builds the SAIL PPU experts bank directly (m21 MXFP4 ckpt) "

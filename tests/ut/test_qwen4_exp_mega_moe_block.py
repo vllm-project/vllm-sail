@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4Exp MegaMoE 0.35 (vLLM #64315 stack) integration contracts, no torch.
+"""Native Qwen4Exp MegaMoE block integration contracts without torch.
 
-The 0.35 patch replaces the upstream ``Qwen4ExpMegaMoeBlock`` symbol with a
+The patch replaces the upstream ``Qwen4ExpMegaMoeBlock`` symbol with a
 PPU subclass of ``Qwen4ExpSparseMoeBlock``. These tests load the real patch
 module against an explicit stub module tree, mirroring
-``test_qwen4_exp_mega_moe.py`` for the 0.34 class-attribute patch.
+``test_qwen4_exp_mega_moe.py`` for the expert implementation.
 """
 
 from types import SimpleNamespace
@@ -18,6 +18,7 @@ _FUSED_MOE = "vllm.model_executor.layers.fused_moe"
 _QWEN4_EXP = "vllm.models.qwen4_exp"
 _MEGA_MODULE = f"{_QWEN4_EXP}.nvidia.mega_moe"
 _MODEL_MODULE = f"{_QWEN4_EXP}.nvidia.model"
+_PATCH = "vllm_sail/patch/enhancement/models/qwen4_exp_mega_moe_block.py"
 
 
 class _SparseMoeBlock:
@@ -101,7 +102,7 @@ def mega_moe(modules):
     modules("vllm.utils", deep_gemm=deep_gemm_view)
     modules("vllm.logger", init_logger=Mock())
 
-    module = load_patch("vllm_sail/patch/enhancement/models/qwen4_exp_mega_moe_v035.py")
+    module = load_patch(_PATCH)
 
     config = SimpleNamespace(
         quant_config=None,

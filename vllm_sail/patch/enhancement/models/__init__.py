@@ -36,7 +36,8 @@ Modules, and why each is import-on-install like the rest of the framework:
   (``msa_for_sail``) kernels on PPU, with 890P fp8 / 810E bf16 defaults.
 * ``qwen3_moe`` — per-layer mix_layer quant overrides (+36).
 * ``qwen3_next`` — NVTX profiling scaffold (+19).
-* ``qwen4_exp_mega_moe_v035`` — replaces the native Qwen4Exp MegaMoE block
+* ``qwen4_exp_mega_moe`` — uses SAIL experts with the upstream checkpoint loader.
+* ``qwen4_exp_mega_moe_block`` — replaces the native Qwen4Exp MegaMoE block
   introduced by upstream #64315. The decoder, MTP and expert-loader contracts
   were checked in v0.35.0, SAIL's upstream pin ``974bded893`` and the v0.36.0
   branch point (v0.36.0rc0). Installation uses the upstream symbol,
@@ -93,7 +94,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen3_next,  # noqa: F401
     qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
-    qwen4_exp_mega_moe_v035,  # noqa: F401
+    qwen4_exp_mega_moe_block,  # noqa: F401
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
     step5_dsa_backend,  # noqa: F401
