@@ -380,6 +380,77 @@ def test_pr_budget_includes_wait_and_summary(mini, monkeypatch):
     assert "exceeded" in Path("summary.json").read_text()
 
 
+def test_retry_budget_tracks_executed_shards_not_summary(mini, monkeypatch):
+    generate(Path.cwd(), "a", [A], [ppu(B)])
+    for path in (A, B):
+        Path(path).write_text("def test_ok(): pass\n")
+    reuse.main(["plan", *mini])
+    args = [
+        "summarize",
+        "--results",
+        "data",
+        "--ready-epoch",
+        "100",
+        "--budget",
+        "1800",
+    ]
+
+    def shard(name, attempt, start, finished):
+        folder = Path("data", name)
+        if not folder.exists():
+            reuse.main(["run", *mini, "--shard", name, "--results", str(folder)])
+        report = folder / f"report-{name}.json"
+        info = reuse.read_json(report)
+        info.update(
+            planned=150,
+            dispatched=150,
+            runtime_started=start + 100,
+            started=start + 120,
+            finished=finished,
+        )
+        report.write_text(json.dumps(info))
+        (folder / "attempt.json").write_text(
+            json.dumps({"attempt": attempt, "budget_start": start})
+        )
+
+    def check(attempt, now, ok):
+        monkeypatch.setattr(reuse.time, "time", lambda: now)
+        cmd = [*args, "--run-attempt", str(attempt)]
+        if ok:
+            reuse.main(cmd)
+        else:
+            with pytest.raises(SystemExit, match="1"):
+                reuse.main(cmd)
+        return reuse.read_json(Path("summary.json"))
+
+    shard("cpu-0", 1, 100, 950)
+    shard("ppu-1", 1, 100, 1895)
+    assert check(1, 1900, True)["budget_elapsed_s"] == 1800
+    assert "exceeded" in check(1, 1905, False)["errors"][0]
+    # A retry of just the summary inherits the old deadline and both timings.
+    retry = check(2, 3730, False)
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 1795}
+    assert retry["budget_elapsed_s"] == 3630
+
+    # Only a rerun of a shard starts a new execution window.
+    shard("ppu-1", 2, 3700, 4000)
+    retry = check(2, 4060, True)
+    assert retry["elapsed_s"] == 3960
+    assert retry["budget_elapsed_s"] == 360
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 3900}
+    assert retry["resources"]["ppu-1"]["queue_s"] == 100
+    assert "exceeded" in check(3, 5501, False)["errors"][0]
+
+    # A newer execution cannot rescue a shard that exceeded its own budget.
+    shard("cpu-0", 1, 100, 1901)
+    assert "cpu-0" in check(2, 4060, False)["errors"][0]
+    shard("cpu-0", 1, 100, 950)
+    shard("ppu-1", 3, 3900, 4050)
+    assert "ppu-1" in check(2, 4060, False)["errors"][0]
+    Path("data/ppu-1/attempt.json").unlink()
+    assert "ppu-1" in check(2, 4060, False)["errors"][0]
+
+
 def test_checked_in_inventories_parse_on_bare_cpu():
     modules = reuse.load_modules(reuse.ROOT, None)
     selected, removed = reuse.selection(modules, "pr", ["vllm_sail/platform.py"])

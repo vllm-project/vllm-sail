@@ -338,12 +338,13 @@ jobs:
             if (!Number.isSafeInteger(start) || start < 0 || (pr && !start)) {
               throw new Error('Missing or invalid wheel readiness timestamp');
             }
-            if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1) {
+            if (pr && Number(process.env.GITHUB_RUN_ATTEMPT) > 1) {
               // A retry can inherit already successful build and plan jobs.
               const {data} = await github.rest.actions.getWorkflowRunAttempt({
                 ...context.repo, run_id: context.runId, attempt_number: Number(process.env.GITHUB_RUN_ATTEMPT)
               });
               start = Math.max(start, Math.floor(Date.parse(data.run_started_at) / 1000));
+              if (!Number.isSafeInteger(start)) throw new Error('Invalid retry start');
             }
             const deadline = pr ? start + 1800 : 0;
             core.setOutput('start', String(start));
@@ -399,6 +400,22 @@ jobs:
           (( left > 10 )) || { echo "::error::CPU reuse budget exhausted"; exit 1; }
           export REUSE_DEADLINE=$((REUSE_DEADLINE - 10))
           timeout --kill-after=10s "${left}s" bash "$launcher"
+
+      # Keep timing next to the reports in the same artifact. A failed-jobs
+      # retry can inherit the plan and any subset of successful shard jobs.
+      - &execution
+        name: Record the PR execution attempt
+        id: execution
+        if: >-
+          inputs.pr_mode && !cancelled() && steps.budget.outcome == 'success' &&
+          needs.plan.outputs.legacy != 'true'
+        env:
+          START: ${{ steps.budget.outputs.start }}
+          RESULTS: ${{ steps.runtime.outputs.artifacts }}/reuse
+        run: |
+          [[ -d "$RESULTS" && ! -L "$RESULTS" ]] || exit 1
+          set -C
+          printf '{"attempt":%s,"budget_start":%s}\n' "$GITHUB_RUN_ATTEMPT" "$START" > "$RESULTS/attempt.json"
 
       - name: Publish CPU diagnostics
         if: always() && steps.runtime.outcome == 'success'
@@ -793,6 +810,7 @@ jobs:
               shutil.rmtree(stage_path, ignore_errors=True)
           PY
 
+      - *execution
       - name: Upload upstream reuse diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -821,7 +839,6 @@ jobs:
     steps:
       - *workspace
       - *check-cache
-      - *budget
       - *checkout-planner
       - *verify-planner
       - *download-plan
@@ -838,11 +855,12 @@ jobs:
           PLAN: ${{ steps.runtime.outputs.wheels }}/plan.json
           RESULTS: ${{ steps.runtime.outputs.artifacts }}
           TRUSTED: ${{ steps.runtime.outputs.trusted }}
-          READY: ${{ steps.budget.outputs.start }}
+          READY: ${{ inputs.ready_epoch }}
           BUDGET: ${{ inputs.pr_mode && '1800' || '0' }}
         run: |
           python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" summarize \
-            --plan "$PLAN" --results "$RESULTS" --ready-epoch "$READY" \
+            --plan "$PLAN" --results "$RESULTS" --ready-epoch "${READY:-0}" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --budget "$BUDGET" --output "$RUNNER_TEMP/reuse-summary.json"
 
       - name: Upload upstream reuse summary

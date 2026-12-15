@@ -362,8 +362,9 @@ def verify_identity(plan, shard, root):
         raise ValueError(f"Runtime identity mismatch: {shard['id']}")
 
 
-def summarize(plan, results):
+def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
     errors = []
+    attempt_starts = {1: ready_epoch}
     resources = {}
     reports = {}
     roots = {}
@@ -399,11 +400,29 @@ def summarize(plan, results):
             started = report["started"]
             runtime = report["runtime_started"] or started
             dispatched = report["dispatched"] or runtime
+            timing = {}
+            if run_attempt:
+                try:
+                    stamp = read_json(regular(roots[key] / "attempt.json"))
+                    attempt = positive(stamp["attempt"], "attempt")
+                    start = positive(stamp["budget_start"], "budget_start")
+                    if (
+                        attempt > run_attempt
+                        or not ready_epoch <= start <= started <= report["finished"]
+                        or attempt_starts.setdefault(attempt, start) != start
+                    ):
+                        raise ValueError("Inconsistent execution timing")
+                    timing = {"attempt": attempt, "budget_start": start}
+                    # Inherited plan timestamps predate the retry queue.
+                    dispatched = max(dispatched, start)
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    errors.append(f"{key}: invalid execution attempt: {exc}")
             # The PPU path queues an orchestration runner, then a cluster
             # allocation. On CPU the tests run directly on the first runner.
             host = report.get("runner_started") or dispatched
-            planned = report.get("planned") or host
+            planned = max(report.get("planned") or host, timing.get("budget_start", 0))
             resources[key] = {
+                **timing,
                 "nodes": shard["nodes"],
                 "cards_per_node": shard["cards_per_node"],
                 "queue_s": max(0, host - planned) + max(0, runtime - dispatched),
@@ -460,20 +479,42 @@ def summarize(plan, results):
 
 def summary_command(args):
     plan = read_json(args.plan)
-    result = summarize(plan, args.results)
+    if args.run_attempt is not None:
+        positive(args.run_attempt, "run attempt")
+    if args.budget:
+        positive(args.ready_epoch, "wheel readiness")
+        positive(args.budget, "budget")
+    result = summarize(
+        plan,
+        args.results,
+        run_attempt=args.run_attempt if args.budget else 0,
+        ready_epoch=args.ready_epoch,
+    )
     now = int(time.time())
     if result["resources"]:
         result["summary_s"] = max(
             0, now - max(r["finished"] for r in result["resources"].values())
         )
     if args.ready_epoch:
-        elapsed = now - args.ready_epoch
-        result["elapsed_s"] = elapsed
+        result["elapsed_s"] = now - args.ready_epoch
+        # Only an actual shard execution can advance the summary deadline.
+        # A summary-only rerun must still include the original transfer/queue.
+        latest = args.ready_epoch
         lanes = {}
-        for data in result["resources"].values():
+        for key, data in result["resources"].items():
             lane = "PPU" if data["cards_per_node"] else "CPU"
             lanes[lane] = max(lanes.get(lane, 0), data["finished"] - args.ready_epoch)
+            if "budget_start" in data:
+                start = data["budget_start"]
+                latest = max(latest, start)
+                if data["finished"] > min(now, start + args.budget):
+                    result["errors"].append(
+                        f"{key}: completion outside execution budget"
+                    )
         result["wheel_to_tests_s"] = lanes
+        elapsed = now - latest
+        if args.budget:
+            result["budget_elapsed_s"] = elapsed
         if args.budget and not 0 <= elapsed <= args.budget:
             result["errors"].append(
                 f"Reuse exceeded its {args.budget}s budget: {elapsed}s"
@@ -509,6 +550,10 @@ def summary_command(args):
         lines.append("\nRemoved modules: " + ", ".join(result["removed"]))
     if args.ready_epoch:
         lines.append(f"\nWheel ready to summary: {result['elapsed_s']}s")
+        if args.budget and result["budget_elapsed_s"] != result["elapsed_s"]:
+            lines.append(
+                f"\nLatest execution to summary: {result['budget_elapsed_s']}s"
+            )
         for lane, duration in result["wheel_to_tests_s"].items():
             lines.append(f"\nWheel ready to {lane} test completion: {duration}s")
     print("\n".join(lines))
@@ -550,6 +595,11 @@ def main(argv=None):
     summary.add_argument("--output", type=Path, default=Path("summary.json"))
     summary.add_argument("--ready-epoch", type=int, default=0)
     summary.add_argument("--budget", type=int, default=0)
+    summary.add_argument(
+        "--run-attempt",
+        type=int,
+        help="Require PR execution receipts through this attempt",
+    )
     for command in (plan, run):
         command.add_argument("--source", type=Path, default=ROOT)
         command.add_argument("--upstream", type=Path, required=True)

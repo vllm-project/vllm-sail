@@ -4043,6 +4043,39 @@ def test_reuse_scope_and_diff_are_forwarded(changed, shortcut, run_all, preview,
     )
 
 
+def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
+    jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
+    for lane in ("cpu", "upstream-reuse"):
+        steps = jobs[lane]["steps"]
+        record = find_step(steps, id="execution")
+        assert record["env"]["START"] == "${{ steps.budget.outputs.start }}"
+        assert (
+            record["env"]["RESULTS"] == "${{ steps.runtime.outputs.artifacts }}/reuse"
+        )
+        assert steps.index(record) < steps.index(
+            find_step(steps, uses="actions/upload-artifact@v4")
+        )
+        results = tmp_path / lane
+        results.mkdir()
+        run_shell(
+            record["run"],
+            env=dict(
+                os.environ, RESULTS=str(results), START="3700", GITHUB_RUN_ATTEMPT="2"
+            ),
+            strict=True,
+            check=True,
+        )
+        assert json.loads((results / "attempt.json").read_text()) == {
+            "attempt": 2,
+            "budget_start": 3700,
+        }
+    summary = jobs["summarize"]["steps"]
+    assert all(step.get("id") != "budget" for step in summary)
+    check = find_step(summary, name="Validate results against the original plan")
+    assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
+    assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
+
+
 def test_reuse_checks_planned_job_results():
     jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
     assert set(jobs["summarize"]["needs"]) == set(jobs) - {"summarize"}

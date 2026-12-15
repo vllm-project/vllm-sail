@@ -106,7 +106,14 @@ assigning the longest file to the least loaded shard. CPU shards share one
 runner and default to two. The reusable workflow accepts `ppu_shards` per shape
 and `ppu_parallel` across shapes. PR timing starts when wheels are ready.
 Aim for less than 10 minutes on CPU and 20 minutes overall. The PR gate
-enforces a 30-minute maximum.
+enforces a 30-minute maximum, including transfer and summary. Each PR job
+stores its execution attempt and budget start in `attempt.json` alongside the
+shard reports. On a partial retry, inherited shards keep their original limits.
+The summary uses the latest attempt that actually ran tests. Rerunning only
+the summary cannot reset the limit. If only the summary exceeded the limit,
+a maintainer with write access can start a fresh run with `/ci run`.
+`elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
+`budget_elapsed_s` measures the active PR window.
 
 Read `reuse-summary.json` for module totals, failed paths and resource timings.
 Match a log or XML filename to its file in `report-<shard>.json`. The primary
