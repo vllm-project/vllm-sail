@@ -301,6 +301,7 @@ jobs:
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
           SCHEDULED_REUSE: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          TARGET_REF: ${{ inputs.target_ref }}
           IMAGE_OVERRIDE: ${{ inputs.image_tag || inputs.image_digest }}
         run: |
           target_sha="$(git -c safe.directory="$PWD" rev-parse HEAD)"
@@ -373,6 +374,16 @@ jobs:
                   write_recipe_matrices(handle, {"include": []})
               sys.exit(0)
 
+          # The Nightly bot dispatches recipe:all with a Recipe image override.
+          # Reuse consumes this build's wheels in the configured PR runtime.
+          bot_reuse = (
+              os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+              and os.environ.get("GITHUB_ACTOR", "").endswith("[bot]")
+              and os.environ.get("GITHUB_REF") == "refs/heads/main"
+              and os.environ.get("TARGET_REF", "") in ("", "main", "refs/heads/main")
+              and requested == "recipe:all"
+              and not skip_wheel_build
+          )
           if not requested:
               requested = "recipe:all"
           if not requested.startswith("recipe:"):
@@ -400,7 +411,7 @@ jobs:
               handle.write(f"target_sha={target_sha}\n")
               handle.write(f"full_run={full_run}\n")
               handle.write(f"light_perf_models={selected_light_perf}\n")
-              run_reuse = os.environ.get("SCHEDULED_REUSE") == "true"
+              run_reuse = os.environ.get("SCHEDULED_REUSE") == "true" or bot_reuse
               handle.write(f"run_reuse={str(run_reuse).lower()}\n")
               write_recipe_matrices(handle, recipe_matrix, explicit=requested != "recipe:all")
           PY

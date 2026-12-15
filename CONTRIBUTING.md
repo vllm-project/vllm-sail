@@ -138,7 +138,9 @@ with changed inventories. A complete default-branch PR diff limited to
 the other PPU lanes. This shortcut requires matching, trusted launchers.
 An unverifiable diff, a changed reuse framework, a workflow change or
 `ready-run-all-tests` selects every module. The independent `CPU UT` check
-remains required. Scheduled main Nightly runs every module with its own build.
+remains required. The main Nightly schedule and bot dispatches of `recipe:all`
+targeting `main` run every module with wheels from that run. Prebuilt runs
+skip reuse.
 
 Dispatch PPU debug (`ppu-debug.yaml`) to rerun pin UT and/or model tests on
 existing builds.

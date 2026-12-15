@@ -14,7 +14,9 @@ The filename without `.json` is the module name.
 | Runner, fixture, workflow or pin change | All | Normal selection |
 | Unavailable diff or `ready-run-all-tests` | All | Full selection |
 | Existing documentation-only exemption | None | Skipped |
-| Scheduled main Nightly or manual `models=upstream_reuse` | All | Scheduled lanes or reuse alone |
+| Scheduled main Nightly | All | Scheduled lanes |
+| Bot dispatch of `recipe:all` on `main` with a wheel build | All | Both Recipe lanes |
+| Manual `models=upstream_reuse` | All | Reuse alone |
 
 The independent CPU UT check still runs on PRs. A labeled `ci-preview` uses
 the tested merge against its verified base parent for the same module-only
@@ -22,6 +24,13 @@ decision. A renamed module runs under its
 new name. A deletion validates all remaining inventories and records the removed
 name. A deletion-only change can have zero shards. The inventory must retain at
 least one important module. Regular code changes have no path-to-module mapping.
+
+For a `workflow_dispatch` from a GitHub App (an actor ending in `[bot]`),
+the workflow and target must both be on `main`. Leave
+`target_ref` empty or set it to `main` or `refs/heads/main`. The bot must
+request `recipe:all` explicitly. A Recipe image override applies only to the
+Recipe jobs. Reuse runs in the PR runtime with wheels from the same build.
+Manual Recipe requests and prebuilt runs keep their existing selection.
 
 ## Adding a file
 

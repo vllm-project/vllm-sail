@@ -162,9 +162,10 @@ were produced, even when a failed recipe did not write a result summary.
 
 [Module inventories and local reproduction](../../tests/upstream_reuse/README.md)
 describe how to select and run whole upstream pytest files. The ordinary PR
-suite includes Spec Decoding. Scheduled main Nightly adds KV Cache and Prefix
-Caching. The manual Nightly selection `models=upstream_reuse` runs all modules
-with newly built wheels and the PR runtime image.
+suite includes Spec Decoding. The main Nightly schedule and bot dispatches
+of `recipe:all` on `main` with a wheel build also run KV Cache and Prefix
+Caching. To run just the upstream modules, select `models=upstream_reuse`.
+Nightly reuse uses the PR runtime image and wheels from the same run.
 
 The CPU reuse job disables platform plugins and verifies that zero accelerators
 are visible. M890 jobs enable the SAIL plugin and check every visible device.

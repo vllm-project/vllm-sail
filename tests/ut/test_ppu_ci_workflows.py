@@ -4116,6 +4116,7 @@ def test_nightly_reuse_selection(tmp_path, models, scheduled, skip, override, ex
             **os.environ,
             "MODELS": models,
             "SCHEDULED_REUSE": str(scheduled).lower(),
+            "GITHUB_ACTOR": "maintainer",
             "SKIP_WHEEL_BUILD": str(skip).lower(),
             "IMAGE_OVERRIDE": override,
             "RECIPE_PUBLIC_ENABLED": "true",
@@ -4165,6 +4166,59 @@ def test_nightly_reuse_selection(tmp_path, models, scheduled, skip, override, ex
         )
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    "overrides, expected",
+    [
+        ({}, True),
+        ({"TARGET_REF": ""}, True),
+        ({"TARGET_REF": "refs/heads/main"}, True),
+        ({"IMAGE_OVERRIDE": ""}, True),
+        ({"GITHUB_ACTOR": "maintainer"}, False),
+        ({"GITHUB_EVENT_NAME": "push"}, False),
+        ({"GITHUB_REF": "refs/heads/releases/v0.34.0"}, False),
+        ({"GITHUB_REF": "refs/heads/topic"}, False),
+        ({"TARGET_REF": "releases/v0.34.0"}, False),
+        ({"TARGET_REF": "a" * 40}, False),
+        ({"SKIP_WHEEL_BUILD": "true"}, False),
+        ({"MODELS": "recipe:glm-5.3"}, False),
+        ({"MODELS": ""}, False),
+    ],
+)
+def test_nightly_bot_recipe_dispatch_reuse(tmp_path, overrides, expected):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    step = find_step(jobs["select"]["steps"], id="select")
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_ACTOR": "nightly-scheduler[bot]",
+        "GITHUB_REF": "refs/heads/main",
+        "TARGET_REF": "main",
+        "MODELS": "recipe:all",
+        "IMAGE_OVERRIDE": "nightly-image",
+        "SKIP_WHEEL_BUILD": "false",
+        "RECIPE_PUBLIC_ENABLED": "true",
+        "SCHEDULED_RECIPE_ENABLED": "false",
+        "SCHEDULED_REUSE": "false",
+        **overrides,
+    }
+    output = tmp_path / "output"
+    run_shell(
+        step["run"].replace("python3 -", f'"{sys.executable}" -', 1),
+        cwd=ROOT,
+        output=output,
+        env=env,
+        check=True,
+    )
+    values = read_github_file(output)
+    assert values["run_reuse"] == str(expected).lower()
+    assert values["run_recipe"] == "true"
+    if env["MODELS"] == "recipe:all":
+        assert values["run_recipe_810e"] == "true"
+    assert step["env"]["TARGET_REF"] == "${{ inputs.target_ref }}"
+    assert "image_tag" not in jobs["upstream-reuse"]["with"]
+    assert "image_digest" not in jobs["upstream-reuse"]["with"]
 
 
 def test_upstream_reuse_only_runs_in_the_authorized_pipeline_and_nightly():
