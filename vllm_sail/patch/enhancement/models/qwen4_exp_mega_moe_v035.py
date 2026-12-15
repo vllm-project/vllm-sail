@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4Exp MegaMoE on PPU for vLLM 0.35 (vLLM PR #64315 stack).
+"""Qwen4Exp MegaMoE on PPU through the native block added in vLLM #64315.
 
 vLLM 0.35 ships an upstream ``Qwen4ExpMegaMoeBlock``
 (``vllm/models/qwen4_exp/nvidia/mega_moe.py``, PR #64315): the decoder layer
@@ -41,7 +41,7 @@ Subclassing ``Qwen4ExpSparseMoeBlock`` keeps the decoder layer's
 ``assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)`` on the 0.35 HC-SP
 epilogue path true, and MTP (``mtp.py`` builds the same decoder layers, so
 the draft model sees the patched symbol through ``model.py``'s import)
-works unchanged: the MegaMoE kernel treats tokens as opaque rows, so the
+uses the same block: the MegaMoE kernel treats tokens as opaque rows, so the
 verify batch's amplified row count only needs to stay within
 ``max_num_batched_tokens`` (scheduler-enforced).
 
@@ -50,8 +50,8 @@ the experts module through ``AutoWeightsLoader`` recursion, which delegates
 to any submodule with a ``load_weights``; the mega experts only expose the
 per-parameter MoE loader, so the block attaches a small ``load_weights``
 that maps ``<id>.gate_proj.weight`` onto the ``w13_``/``w2_`` shards —
-reinterpreting ``float8_e8m0fnu`` scales as raw exponent bytes (a numeric
-``copy_`` would destroy them), exactly as the 0.34 patch did.
+reinterpreting ``float8_e8m0fnu`` scales as raw exponent bytes and calling
+each parameter's loader so vLLM's layerwise loading wrappers still run.
 
 v3 rejections: EPLB (SAIL W4A8 rebalancing changes the kernel's captured
 inverse weight scale) and non-linear ``--expert-placement-strategy``.
@@ -60,6 +60,7 @@ Speculative decoding is allowed (see MTP note above).
 
 from __future__ import annotations
 
+import importlib
 from types import SimpleNamespace
 
 import torch
@@ -85,6 +86,7 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
 from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpSparseMoeBlock
 from vllm.platforms import current_platform
 
+from vllm_sail import envs
 from vllm_sail.patch.utils import patch
 
 _MEGA_MODULE = "vllm.models.qwen4_exp.nvidia.mega_moe"
@@ -110,34 +112,31 @@ def _make_expert_load_weights(experts):
         for name, loaded_weight in weights:
             parts = name.split(".")
             if len(parts) != 3 or parts[1] not in _PROJ_TO_SHARD:
-                # Non per-expert tensors never reach the experts module.
-                continue
+                raise ValueError(f"Unexpected MXFP4 expert tensor {name!r}")
             expert_id_s, proj, leaf = parts
             if not expert_id_s.isdigit() or leaf not in (
                 "weight",
                 "weight_scale",
             ):
+                raise ValueError(f"Unexpected MXFP4 expert tensor {name!r}")
+            expert_id = int(expert_id_s)
+            if not experts._map_global_expert_id(expert_id):
                 continue
             shard_id, stem = _PROJ_TO_SHARD[proj]
             # E8M0 scales stored as float8_e8m0fnu must be reinterpreted as
             # raw exponent bytes; a numeric copy_ would destroy them.
-            if (
-                leaf == "weight_scale"
-                and loaded_weight.dtype == torch.float8_e8m0fnu
-            ):
+            if leaf == "weight_scale" and loaded_weight.dtype == torch.float8_e8m0fnu:
                 loaded_weight = loaded_weight.view(torch.uint8)
             param_name = f"{stem}_{leaf}"
             param = getattr(experts, param_name)
-            loaded = experts.weight_loader(
+            param.weight_loader(
                 param,
                 loaded_weight,
-                f"experts.{param_name}",
-                shard_id,
-                int(expert_id_s),
-                return_success=True,
+                param_name,
+                shard_id=shard_id,
+                expert_id=expert_id,
             )
-            if loaded:
-                yield param_name
+            yield param_name
 
     return load_weights
 
@@ -168,7 +167,10 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
                 "Enable it with --enable-expert-parallel, or pick a "
                 "different moe backend."
             )
-        if parallel_config.enable_eplb:
+        if (
+            parallel_config.enable_eplb
+            or parallel_config.eplb_config.num_redundant_experts
+        ):
             raise NotImplementedError(
                 "Qwen4Exp MegaMoE does not support EPLB on PPU: SAIL W4A8 "
                 "rebalancing can change the inverse weight scale captured "
@@ -196,6 +198,14 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
         # MoE-SP (non-HC) additionally gates the forward with the same flag.
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        # Upstream warmup reads this flag on native MegaMoE blocks.
+        self.use_sequence_parallel = self.is_sequence_parallel
+        if self.tp_size > 1 and not (
+            self.is_sequence_parallel or self.use_hc_sequence_parallel
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp MegaMoE requires sequence parallelism for TP > 1."
+            )
         self.ep_group = get_ep_group().device_group
         self.ep_size = self.ep_group.size()
         self.ep_rank = get_ep_group().rank_in_group
@@ -210,9 +220,7 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
         self.enable_eplb = False
 
         self.n_logical_experts = self.n_routed_experts
-        self.n_redundant_experts = (
-            vllm_config.parallel_config.eplb_config.num_redundant_experts
-        )
+        self.n_redundant_experts = 0
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         if self.n_physical_experts % self.ep_size:
             raise NotImplementedError(
@@ -228,11 +236,12 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
             config.num_experts,
             prefix=f"{prefix}.gate",
         )
+        self.renormalize = getattr(config, "norm_topk_prob", True)
         self.router = FusedTopKRouter(
             top_k=config.num_experts_per_tok,
             global_num_experts=self.n_routed_experts,
             scoring_func="softmax",
-            renormalize=getattr(config, "norm_topk_prob", True),
+            renormalize=self.renormalize,
         )
         self.top_k = config.num_experts_per_tok
 
@@ -356,18 +365,13 @@ def _probe_softmax_mega_gate(self) -> dict | None:
     also fall back: the fused kernel's BF16 GEMM would change router
     logits versus the FP32 reference path.
 
-    The gate function is looked up through ``vllm.utils.deep_gemm`` each
-    call so the replay-padding bugfix patch on that module applies.
-
     ``VLLM_SAIL_DISABLE_MEGA_GATE=1`` forces the FusedTopKRouter fallback
     (parity baseline for verification runs).
     """
-    import os
+    if not self.renormalize or envs.VLLM_SAIL_DISABLE_MEGA_GATE:
+        return None
 
     from vllm.utils import deep_gemm as _dg
-
-    if os.environ.get("VLLM_SAIL_DISABLE_MEGA_GATE", "0") == "1":
-        return None
 
     try:
         _dg._lazy_init()
@@ -390,9 +394,7 @@ def _probe_softmax_mega_gate(self) -> dict | None:
     # contract and pre-compiles the T=1 JIT config in one step.
     try:
         _dg.bf16_mega_gate(
-            torch.zeros(
-                1, weight.shape[1], dtype=torch.bfloat16, device=weight.device
-            ),
+            torch.zeros(1, weight.shape[1], dtype=torch.bfloat16, device=weight.device),
             weight,
             self.experts.top_k,
             scoring_func="softmax",
@@ -423,9 +425,7 @@ def _route_mega_gate(self, hidden_states: torch.Tensor):
     if state is None:
         state = _probe_softmax_mega_gate(self)
         self._softmax_mega_gate = state if state is not None else False
-        import os
-
-        if os.environ.get("VLLM_SAIL_MEGA_GATE_VERBOSE", "1") != "0":
+        if envs.VLLM_SAIL_MEGA_GATE_VERBOSE:
             try:
                 from vllm.logger import init_logger
 
@@ -446,9 +446,6 @@ def _route_mega_gate(self, hidden_states: torch.Tensor):
     if state and hidden_states.dtype is torch.bfloat16:
         from vllm.utils import deep_gemm as _dg
 
-        # vllm.utils.deep_gemm.bf16_mega_gate is the replay-padding
-        # bugfix's patch point (DP padding rows route to expert -1);
-        # import per-call rather than caching the pre-patch function.
         topk_weights, topk_ids = _dg.bf16_mega_gate(
             hidden_states,
             state["weight"],
@@ -490,23 +487,26 @@ def install() -> None:
       ``model.Qwen4ExpDecoderLayer`` and never imports the block symbol
       itself, so it needs no rebinding.
 
-    vLLM 0.34 installs (no ``qwen4_exp.nvidia.mega_moe`` module) return
-    early: that stack is owned by ``qwen4_exp_mega_moe.py``, whose
-    class-attribute patches on ``Qwen4ExpSparseMoeBlock`` are inert on 0.35
-    (the decoder layer routes mega backends to this replacement before any
-    ``Qwen4ExpSparseMoeBlock`` is constructed).
+    The native block and its decoder and MTP call sites were checked at
+    v0.35.0, SAIL's upstream pin ``974bded893`` and the v0.36.0 branch
+    point (v0.36.0rc0).
+    vLLM 0.34 has no native block. This hook skips a missing provider.
     """
-    import importlib
-
     if not current_platform.is_ppu():
         return
 
     try:
-        importlib.import_module(_MEGA_MODULE)
-    except ImportError:
+        mega_module = importlib.import_module(_MEGA_MODULE)
+    except ModuleNotFoundError as exc:
+        if exc.name == _MEGA_MODULE:
+            return
+        raise
+    if mega_module.Qwen4ExpMegaMoeBlock is PPUQwen4ExpMegaMoeBlock:
         return
 
-    import sys
+    # The base-class import above already loaded this consumer and its alias.
+    model_module = importlib.import_module(_MODEL_MODULE)
+    rebind_model = model_module.Qwen4ExpMegaMoeBlock is not PPUQwen4ExpMegaMoeBlock
 
     patch(
         _MEGA_MODULE,
@@ -525,12 +525,7 @@ def install() -> None:
         ),
     )(PPUQwen4ExpMegaMoeBlock)
 
-    model_module = sys.modules.get(_MODEL_MODULE)
-    if (
-        model_module is not None
-        and getattr(model_module, "Qwen4ExpMegaMoeBlock", None) is not None
-        and model_module.Qwen4ExpMegaMoeBlock is not PPUQwen4ExpMegaMoeBlock
-    ):
+    if rebind_model:
         patch(
             _MODEL_MODULE,
             "Qwen4ExpMegaMoeBlock",

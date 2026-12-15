@@ -58,6 +58,9 @@ def mega_moe(modules):
     gate = Mock()
     router = Mock()
     experts = Mock()
+    experts._map_global_expert_id.side_effect = lambda expert_id: (
+        [expert_id - 4] if 4 <= expert_id < 8 else []
+    )
     router_cls = Mock(return_value=router)
     experts_cls = Mock(return_value=experts)
     modules(_FUSED_MOE, GateLinear=Mock(return_value=gate))
@@ -71,9 +74,7 @@ def mega_moe(modules):
     modules("vllm.model_executor.layers.linear", ReplicatedLinear=Mock())
     modules("vllm.model_executor.models.utils", sequence_parallel_chunk=Mock())
     shared_mlp_cls = Mock()
-    modules(
-        "vllm.model_executor.models.qwen3_moe", Qwen3MoeMLP=shared_mlp_cls
-    )
+    modules("vllm.model_executor.models.qwen3_moe", Qwen3MoeMLP=shared_mlp_cls)
     modules(
         f"{_QWEN4_EXP}.common.hyperconnection",
         is_hc_sequence_parallel_enabled=lambda config: config.hc_sequence_parallel,
@@ -100,9 +101,7 @@ def mega_moe(modules):
     modules("vllm.utils", deep_gemm=deep_gemm_view)
     modules("vllm.logger", init_logger=Mock())
 
-    module = load_patch(
-        "vllm_sail/patch/enhancement/models/qwen4_exp_mega_moe_v035.py"
-    )
+    module = load_patch("vllm_sail/patch/enhancement/models/qwen4_exp_mega_moe_v035.py")
 
     config = SimpleNamespace(
         quant_config=None,
@@ -161,6 +160,7 @@ def test_install_replaces_mega_moe_symbol_and_model_consumer(mega_moe):
     # already-imported model.py consumer are both rebound.
     assert moe.mega_module.Qwen4ExpMegaMoeBlock is moe.block_cls
     assert moe.model_module.Qwen4ExpMegaMoeBlock is moe.block_cls
+    moe.module.install()
 
 
 def test_ppu_subclass_of_sparse_moe_block(mega_moe):
@@ -180,7 +180,7 @@ def test_install_noop_off_ppu(mega_moe):
     assert moe.mega_module.Qwen4ExpMegaMoeBlock is moe.block_cls
 
 
-def test_install_skipped_when_mega_module_missing_035(mega_moe, monkeypatch):
+def test_install_skipped_when_mega_module_missing(mega_moe, monkeypatch):
     """On vLLM 0.34 the upstream mega_moe module does not exist."""
     import sys
 
@@ -193,6 +193,16 @@ def test_install_skipped_when_mega_module_missing_035(mega_moe, monkeypatch):
         moe.module.install()  # returns early; no error raised
     finally:
         sys.modules[_MEGA_MODULE] = saved
+
+
+def test_install_propagates_missing_dependency(mega_moe, monkeypatch):
+    def import_provider(name):
+        assert name == _MEGA_MODULE
+        raise ModuleNotFoundError("missing dependency", name="dependency")
+
+    monkeypatch.setattr(mega_moe.module.importlib, "import_module", import_provider)
+    with pytest.raises(ModuleNotFoundError, match="missing dependency"):
+        mega_moe.module.install()
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +238,11 @@ def test_moe_block_init_builds_ppu_experts(mega_moe):
 
 
 @pytest.mark.parametrize("sp", [False, True])
-def test_shared_expert_replicated_under_sp(mega_moe, sp):
+def test_shared_expert_replicated_under_sp(mega_moe, sp, monkeypatch):
     moe = mega_moe
+    monkeypatch.setattr(
+        moe.module, "get_tensor_model_parallel_world_size", lambda: 2 if sp else 1
+    )
     moe.config.parallel_config.use_sequence_parallel_moe = sp
     moe.config.hc_sequence_parallel = sp
     moe.config.model_config.hf_text_config.shared_expert_intermediate_size = 16
@@ -276,6 +289,14 @@ def test_moe_block_rejects_uneven_experts(mega_moe):
         _block(moe)
 
 
+def test_moe_block_rejects_tp_without_sequence_parallel(mega_moe, monkeypatch):
+    monkeypatch.setattr(
+        mega_moe.module, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    with pytest.raises(NotImplementedError, match="requires sequence parallelism"):
+        _block(mega_moe)
+
+
 def test_moe_block_rejects_non_ppu(mega_moe):
     moe = mega_moe
     moe.platform.is_ppu.return_value = False
@@ -294,11 +315,15 @@ def test_forward_uses_standard_softmax_topk(mega_moe, renormalize):
     moe = mega_moe
     if not renormalize:
         moe.config.model_config.hf_text_config.norm_topk_prob = False
+        gate = _softmax_gate_ok(moe)
+        moe.gate.weight = SimpleNamespace(
+            dtype=moe.torch.bfloat16, shape=(8, 64), device=sentinel.device
+        )
     moe.router_cls.reset_mock()
     block = _block(moe)
     block.shared_expert = sentinel.shared_expert
-    hidden_states = Mock(shape=(3, 64), dtype=sentinel.non_bf16)
-    hidden_states.reshape.return_value = sentinel.flattened
+    hidden_states = Mock(shape=(3, 64), dtype=moe.torch.bfloat16)
+    hidden_states.reshape.return_value = hidden_states
     logits = Mock()
     moe.gate.return_value = (logits, None)
     logits.to.return_value = sentinel.fp32_logits
@@ -313,21 +338,23 @@ def test_forward_uses_standard_softmax_topk(mega_moe, renormalize):
         top_k=2, global_num_experts=8, scoring_func="softmax", renormalize=renormalize
     )
     hidden_states.reshape.assert_called_once_with(-1, 64)
-    moe.gate.assert_called_once_with(sentinel.flattened)
+    moe.gate.assert_called_once_with(hidden_states)
     logits.to.assert_called_once_with(moe.torch.float32)
     moe.router.select_experts.assert_called_once_with(
-        hidden_states=sentinel.flattened,
+        hidden_states=hidden_states,
         router_logits=sentinel.fp32_logits,
         topk_indices_dtype=moe.torch.int32,
     )
     weights.to.assert_called_once_with(moe.torch.float32)
     moe.experts.assert_called_once_with(
-        sentinel.flattened,
+        hidden_states,
         sentinel.fp32_weights,
         sentinel.topk_ids,
         sentinel.shared_expert,
     )
     moe.experts.return_value.view.assert_called_once_with((3, 64))
+    if not renormalize:
+        assert gate.calls == []
 
 
 def _softmax_gate_ok(moe):
@@ -377,6 +404,12 @@ def test_forward_routes_with_softmax_mega_gate(mega_moe):
 
 def test_forward_mega_gate_probe_failure_falls_back(mega_moe):
     moe = mega_moe
+    moe.deep_gemm_view._bf16_mega_gate_impl = object()
+    probe = Mock(wraps=moe.deep_gemm_view.bf16_mega_gate)
+    moe.deep_gemm_view.bf16_mega_gate = probe
+    moe.gate.weight = SimpleNamespace(
+        dtype=moe.torch.bfloat16, shape=(8, 64), device=sentinel.device
+    )
     block = _block(moe)
     block.shared_expert = sentinel.shared_expert
     hidden_states = Mock(shape=(3, 64), dtype=moe.torch.bfloat16)
@@ -395,6 +428,7 @@ def test_forward_mega_gate_probe_failure_falls_back(mega_moe):
     # The negative probe result is cached: a second forward does not retry.
     assert block.forward(hidden_states) is sentinel.output
     assert moe.router.select_experts.call_count == 2
+    probe.assert_called_once()
 
 
 def test_forward_mega_gate_rejects_fp32_router_weights(mega_moe):
@@ -535,12 +569,26 @@ def test_expert_checkpoint_shards(mega_moe, projection, bank, shard, leaf):
         loaded.view.return_value = expected
     else:
         loaded = expected = sentinel.packed_weight
-    block.experts.weight_loader.return_value = True
+    # Layerwise reload can wrap the parameter loader and return None.
+    param.weight_loader.return_value = None
 
     assert list(block.experts.load_weights([(checkpoint_name, loaded)])) == [param_name]
 
     if leaf == "weight_scale":
         loaded.view.assert_called_once_with(moe.torch.uint8)
-    block.experts.weight_loader.assert_called_once_with(
-        param, expected, f"experts.{param_name}", shard, 5, return_success=True
+    param.weight_loader.assert_called_once_with(
+        param, expected, param_name, shard_id=shard, expert_id=5
     )
+    block.experts.weight_loader.assert_not_called()
+
+
+def test_expert_checkpoint_skips_remote_experts(mega_moe):
+    experts = _block(mega_moe).experts
+    assert list(experts.load_weights([("0.gate_proj.weight", sentinel.weight)])) == []
+    experts.w13_weight.weight_loader.assert_not_called()
+
+
+def test_expert_checkpoint_rejects_unexpected_format(mega_moe):
+    experts = _block(mega_moe).experts
+    with pytest.raises(ValueError, match="Unexpected MXFP4 expert tensor"):
+        list(experts.load_weights([("0.gate_proj.weight_scale_inv", sentinel.scale)]))

@@ -36,10 +36,11 @@ Modules, and why each is import-on-install like the rest of the framework:
   (``msa_for_sail``) kernels on PPU, with 890P fp8 / 810E bf16 defaults.
 * ``qwen3_moe`` — per-layer mix_layer quant overrides (+36).
 * ``qwen3_next`` — NVTX profiling scaffold (+19).
-* ``qwen4_exp_mega_moe_v035`` — Qwen4Exp MegaMoE for vLLM 0.35 (upstream
-  #64315): replaces ``Qwen4ExpMegaMoeBlock`` with a PPU subclass that
-  supports TP>1 through HC-SP, MoE-SP, the m21 MXFP4 experts bank and the
-  fused softmax MegaGate. No-op on 0.34 (no upstream mega_moe module).
+* ``qwen4_exp_mega_moe_v035`` — replaces the native Qwen4Exp MegaMoE block
+  introduced by upstream #64315. The decoder, MTP and expert-loader contracts
+  were checked in v0.35.0, SAIL's upstream pin ``974bded893`` and the v0.36.0
+  branch point (v0.36.0rc0). Installation uses the upstream symbol,
+  independent of the version string. Deploy SAIL with its pinned vLLM build.
 * ``qwen4_exp_qsa`` — route Qwen4Exp QSA through PPU FA3's CUDA kernel where it
   can run the shape; upstream hard-wires the Triton one.
 * ``qwen4_exp_qsa_fp4`` — QSA indexer compressed key cache as MXFP4, scored by
