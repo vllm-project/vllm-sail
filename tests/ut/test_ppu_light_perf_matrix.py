@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU coverage of Nightly job expansion and dispatch-only baseline capture."""
 
+import hashlib
 import json
 import os
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -63,15 +65,23 @@ def selector(tmp_path, monkeypatch):
     return ppu_e2e_select
 
 
-def test_scheduled_and_capture_selection(selector, tmp_path, capsys):
+@pytest.mark.parametrize("group_by_topology", [None, False])
+def test_scheduled_and_capture_selection(selector, tmp_path, capsys, group_by_topology):
     import ppu_recipe
 
+    if group_by_topology is not None:
+        policy = ppu_recipe._load_yaml(tmp_path / POLICY)
+        policy["tiers"]["light_perf"]["group_by_topology"] = group_by_topology
+        (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
     scheduled = selector.build_recipe_matrix("", "light_perf", repo_root=tmp_path)
     assert [e["key"] for e in scheduled["include"]] == [
         f"{SLUG}-tp-mixed",
         f"{SLUG}-tp-decode-only",
     ]
     assert all("capture_cases" not in e for e in scheduled["include"])
+    assert all(
+        "presets" not in e and "preset_cases" not in e for e in scheduled["include"]
+    )
     assert len(selector.build_recipe_matrix("", repo_root=tmp_path)["include"]) == 1
     selector.main(
         [
@@ -105,6 +115,95 @@ def test_scheduled_and_capture_selection(selector, tmp_path, capsys):
         )
         assert "--output-json=forward.json" in subset["argv"]
         assert len(ppu_recipe.light_perf_cases(original)) == 4
+
+
+def test_grouped_jobs_keep_policy_and_case_order(selector, tmp_path):
+    import ppu_recipe
+
+    policy = ppu_recipe._load_yaml(tmp_path / POLICY)
+    recipe_path = tmp_path / policy["recipe"]
+    recipe = ppu_recipe._load_yaml(recipe_path)
+    for scenario in ("mixed", "decode_only"):
+        preset = deepcopy(recipe["presets"][f"TP_{scenario}"])
+        preset["remove_args"] = ["--tensor-parallel-size"]
+        preset["args"] += [
+            "--data-parallel-size=8",
+            "--enable-expert-parallel",
+            "--all2all-backend=deepep_low_latency",
+        ]
+        recipe["presets"][f"DEP_{scenario}"] = preset
+    names = ["TP_mixed", "DEP_decode_only", "TP_decode_only", "DEP_mixed"]
+    policy["tiers"]["light_perf"] = {"presets": names, "group_by_topology": True}
+    (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    recipe_path.write_text(yaml.safe_dump(recipe))
+    entries = {
+        entry["preset"]: entry
+        for entry, _ in selector._recipe_entries(SLUG, "light_perf", repo_root=tmp_path)
+    }
+    assert list(entries) == names
+    scheduled = selector.build_recipe_matrix("", "light_perf", repo_root=tmp_path)
+    assert scheduled == selector.build_recipe_matrix(
+        SLUG, "light_perf", capture_baseline=True, repo_root=tmp_path
+    )
+    jobs = scheduled["include"]
+    assert [job["key"] for job in jobs] == [f"{SLUG}-tp", f"{SLUG}-dep"]
+    for job, presets in zip(jobs, [names[::2], names[1::2]], strict=True):
+        assert "preset" not in job and "capture_cases" not in job
+        assert job["presets"] == ",".join(presets)
+        assert job["preset_cases"] == json.dumps(
+            {name: ["small", "medium", "low", "high"] for name in presets},
+            separators=(",", ":"),
+        )
+        digests = [entries[name]["config_digest"] for name in presets]
+        expected = hashlib.sha256(json.dumps(digests).encode()).hexdigest()
+        assert job["config_digest"] == expected
+
+
+def test_grouping_keeps_policies_and_hardware_separate(selector, tmp_path):
+    import ppu_recipe
+
+    policy = ppu_recipe._load_yaml(tmp_path / POLICY)
+    policy["tiers"]["light_perf"]["group_by_topology"] = True
+    (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    recipe = ppu_recipe._load_yaml(tmp_path / policy["recipe"])
+    for preset in recipe["presets"].values():
+        del preset["hardware"]
+    policy["model_id"] = recipe["model"]["model_id"] = "example/model"
+    policy["recipe"] = "recipes/models/example/model.yaml"
+    path = tmp_path / policy["recipe"]
+    path.parent.mkdir(parents=True)
+    path.write_text(yaml.safe_dump(recipe))
+    policy["tiers"]["light_perf"]["presets"] = ["TP_mixed"]
+    (tmp_path / POLICY.with_name("other.yaml")).write_text(yaml.safe_dump(policy))
+    policy.update(variant="w8a8_int8", hardware="zhenwu_810e")
+    (tmp_path / POLICY.with_name("other-810e.yaml")).write_text(yaml.safe_dump(policy))
+
+    jobs = selector.build_recipe_matrix(
+        "", "light_perf", hardware=None, repo_root=tmp_path
+    )["include"]
+    assert {
+        job["key"]: (job["hardware"], job["variant"], job["presets"]) for job in jobs
+    } == {
+        f"{SLUG}-tp": ("zhenwu_m890", "default", "TP_mixed,TP_decode_only"),
+        "other-tp": ("zhenwu_m890", "default", "TP_mixed"),
+        "other-810e-tp": ("zhenwu_810e", "w8a8_int8", "TP_mixed"),
+    }
+    m890 = selector.build_recipe_matrix("", "light_perf", repo_root=tmp_path)["include"]
+    assert {job["key"] for job in m890} == {f"{SLUG}-tp", "other-tp"}
+
+
+def test_grouping_rejects_mixed_device_counts(selector, tmp_path):
+    import ppu_recipe
+
+    policy = ppu_recipe._load_yaml(tmp_path / POLICY)
+    policy["tiers"]["light_perf"]["group_by_topology"] = True
+    (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    path = tmp_path / policy["recipe"]
+    recipe = ppu_recipe._load_yaml(path)
+    recipe["presets"]["TP_mixed"]["tp"] = 4
+    path.write_text(yaml.safe_dump(recipe))
+    with pytest.raises(ppu_recipe.ValidationError, match="same device count"):
+        selector.build_recipe_matrix("", "light_perf", repo_root=tmp_path)
 
 
 def test_capture_rejects_invalid_filters(selector, tmp_path):

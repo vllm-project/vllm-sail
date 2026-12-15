@@ -400,6 +400,9 @@ if [[ "${TIER}" == "light_perf" ]]; then
     if [[ -n "${PRESET}" ]]; then
         capture_args+=(--preset "${PRESET}")
     fi
+    if [[ -n "${PPU_LIGHT_PERF_PRESETS:-}" ]]; then
+        capture_args+=(--presets "${PPU_LIGHT_PERF_PRESETS}")
+    fi
     if [[ -n "${PPU_LIGHT_PERF_CAPTURE_CASES:-}" ]]; then
         capture_args+=(--capture-cases "${PPU_LIGHT_PERF_CAPTURE_CASES}")
     fi

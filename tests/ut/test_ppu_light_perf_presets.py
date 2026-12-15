@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-RECIPE = Path("tests/ppu/recipes/deepseek-ai/DeepSeek-V4.1-Flash.yaml")
+RECIPE = Path("recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml")
 SHAPES = {
     "prefill_only": "2*512",
     "decode_only": "16*1@131073",
@@ -178,6 +178,7 @@ def policy(tmp_path, doc):
 def test_policy_selection_and_command_diff(recipe, policy, tmp_path, monkeypatch):
     import ppu_e2e_select
 
+    policy["tiers"]["light_perf"]["group_by_topology"] = True
     path = tmp_path / "tests/ppu/policy/models/example.yaml"
     path.parent.mkdir(parents=True)
     path.write_text(yaml.safe_dump(policy))
@@ -225,4 +226,20 @@ def test_policy_selection_and_command_diff(recipe, policy, tmp_path, monkeypatch
 def test_reject_invalid_policy(recipe, policy, tmp_path, config):
     policy["tiers"]["light_perf"] = config
     with pytest.raises(recipe.ValidationError):
+        recipe.validate_policy_structure(policy, context="example", base_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"presets": ["TP_cached"], "group_by_topology": "true"},
+        {"presets": ["TP_cached"], "group_by_topology": 1},
+        {"presets": ["prefill_light_perf", "TP_cached"], "group_by_topology": True},
+        {"preset": "TP_cached", "group_by_topology": False},
+        {"groups": {}, "group_by_topology": True},
+    ],
+)
+def test_grouping_requires_scenario_list(recipe, policy, tmp_path, config):
+    policy["tiers"]["light_perf"] = config
+    with pytest.raises(recipe.ValidationError, match="group_by_topology"):
         recipe.validate_policy_structure(policy, context="example", base_dir=tmp_path)

@@ -7,11 +7,14 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
 
@@ -203,8 +206,14 @@ def positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def read_measurements(
-    path,
+def read_measurements(path, expected, rank_count, **options):
+    return _validate_measurements(
+        json.loads(path.read_text()), expected, rank_count, **options
+    )
+
+
+def _validate_measurements(
+    data,
     expected,
     rank_count,
     *,
@@ -214,7 +223,6 @@ def read_measurements(
 ):
     from _baseline_store import compute_cv
 
-    data = json.loads(path.read_text())
     if not isinstance(data, list) or len(data) != len(expected):
         raise ValueError("Expected one benchmark result per case")
     metrics = {}
@@ -415,15 +423,35 @@ def resolve_benchmark_checkpoint(args, resolved):
     return benchmark, checkpoint, info
 
 
-def run(args):
-    from dataclasses import asdict
+@dataclass
+class _Benchmark:
+    key: str
+    resolved: dict
+    argv: list
+    server_env: dict
+    result_path: Path
+    baseline_path: Path
+    measurement: dict
+    expected: dict
+    options: dict
+    legacy_groups: bool
 
+    def launch_command(self):
+        if self.legacy_groups:
+            return self.argv
+        return [
+            *_torchrun_prefix(self.resolved["ppu_count"]),
+            "--no-python",
+            *self.argv,
+        ]
+
+
+def _prepare_benchmark(args):
     import torch
     from ppu_recipe import (
         LIGHT_PERF_PRESETS,
         _build_vllm_forward_parser,
         _load_yaml,
-        redact_and_verify_public_payload,
     )
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
@@ -433,7 +461,6 @@ def run(args):
     policy = _load_yaml(args.policy)
     resolved = _resolve_benchmark(args)
     groups = policy["tiers"]["light_perf"].get("groups")
-    count = resolved["ppu_count"]
     if not current_platform.is_ppu():
         raise ValueError("Lightweight performance regression requires a PPU platform")
     devices = [
@@ -445,13 +472,12 @@ def run(args):
     key = preset if scenario else "prefill"
     suffix = "-" + preset.lower().replace("_", "-") if scenario else ""
     baseline_name = f"{args.policy.stem}{suffix}-light-perf.json"
-    baseline = None
-    if not args.capture_baseline:
-        path = ROOT / "tests/e2e/perf/baselines" / chip / baseline_name
-        baseline = json.loads(path.read_text())
+    baseline_path = ROOT / "tests/e2e/perf/baselines" / chip / baseline_name
     benchmark, checkpoint, checkpoint_info = resolve_benchmark_checkpoint(
         args, resolved
     )
+    if getattr(args, "presets", None) and not checkpoint.is_absolute():
+        raise ValueError("Grouped light perf requires an absolute checkpoint path")
     replay_window = verify_checkpoint_precision(resolved, checkpoint)
     # The mounted export and the CI cache can use different directory layouts.
     checkpoint_files = (
@@ -469,12 +495,11 @@ def run(args):
     forward_parser = _build_vllm_forward_parser(load_plugins=groups is None)
     if groups is None:
         forward_args = forward_parser.parse_args(benchmark["argv"][3:])
-        argv = [*_torchrun_prefix(count), "--no-python", *benchmark["argv"]]
+        argv = benchmark["argv"]
         cases = forward_args.case
         routing = forward_args.routing
         sample_count = forward_args.iters * forward_args.samples
         result_path = output / forward_args.output_json
-        cwd = output
         command_config = {"benchmark_args": {key: resolved["argv"][1:]}}
     else:
         options = forward_parser._option_string_actions
@@ -491,7 +516,6 @@ def run(args):
         cases = groups["prefill"]["cases"]
         sample_count = ITERS * SAMPLES
         result_path = output / "prefill.json"
-        cwd = None
         command_config = {
             "groups": groups,
             "benchmark_args": {
@@ -519,11 +543,6 @@ def run(args):
         },
         "metrics": {},
     }
-    write_json(
-        output / "commands.json",
-        {"argv": {key: argv}, "env": benchmark["server_env"]},
-    )
-    env = {**os.environ, **benchmark["server_env"]}
     expected = {}
     tokens = {}
     for raw in cases:
@@ -533,42 +552,79 @@ def run(args):
             tokens[case.name] = scheduled_tokens(case, replay_window)
             if tokens[case.name] > int(forward_args.max_num_batched_tokens):
                 raise ValueError(f"{case.name} exceeds the token budget with replay")
+    if not expected or len(expected) != len(cases):
+        raise ValueError("Expected nonempty, unique light perf cases")
+    options = {"routing": routing, "sample_count": sample_count}
+    if scenario:
+        options["expected_tokens"] = tokens
+    return _Benchmark(
+        key=key,
+        resolved=resolved,
+        argv=argv,
+        server_env=benchmark["server_env"],
+        result_path=result_path,
+        baseline_path=baseline_path,
+        measurement=current,
+        expected=expected,
+        options=options,
+        legacy_groups=groups is not None,
+    )
+
+
+def _launch(argv, server_env, log_path, cwd):
+    env = {**os.environ, **server_env}
     try:
-        with result_path.with_suffix(".log").open("w") as log:
+        with log_path.open("w") as log:
             run_benchmark(argv, env, log, cwd=cwd)
     except BenchmarkOutOfMemory as error:
         print(error, file=sys.stderr)
-        failure = "light_perf_measurement_oom"
+        return "light_perf_measurement_oom"
     except subprocess.TimeoutExpired:
         print(
             f"Light perf benchmark exceeded {BENCHMARK_TIMEOUT_S} seconds",
             file=sys.stderr,
         )
-        failure = "light_perf_measurement_timeout"
-    else:
-        failure = None
+        return "light_perf_measurement_timeout"
+    return None
+
+
+def _failure(reason):
+    return {"status": "fail", "failure_reason": reason, "cases": []}
+
+
+def run(args):
+    from ppu_recipe import redact_and_verify_public_payload
+
+    output = args.results_dir
+    plan = _prepare_benchmark(args)
+    baseline = None
+    if not args.capture_baseline:
+        baseline = json.loads(plan.baseline_path.read_text())
+    current = plan.measurement
+    argv = plan.launch_command()
+    write_json(
+        output / "commands.json",
+        {"argv": {plan.key: argv}, "env": plan.server_env},
+    )
+    failure = _launch(
+        argv,
+        plan.server_env,
+        plan.result_path.with_suffix(".log"),
+        None if plan.legacy_groups else output,
+    )
     if failure is not None:
-        write_json(
-            output / "summary.json",
-            {
-                "status": "fail",
-                "failure_reason": failure,
-                "cases": [],
-            },
-        )
+        write_json(output / "summary.json", _failure(failure))
         return 1
     current["metrics"] = read_measurements(
-        result_path,
-        expected,
-        count,
-        routing=routing,
-        sample_count=sample_count,
-        **({"expected_tokens": tokens} if scenario else {}),
+        plan.result_path,
+        plan.expected,
+        plan.resolved["ppu_count"],
+        **plan.options,
     )
     redact_and_verify_public_payload(current)
     write_json(output / "measurement.json", current)
 
-    if baseline is not None:
+    if not args.capture_baseline:
         summary = assess(current, baseline)
     elif getattr(args, "capture_cases", None) is not None:
         # K8s transports fixed, allowlisted paths only. Local capture below
@@ -578,7 +634,7 @@ def run(args):
         if any(metric["cv"] > MAX_CV for metric in current["metrics"].values()):
             raise ValueError("Cannot capture unstable light perf measurements")
         captured = current
-        if groups is None:
+        if not plan.legacy_groups:
             captured = {
                 "schema_version": current["schema_version"],
                 "metrics": {
@@ -586,10 +642,171 @@ def run(args):
                     for name, metric in current["metrics"].items()
                 },
             }
-        write_json(output / baseline_name, captured)
+        write_json(output / plan.baseline_path.name, captured)
         summary = {"status": "pass", "failure_reason": "not_applicable", "cases": []}
     write_json(output / "summary.json", summary)
     return 0 if summary["status"] in {"pass", "captured"} else 1
+
+
+def _group_commands(plans):
+    """Only --case may vary within one bench forward process."""
+    from ppu_recipe import _parse_flag_entries, _render_entries
+
+    groups = {}
+    first = next(iter(plans.values())).resolved
+    for name, plan in plans.items():
+        if any(
+            plan.resolved[field] != first[field]
+            for field in (
+                "model_id",
+                "hf_model_id",
+                "variant",
+                "precision",
+                "hardware",
+                "topology",
+                "ppu_count",
+                "dp_size",
+                "dp_size_local",
+            )
+        ):
+            raise ValueError("Grouped light perf requires one model and topology")
+        entries = _parse_flag_entries(plan.argv[3:])
+        fixed = plan.argv[:3] + _render_entries(
+            [e for e in entries if e[0] != "--case"]
+        )
+        key = (tuple(fixed), tuple(sorted(plan.server_env.items())))
+        if key not in groups:
+            groups[key] = {
+                "presets": [],
+                "argv": [*_torchrun_prefix(first["ppu_count"]), "--no-python", *fixed],
+                "env": plan.server_env,
+            }
+        groups[key]["presets"].append(name)
+        groups[key]["argv"].extend(
+            _render_entries([e for e in entries if e[0] == "--case"])
+        )
+    return list(groups.values())
+
+
+def _run_group(command, plans, combined_log):
+    """Keep each launch's output and OOM scan separate until the process exits."""
+    names = command["presets"]
+    with tempfile.TemporaryDirectory(prefix="light-perf-") as workdir:
+        cwd = Path(workdir).resolve()
+        log = cwd / "forward.log"
+        combined_log.write(f"\n=== {', '.join(names)} ===\n".encode())
+        try:
+            failure = _launch(command["argv"], command["env"], log, cwd)
+        finally:
+            with log.open("rb") as stream:
+                shutil.copyfileobj(stream, combined_log)
+            combined_log.flush()
+        if failure:
+            return failure, {}
+        rows = json.loads((cwd / "forward.json").read_text())
+        # vLLM emits one result per --case in command order. Different
+        # presets can legitimately use the same name for different shapes.
+        expected = [case for name in names for case in plans[name].expected]
+        if not isinstance(rows, list) or [row["case"] for row in rows] != expected:
+            raise ValueError("Unexpected grouped benchmark cases or order")
+        results = {}
+        offset = 0
+        for name in names:
+            end = offset + len(plans[name].expected)
+            results[name] = rows[offset:end]
+            offset = end
+        return None, results
+
+
+def run_grouped(args):
+    """Launch compatible presets together, retaining independent verdicts."""
+    from ppu_recipe import LIGHT_PERF_PRESETS, redact_and_verify_public_payload
+
+    names = args.presets.split(",")
+    if (
+        args.preset is not None
+        or args.capture_cases is not None
+        or len(names) != len(set(names))
+        or not set(names) <= LIGHT_PERF_PRESETS
+        or len({name.split("_", 1)[0] for name in names}) != 1
+    ):
+        raise ValueError("Expected unique light perf presets with one parallel mode")
+    plans = {}
+    for name in names:
+        plan = _prepare_benchmark(argparse.Namespace(**{**vars(args), "preset": name}))
+        if (
+            plan.legacy_groups
+            or plan.resolved["preset"] != name
+            or plan.result_path != args.results_dir / "forward.json"
+            or plan.argv[:3] != ["vllm", "bench", "forward"]
+        ):
+            raise ValueError(f"Invalid grouped benchmark preset {name}")
+        plans[name] = plan
+
+    output = args.results_dir
+    launches = _group_commands(plans)
+    write_json(output / "commands.json", {"groups": launches})
+    results, measurements, reports = {}, {}, {}
+    invalid_data = (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        OverflowError,
+    )
+    with (output / "forward.log").open("wb") as log:
+        for command in launches:
+            try:
+                failure, rows = _run_group(command, plans, log)
+            except (*invalid_data, subprocess.CalledProcessError) as error:
+                log.write(f"Launch failed: {error}\n".encode())
+                print(f"Light perf launch {command['presets']} failed", file=sys.stderr)
+                failure = "light_perf_measurement_failed"
+            if failure:
+                for name in command["presets"]:
+                    reports[name] = _failure(failure)
+                continue
+            for name, data in rows.items():
+                plan = plans[name]
+                reason = "light_perf_measurement_failed"
+                try:
+                    current = plan.measurement
+                    current["metrics"] = _validate_measurements(
+                        data, plan.expected, plan.resolved["ppu_count"], **plan.options
+                    )
+                    redact_and_verify_public_payload(current)
+                    results[name] = data
+                    measurements[name] = current
+                    if args.capture_baseline:
+                        reason = "light_perf_measurement_unstable"
+                        reports[name] = capture_summary(
+                            current["metrics"], ",".join(plan.expected)
+                        )
+                    else:
+                        reason = "light_perf_config_mismatch"
+                        reports[name] = assess(
+                            current, json.loads(plan.baseline_path.read_text())
+                        )
+                except invalid_data as error:
+                    log.write(f"Preset {name} failed: {error}\n".encode())
+                    print(f"Light perf preset {name} failed", file=sys.stderr)
+                    reports[name] = _failure(reason)
+
+    status = "captured" if args.capture_baseline else "pass"
+    reason = "not_applicable"
+    for name in names:
+        if reports[name]["status"] != status:
+            status = "fail"
+            reason = reports[name]["failure_reason"]
+            break
+    write_json(output / "forward.json", {"presets": results})
+    write_json(output / "measurement.json", {"presets": measurements})
+    write_json(
+        output / "summary.json",
+        {"status": status, "failure_reason": reason, "presets": reports},
+    )
+    return int(status == "fail")
 
 
 def capture_summary(metrics, capture_cases):
@@ -625,6 +842,177 @@ def _read_private_json(path, limit):
     return json.loads(path.read_text())
 
 
+def _grouped_summary(private, report, expected, capture):
+    """Rebuild public verdicts from bounded measurements and the trusted matrix."""
+    measured = _read_private_json(private / "measurement.json", 24 * 1024 * 1024)[
+        "presets"
+    ]
+    children = report["presets"]
+    if (
+        not isinstance(expected, dict)
+        or not expected
+        or children.keys() != expected.keys()
+        or not measured.keys() <= expected.keys()
+    ):
+        raise ValueError("Unexpected light perf presets")
+    summaries = {}
+    status = "captured" if capture else "pass"
+    reason = "not_applicable"
+    for preset, names in expected.items():
+        if (
+            not re.fullmatch(
+                r"(TP|DEP)_(prefill_only|decode_only|mixed|cached|chunked|verify)",
+                preset,
+            )
+            or not isinstance(names, list)
+            or not names
+            or not all(CASE_NAME.fullmatch(name) for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("Invalid preset or case list")
+        child = children[preset]
+        if not child["cases"] and child["failure_reason"] in {
+            "light_perf_measurement_failed",
+            "light_perf_measurement_oom",
+            "light_perf_measurement_timeout",
+            "light_perf_measurement_unstable",
+            "light_perf_config_mismatch",
+        }:
+            # A failed launch or invalid baseline can have no usable timings.
+            summary = _failure(child["failure_reason"])
+        elif capture:
+            summary = capture_summary(measured[preset]["metrics"], ",".join(names))
+        else:
+            metrics = measured[preset]["metrics"]
+            if metrics.keys() != set(names) or any(
+                not positive(m["median_us"])
+                or type(m["cv"]) not in (int, float)
+                or not math.isfinite(m["cv"])
+                or m["cv"] < 0
+                for m in metrics.values()
+            ):
+                raise ValueError("Unexpected light perf metrics")
+            baseline = {
+                row["case"]: {"median_us": row["baseline_us"]} for row in child["cases"]
+            }
+            summary = assess(
+                {"metrics": {name: metrics[name] for name in names}},
+                {"schema_version": 1, "metrics": baseline},
+            )
+            if "config_mismatch" in child:
+                summary["config_mismatch"] = [
+                    key
+                    for key in BASELINE_CONFIG_FIELDS
+                    if key in child["config_mismatch"]
+                ]
+        if summary != child:
+            raise ValueError("Inconsistent light perf preset verdict")
+        summaries[preset] = summary
+        if summary["status"] == "fail" and status != "fail":
+            status, reason = "fail", summary["failure_reason"]
+    result = {"status": status, "failure_reason": reason, "presets": summaries}
+    if result != report:
+        raise ValueError("Inconsistent light perf group verdict")
+    return result
+
+
+def _single_summary(private, report, capture, reason):
+    status = "fail"
+    rows = []
+    config_mismatch = []
+    if report["status"] == "fail" and report["failure_reason"] in {
+        # Older target refs can fail this check before measuring.
+        "light_perf_config_mismatch",
+        "light_perf_regression",
+        "light_perf_measurement_oom",
+        "light_perf_measurement_timeout",
+        "light_perf_measurement_unstable",
+    }:
+        reason = report["failure_reason"]
+    reported_mismatch = report.get("config_mismatch")
+    if isinstance(reported_mismatch, list):
+        config_mismatch = [
+            field for field in BASELINE_CONFIG_FIELDS if field in reported_mismatch
+        ]
+    cases = report["cases"]
+    if not isinstance(cases, list):
+        raise ValueError("Expected a list of light perf results")
+    if capture or report["status"] == "captured":
+        if not capture or report["status"] != "captured":
+            raise ValueError("Mismatched light perf capture mode")
+        measurement = _read_private_json(private / "measurement.json", 24 * 1024 * 1024)
+        expected = capture_summary(
+            measurement["metrics"], os.environ["PPU_LIGHT_PERF_CAPTURE_CASES"]
+        )
+        if (
+            report == expected
+            and os.environ["RECIPE_OUTCOME"] == "success"
+            and os.environ["RETENTION_OUTCOME"] == "success"
+        ):
+            status = "captured"
+            reason = "not_applicable"
+            rows = expected["cases"]
+        cases = []
+    for row in cases:
+        if (
+            CASE_NAME.fullmatch(row["case"])
+            and row["status"] in {"PASS", "FAIL", "UNSTABLE"}
+            and positive(row["median_us"])
+            and positive(row["baseline_us"])
+            and type(row["delta"]) in (int, float)
+            and math.isfinite(row["delta"])
+        ):
+            rows.append(
+                {
+                    key: row[key]
+                    for key in (
+                        "case",
+                        "status",
+                        "median_us",
+                        "baseline_us",
+                        "delta",
+                    )
+                }
+            )
+    if (
+        os.environ["RECIPE_OUTCOME"] == "success"
+        and report["status"] == "pass"
+        and report["failure_reason"] == "not_applicable"
+        and rows
+        and len(cases) == len(rows)
+        and all(row["status"] == "PASS" for row in rows)
+    ):
+        status = "pass"
+        reason = "not_applicable"
+    summary = {"status": status, "failure_reason": reason, "cases": rows}
+    if config_mismatch:
+        summary["config_mismatch"] = config_mismatch
+    return summary
+
+
+def _write_cases(stream, summary, capture):
+    rows = summary["cases"]
+    config_mismatch = summary.get("config_mismatch")
+    if config_mismatch:
+        stream.write(
+            f"Baseline configuration differs in {', '.join(config_mismatch)}.\n\n"
+        )
+    if capture and rows:
+        stream.write("| Case | Captured median (µs) |\n| --- | ---: |\n")
+        for row in rows:
+            stream.write(f"| {row['case']} | {row['median_us']} |\n")
+    elif rows:
+        stream.write(
+            "| Case | Current (µs) | Baseline (µs) | Change | Result |\n"
+            "| --- | ---: | ---: | ---: | --- |\n"
+        )
+        for row in rows:
+            stream.write(
+                f"| {row['case']} | {row['median_us']:.2f} | "
+                f"{row['baseline_us']:.2f} | {row['delta']:+.2%} | {row['status']} |\n"
+            )
+
+
 def publish():
     # The runner host can have an older system Python than the runtime image.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -633,89 +1021,35 @@ def publish():
     artifacts = Path(os.environ["PRIVATE_DIR"])
     private = artifacts / "results"
     public = Path(os.environ["PUBLIC_DIR"])
-    status = "fail"
     reason = failure_reason(artifacts, "light_perf")
     capture = os.environ.get("PPU_LIGHT_PERF_CAPTURE_BASELINE") == "true"
-    rows = []
-    config_mismatch = []
+    groups = os.environ.get("PPU_LIGHT_PERF_PRESET_CASES")
     try:
         if not stat.S_ISDIR(private.lstat().st_mode):
             raise ValueError("Expected regular result directory")
         report = _read_private_json(private / "summary.json", 64 * 1024)
-        if report["status"] == "fail" and report["failure_reason"] in {
-            # Older target refs can fail this check before measuring.
-            "light_perf_config_mismatch",
-            "light_perf_regression",
-            "light_perf_measurement_oom",
-            "light_perf_measurement_timeout",
-            "light_perf_measurement_unstable",
-        }:
-            reason = report["failure_reason"]
-        reported_mismatch = report.get("config_mismatch")
-        if isinstance(reported_mismatch, list):
-            config_mismatch = [
-                field for field in BASELINE_CONFIG_FIELDS if field in reported_mismatch
-            ]
-        cases = report["cases"]
-        if not isinstance(cases, list):
-            raise ValueError("Expected a list of light perf results")
-        if capture or report["status"] == "captured":
-            if not capture or report["status"] != "captured":
-                raise ValueError("Mismatched light perf capture mode")
-            measurement = _read_private_json(
-                private / "measurement.json", 24 * 1024 * 1024
-            )
-            expected = capture_summary(
-                measurement["metrics"], os.environ["PPU_LIGHT_PERF_CAPTURE_CASES"]
-            )
-            if (
-                report == expected
-                and os.environ["RECIPE_OUTCOME"] == "success"
-                and os.environ["RETENTION_OUTCOME"] == "success"
+        if groups:
+            summary = _grouped_summary(private, report, json.loads(groups), capture)
+            if summary["status"] != "fail" and (
+                os.environ["RECIPE_OUTCOME"] != "success"
+                or (capture and os.environ["RETENTION_OUTCOME"] != "success")
             ):
-                status = "captured"
-                reason = "not_applicable"
-                rows = expected["cases"]
-            cases = []
-        for row in cases:
-            if (
-                CASE_NAME.fullmatch(row["case"])
-                and row["status"] in {"PASS", "FAIL", "UNSTABLE"}
-                and positive(row["median_us"])
-                and positive(row["baseline_us"])
-                and type(row["delta"]) in (int, float)
-                and math.isfinite(row["delta"])
-            ):
-                rows.append(
-                    {
-                        key: row[key]
-                        for key in (
-                            "case",
-                            "status",
-                            "median_us",
-                            "baseline_us",
-                            "delta",
-                        )
-                    }
-                )
-        if (
-            os.environ["RECIPE_OUTCOME"] == "success"
-            and report["status"] == "pass"
-            and report["failure_reason"] == "not_applicable"
-            and rows
-            and len(cases) == len(rows)
-            and all(row["status"] == "PASS" for row in rows)
-        ):
-            status = "pass"
-            reason = "not_applicable"
-    except (OSError, KeyError, ValueError, TypeError, OverflowError, RecursionError):
-        pass
+                summary = _failure(reason)
+        else:
+            summary = _single_summary(private, report, capture, reason)
+    except (
+        OSError,
+        AttributeError,
+        KeyError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+    ):
+        summary = _failure(reason)
     if os.environ["RETENTION_OUTCOME"] == "failure":
-        status = "fail"
-        reason = "private_retention_failed"
-    summary = {"status": status, "failure_reason": reason, "cases": rows}
-    if config_mismatch:
-        summary["config_mismatch"] = config_mismatch
+        summary.update(status="fail", failure_reason="private_retention_failed")
+    status, reason = summary["status"], summary["failure_reason"]
     write_json(public / "summary.json", summary)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
         title = "Baseline Capture" if capture else "Regression"
@@ -726,24 +1060,15 @@ def publish():
             stream.write(
                 "A case fails when its median latency is more than 5% above baseline.\n\n"
             )
-        if config_mismatch:
-            stream.write(
-                f"Baseline configuration differs in {', '.join(config_mismatch)}.\n\n"
-            )
-        if capture and rows:
-            stream.write("| Case | Captured median (µs) |\n| --- | ---: |\n")
-            for row in rows:
-                stream.write(f"| {row['case']} | {row['median_us']} |\n")
-        elif rows:
-            stream.write(
-                "| Case | Current (µs) | Baseline (µs) | Change | Result |\n"
-                "| --- | ---: | ---: | ---: | --- |\n"
-            )
-            for row in rows:
+        if "presets" in summary:
+            for name, child in summary["presets"].items():
                 stream.write(
-                    f"| {row['case']} | {row['median_us']:.2f} | "
-                    f"{row['baseline_us']:.2f} | {row['delta']:+.2%} | {row['status']} |\n"
+                    f"#### {name} — {child['status']} ({child['failure_reason']})\n\n"
                 )
+                _write_cases(stream, child, capture)
+                stream.write("\n")
+        else:
+            _write_cases(stream, summary, capture)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
         stream.write(f"status={status}\n")
     return 0
@@ -755,7 +1080,11 @@ def main():
     run_parser = sub.add_parser("run")
     for name in ("recipe", "policy", "results-dir", "image-stack"):
         run_parser.add_argument(f"--{name}", type=Path, required=True)
-    run_parser.add_argument("--preset")
+    presets = run_parser.add_mutually_exclusive_group()
+    presets.add_argument("--preset")
+    presets.add_argument(
+        "--presets", help="Comma-separated light perf presets for one topology"
+    )
     run_parser.add_argument("--capture-baseline", action="store_true")
     run_parser.add_argument("--capture-cases", help="Comma-separated CI capture cases")
     checkpoints = run_parser.add_mutually_exclusive_group()
@@ -765,7 +1094,9 @@ def main():
     args = parser.parse_args()
     if args.action is None:
         parser.error("the following arguments are required: action")
-    return run(args) if args.action == "run" else publish()
+    if args.action == "publish":
+        return publish()
+    return run_grouped(args) if args.presets is not None else run(args)
 
 
 if __name__ == "__main__":

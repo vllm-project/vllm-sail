@@ -325,6 +325,7 @@ jobs:
 
       - name: Provision trusted runner tools
         id: tools
+        if: ${{ !inputs.light_perf }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -441,6 +442,7 @@ jobs:
           TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
           VARIANT: ${{ matrix.model.variant || '' }}
           PRESET: ${{ matrix.model.preset || '' }}
+          PPU_LIGHT_PERF_PRESETS: ${{ matrix.model.presets || '' }}
           PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
@@ -467,7 +469,7 @@ jobs:
 
       - name: Collect and validate K8s pod artifacts
         id: collect
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success'
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && (inputs.light_perf || steps.tools.outcome == 'success')
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
@@ -483,7 +485,7 @@ jobs:
 
       - name: Retain private recipe results on the runner
         id: retain
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && (inputs.light_perf || steps.tools.outcome == 'success') && (steps.recipe.outcome != 'skipped' || steps.collect.outcome == 'failure')
         env:
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
@@ -744,12 +746,13 @@ jobs:
 
       - name: Publish public light perf summary
         id: publish-light-perf
-        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && steps.tools.outcome == 'success' && inputs.light_perf
+        if: always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success' && inputs.light_perf
         env:
           RECIPE_OUTCOME: ${{ steps.collect.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
           RETENTION_OUTCOME: ${{ inputs.capture_baseline && steps.retain.outputs.retention != 'retained' && 'failure' || steps.retain.outcome }}
           PPU_LIGHT_PERF_CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           PPU_LIGHT_PERF_CAPTURE_CASES: ${{ matrix.model.capture_cases || '' }}
+          PPU_LIGHT_PERF_PRESET_CASES: ${{ matrix.model.preset_cases || '' }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}

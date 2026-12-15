@@ -5590,14 +5590,22 @@ def validate_policy_structure(
             light_perf_context = f"{context}.tiers.light_perf"
             light_perf = _check_keys(
                 tiers["light_perf"],
-                allowed={"groups", "preset", "presets"},
+                allowed={"groups", "preset", "presets", "group_by_topology"},
                 context=light_perf_context,
             )
             if recipe_path is None or rec_doc is None:
                 raise ValidationError(f"{light_perf_context} requires a recipe")
-            if len(light_perf) != 1:
+            if len(light_perf.keys() - {"group_by_topology"}) != 1:
                 raise ValidationError(
                     f"{light_perf_context} requires exactly one of groups or preset or presets"
+                )
+            if "group_by_topology" in light_perf and (
+                type(light_perf["group_by_topology"]) is not bool
+                or "presets" not in light_perf
+            ):
+                raise ValidationError(
+                    f"{light_perf_context}.group_by_topology must be a boolean "
+                    "and requires a presets list"
                 )
             if "groups" in light_perf:
                 _validate_light_perf_groups(
@@ -5611,6 +5619,13 @@ def validate_policy_structure(
                     raise ValidationError(
                         f"{light_perf_context}.presets requires non-empty unique preset names"
                     )
+                if (
+                    "group_by_topology" in light_perf
+                    and not LIGHT_PERF_PRESETS.issuperset(names)
+                ):
+                    raise ValidationError(
+                        f"{light_perf_context}.group_by_topology only supports TP and DEP scenario presets"
+                    )
             elif not isinstance(light_perf["preset"], str) or not light_perf["preset"]:
                 raise ValidationError(
                     f"{light_perf_context}.preset must be a preset name"
@@ -5618,8 +5633,9 @@ def validate_policy_structure(
             validate_serving_recipe_structure(
                 rec_doc, context=str(recipe_path), validate_expansions=False
             )
+            devices_by_topology = {}
             for preset in light_perf.get("presets", [light_perf.get("preset")]):
-                _resolve_recipe_from_doc(
+                resolved = _resolve_recipe_from_doc(
                     rec_doc,
                     recipe_label=str(recipe_path),
                     tier="light_perf",
@@ -5627,6 +5643,14 @@ def validate_policy_structure(
                     hardware=policy["hardware"],
                     preset=preset,
                 )
+                if light_perf.get("group_by_topology"):
+                    topology = preset.partition("_")[0]
+                    devices = resolved["ppu_count"]
+                    if devices_by_topology.setdefault(topology, devices) != devices:
+                        raise ValidationError(
+                            f"{light_perf_context}: grouped {topology} presets "
+                            "must use the same device count"
+                        )
         if "fast_sanity" in tiers:
             fs = _check_keys(
                 tiers["fast_sanity"],
@@ -6678,7 +6702,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. Nightly runs each entry in `tiers.light_perf.presets` separately. When resolving a policy with multiple entries, pass `--preset` with one of the listed names.",
+        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, TP and DEP each run in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
         "  ```bash",

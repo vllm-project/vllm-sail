@@ -3512,6 +3512,31 @@ def test_recipe_retention_workflow_contracts(recipe_retention_workflows):
         assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
 
 
+def test_light_perf_skips_host_python_setup_and_publishes_grouped_results():
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    tools = find_step(steps, id="tools")
+    recipe = find_step(steps, id="recipe")
+    publish = find_step(steps, id="publish-light-perf")
+    assert "matrix.model.presets" in recipe["env"]["PPU_LIGHT_PERF_PRESETS"]
+    assert "matrix.model.preset_cases" in publish["env"]["PPU_LIGHT_PERF_PRESET_CASES"]
+    for light in (True, False):
+        context = {
+            "inputs.light_perf": light,
+            "steps.runtime.outcome": "success",
+            "steps.verify-trusted.outcome": "success",
+            "steps.tools.outcome": "skipped",
+            "steps.recipe.outcome": "success",
+            "steps.collect.outcome": "success",
+        }
+        assert bool(expression(tools["if"], context)) != light
+        for step_id in ("collect", "retain", "publish-light-perf"):
+            step = find_step(steps, id=step_id)
+            assert bool(expression(step["if"], context)) == light
+            assert not expression(
+                step["if"], {**context, "steps.verify-trusted.outcome": "failure"}
+            )
+
+
 def test_light_perf_artifact_upload_precedes_failed_verdict():
     steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
     publish = find_step(steps, id="publish-light-perf")

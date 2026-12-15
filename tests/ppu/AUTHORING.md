@@ -112,9 +112,19 @@ slot—empty or no-op placeholder declarations are rejected by validation.
 Use flat preset names with a `TP_` or `DEP_` prefix and a scenario from
 `prefill_only`, `decode_only`, `mixed`, `cached`, `chunked` or `verify`.
 Declare the ordered list in `tiers.light_perf.presets` on the model policy.
-Nightly expands the list into one job per preset. To resolve a single command,
+By default, Nightly expands the list into one job per preset. To resolve a single command,
 pass both `--tier light_perf` and `--preset TP_decode_only` (or another listed name).
 Existing policies using a single `preset` or legacy `groups` remain valid.
+
+For initial capacity checks, leave `group_by_topology` unset. A manual
+`capture_baseline=true` run isolates each case with at least 128K history.
+After capacity checks, set `tiers.light_perf.group_by_topology: true`
+alongside `presets` to use one job per parallel mode for both capture and
+regression. Each job downloads and installs the verified wheels once. Within
+that job, presets with matching resolved arguments (apart from `--case`)
+and environment share one engine. Other engines start sequentially. An OOM
+can invalidate all cases in the same invocation and fails the job. Recheck
+the medians with the final grouping before enabling regression.
 
 Use `select.features` and `args` for engine options. Put `vllm bench forward`,
 timing options, repeated `--case NAME=SHAPE` arguments and

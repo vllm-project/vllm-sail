@@ -267,8 +267,11 @@ in the corresponding preset baseline under `tests/e2e/perf/baselines/890p/`.
 For initial measurements of scenario presets, manually dispatch the same
 Nightly workflow on the development branch with `capture_baseline=true`.
 Choose a single `light_perf:<policy-slug>`, leave `target_ref` blank and build
-wheels in that run. CI groups the shorter cases by preset, then runs each
-case with at least 128K history separately. A successful capture requires
+wheels in that run. By default CI groups the shorter cases by preset and runs
+each case with at least 128K history separately. Policies opting into
+`group_by_topology` use the same grouped jobs and engines for capture and
+regression. Their results are indexed by preset under `presets` in each
+job's JSON files. A successful capture requires
 private retention and reports `captured`. Review `results/measurement.json`
 and `results/forward.json` before committing any medians. Rerun the complete
 presets with capture disabled to verify the regression gate.

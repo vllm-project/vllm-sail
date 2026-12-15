@@ -18,6 +18,7 @@ MEDIAN = 123.123456789
 @pytest.fixture
 def runner(monkeypatch):
     monkeypatch.syspath_prepend(str(CI_DIR))
+    monkeypatch.syspath_prepend(str(CI_DIR.parents[1] / "tests/e2e/perf"))
     import ppu_recipe_light_perf
 
     return ppu_recipe_light_perf

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import sys
+from itertools import groupby
 from pathlib import Path
 
 CI_DIR = Path(__file__).resolve().parent
@@ -533,6 +534,47 @@ def _capture_entries(runnable):
     return [job for _, job in sorted(jobs, key=lambda item: item[0])]
 
 
+def _light_perf_jobs(runnable, repo_root, *, capture_baseline):
+    """Keep individual commands in the catalog and group only the CI jobs."""
+    import ppu_recipe
+
+    jobs = []
+    # _recipe_entries emits one policy at a time in its declared preset order.
+    for path, entries in groupby(runnable, key=lambda pair: pair[0]["policy_path"]):
+        policy = ppu_recipe._load_yaml(_resolve_repo_file(repo_root, Path(path)))
+        if not policy["tiers"]["light_perf"].get("group_by_topology", False):
+            if capture_baseline:
+                jobs.extend(_capture_entries(entries))
+            else:
+                jobs.extend(entry for entry, _ in entries)
+            continue
+
+        groups = {}
+        for entry, resolved in entries:
+            topology = entry["preset"].partition("_")[0].lower()
+            key = (topology, entry["variant"], entry["hardware"], entry["ppu_count"])
+            groups.setdefault(key, []).append((entry, resolved))
+
+        for (topology, *_), members in groups.items():
+            job = members[0][0].copy()
+            del job["preset"]
+            cases = {
+                entry["preset"]: list(ppu_recipe.light_perf_cases(resolved))
+                for entry, resolved in members
+            }
+            digests = [entry["config_digest"] for entry, _ in members]
+            job.update(
+                key=f"{Path(path).stem}-{topology}",
+                presets=",".join(cases),
+                preset_cases=json.dumps(cases, separators=(",", ":")),
+                config_digest=hashlib.sha256(json.dumps(digests).encode()).hexdigest(),
+            )
+            jobs.append(job)
+    if len({job["key"] for job in jobs}) != len(jobs):
+        raise ValueError("Duplicate light_perf job key")
+    return jobs
+
+
 def build_recipe_matrix(
     models: str,
     tier: str = "fast_sanity",
@@ -561,12 +603,18 @@ def build_recipe_matrix(
             repo_root=active_root,
         )
     )
-    if capture_baseline:
-        if tier != "light_perf" or not models.strip() or "," in models:
-            raise ValueError("Baseline capture requires one light_perf policy")
-        return {"include": _capture_entries(runnable)}
-    if tier == "light_perf" and len({e["key"] for e, _ in runnable}) != len(runnable):
-        raise ValueError("Duplicate light_perf job key")
+    if capture_baseline and (
+        tier != "light_perf" or not models.strip() or "," in models
+    ):
+        raise ValueError("Baseline capture requires one light_perf policy")
+    if tier == "light_perf":
+        if len({e["key"] for e, _ in runnable}) != len(runnable):
+            raise ValueError("Duplicate light_perf job key")
+        return {
+            "include": _light_perf_jobs(
+                runnable, active_root, capture_baseline=capture_baseline
+            )
+        }
     prune_for_pr = pr_default or changed_files is not None
     if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
         return {"include": [entry for entry, _ in runnable]}
