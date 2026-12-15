@@ -305,7 +305,10 @@ def run_command(args):
         ):
             raise ValueError("Wrong card count for this shard")
     args.results.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+    with (
+        runner.cancel_on_signal() as check_cancelled,
+        ThreadPoolExecutor(max_workers=len(shards)) as pool,
+    ):
         futures = [
             pool.submit(
                 runner.run_shard,
@@ -316,6 +319,7 @@ def run_command(args):
                 args.results,
                 positive(args.timeout, "timeout"),
                 args.deadline,
+                check_cancelled=check_cancelled,
             )
             for s in shards
         ]

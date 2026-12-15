@@ -121,6 +121,32 @@ def rank_receipt(base, rank):
     return result
 
 
+@contextmanager
+def cancel_on_signal():
+    """Defer cancellation until all shard threads have reaped their sessions."""
+    received = None
+
+    def request(signum, _frame):
+        # Never raise or acquire a lock here, even on a second signal during
+        # pool shutdown. Each worker owns its process group through cleanup.
+        nonlocal received
+        received = received or signum
+
+    def check():
+        if received is not None:
+            raise SystemExit(128 + received)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, request)
+        yield check
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        check()  # Also fail if cancellation arrived during the final cleanup.
+
+
 def _stop_group(process):
     pid = process.pid
     with suppress(ProcessLookupError):
@@ -132,8 +158,10 @@ def _stop_group(process):
         os.killpg(pid, signal.SIGKILL)
 
 
-def _launch(command, env, work, log, timeout, peer_failed=None):
+def _launch(command, env, work, log, timeout, peer_failed=None, check_cancelled=None):
     with log.open("wb") as output:
+        if check_cancelled:
+            check_cancelled()
         process = subprocess.Popen(
             command,
             cwd=work,
@@ -143,18 +171,18 @@ def _launch(command, env, work, log, timeout, peer_failed=None):
             start_new_session=True,
         )
         try:
-            if peer_failed is None:
-                return process.wait(timeout=timeout)
-            # A successful torchrun agent can be stuck in its exit barrier
-            # when a peer failed. Stop this file without losing the next one.
+            # Poll even for single-node files. A signal may have arrived while
+            # Popen was still creating the detached session.
             end = time.monotonic() + timeout
             while True:
+                if check_cancelled:
+                    check_cancelled()
                 try:
-                    return process.wait(timeout=min(1, end - time.monotonic()))
+                    return process.wait(timeout=min(0.5, end - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= end:
                         raise
-                    if peer_failed():
+                    if peer_failed and peer_failed():
                         raise ChildProcessError("Another node failed") from None
         finally:
             _stop_group(process)
@@ -191,7 +219,17 @@ def _file_view(work, source, fixtures):
         yield view
 
 
-def run_file(file, work, dest, source, shard, timeout, node_rank=0, peer_failed=None):
+def run_file(
+    file,
+    work,
+    dest,
+    source,
+    shard,
+    timeout,
+    node_rank=0,
+    peer_failed=None,
+    check_cancelled=None,
+):
     path = file["path"]
     base = dest / (shard["id"] + "-" + str(shard["files"].index(file)))
     env = dict(
@@ -252,7 +290,15 @@ def run_file(file, work, dest, source, shard, timeout, node_rank=0, peer_failed=
     }
     try:
         with _file_view(work, source, file.get("config_fixtures")) as cwd:
-            code = _launch(command, env, cwd, Path(f"{base}.log"), timeout, peer_failed)
+            code = _launch(
+                command,
+                env,
+                cwd,
+                Path(f"{base}.log"),
+                timeout,
+                peer_failed,
+                check_cancelled,
+            )
         result["exit_code"] = code
         result["status"] = "crash" if code < 0 else "failed"
     except subprocess.TimeoutExpired:
@@ -337,7 +383,9 @@ def _transfer_evidence(store, base, peer, cards, *, send):
     return log
 
 
-def run_shard(shard, plan_id, source, upstream, dest, timeout, deadline=0):
+def run_shard(
+    shard, plan_id, source, upstream, dest, timeout, deadline=0, check_cancelled=None
+):
     nodes = shard["nodes"]
     node_rank, store = (
         _node_store(nodes, shard["cards_per_node"], timeout) if nodes > 1 else (0, None)
@@ -370,7 +418,15 @@ def run_shard(shard, plan_id, source, upstream, dest, timeout, deadline=0):
                 else None
             )
             row = run_file(
-                file, work, dest, source, shard, budget, node_rank, peer_failed
+                file,
+                work,
+                dest,
+                source,
+                shard,
+                budget,
+                node_rank,
+                peer_failed,
+                check_cancelled,
             )
             if store is not None:
                 base = dest / f"{shard['id']}-{index}"

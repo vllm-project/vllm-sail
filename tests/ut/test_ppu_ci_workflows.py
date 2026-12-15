@@ -7092,7 +7092,7 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
 
 
 @pytest.mark.parametrize(
-    "left,minutes", [(None, 100), (120, 2), (1800, 30), (-1, None)]
+    "left,minutes", [(None, 100), (120, 2), (1800, 30), (10, None), (-1, None)]
 )
 def test_reuse_cluster_submission_uses_remaining_budget(tmp_path, left, minutes):
     import time
@@ -7109,6 +7109,11 @@ def test_reuse_cluster_submission_uses_remaining_budget(tmp_path, left, minutes)
     else:
         assert result.returncode == 0
         assert int(read_github_file(output)["minutes"]) == minutes
+        expected = int(env["DEADLINE"]) - 10 if left else 0
+        assert int(read_github_file(output)["test_deadline"]) == expected
+        assert find_step(job["steps"], id="cluster")["env"]["REUSE_DEADLINE"] == (
+            "${{ steps.dispatch.outputs.test_deadline }}"
+        )
 
 
 def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
@@ -7132,7 +7137,13 @@ def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
 
 @pytest.mark.parametrize(
     "deadline,expected",
-    [("0", "start"), ("1300", "--kill-after=10s 300s"), ("999", None), ("", None)],
+    [
+        ("0", "start"),
+        ("1300", "--kill-after=10s 300s 1290"),
+        ("1010", None),
+        ("999", None),
+        ("", None),
+    ],
 )
 def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
     tmp_path, deadline, expected
@@ -7141,7 +7152,8 @@ def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
     step = find_step(job["steps"], name="Run CPU shards with no visible accelerators")
     fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": "echo start\n"})
     result = run_shell(
-        'date() { echo 1000; }\ntimeout() { echo "$1 $2"; }\n' + step["run"],
+        'date() { echo 1000; }\ntimeout() { echo "$1 $2 $REUSE_DEADLINE"; }\n'
+        + step["run"],
         env=dict(os.environ, REUSE_DEADLINE=deadline, SOURCE=str(tmp_path)),
         strict=True,
     )

@@ -395,7 +395,9 @@ jobs:
           fi
           [[ "$REUSE_DEADLINE" =~ ^[1-9][0-9]*$ ]] || exit 1
           left=$((REUSE_DEADLINE - $(date +%s)))
-          (( left > 0 )) || { echo "::error::CPU reuse budget exhausted"; exit 1; }
+          # Leave time for the runner to stop detached pytest process groups.
+          (( left > 10 )) || { echo "::error::CPU reuse budget exhausted"; exit 1; }
+          export REUSE_DEADLINE=$((REUSE_DEADLINE - 10))
           timeout --kill-after=10s "${left}s" bash "$launcher"
 
       - name: Publish CPU diagnostics
@@ -459,11 +461,15 @@ jobs:
           now="$(date +%s)"
           minutes=100
           if [[ "$DEADLINE" != 0 ]]; then
-            [[ "$DEADLINE" =~ ^[1-9][0-9]*$ ]] && (( now < DEADLINE )) || exit 1
+            [[ "$DEADLINE" =~ ^[1-9][0-9]*$ ]] && (( now + 10 < DEADLINE )) || exit 1
             minutes=$(( (DEADLINE - now + 59) / 60 ))
+            DEADLINE=$((DEADLINE - 10))
           fi
-          echo "epoch=$now" >> "$GITHUB_OUTPUT"
-          echo "minutes=$minutes" >> "$GITHUB_OUTPUT"
+          {
+            echo "test_deadline=$DEADLINE"
+            echo "epoch=$now"
+            echo "minutes=$minutes"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Run strict M890 reuse on K8s PPU cluster
         id: cluster
@@ -480,7 +486,7 @@ jobs:
           REUSE_DISPATCH_EPOCH: ${{ steps.dispatch.outputs.epoch }}
           REUSE_PLANNED_EPOCH: ${{ needs.plan.outputs.planned }}
           REUSE_RUNNER_EPOCH: ${{ steps.budget.outputs.runtime }}
-          REUSE_DEADLINE: ${{ steps.budget.outputs.deadline }}
+          REUSE_DEADLINE: ${{ steps.dispatch.outputs.test_deadline }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
