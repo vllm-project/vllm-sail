@@ -30,6 +30,10 @@ on:
         description: Validated matrix for the requested PR Nightly cases
         type: string
         default: ""
+      light_perf_matrix:
+        description: Light Perf jobs resolved by the Nightly selector at the target SHA
+        type: string
+        default: ""
       runtime_version:
         description: Nightly runtime version selected by the workflow ref
         type: string
@@ -106,7 +110,7 @@ jobs:
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Install Recipe selector dependency
-        if: inputs.selected_matrix == ''
+        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
         run: |
           set -euo pipefail
           if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
@@ -148,6 +152,7 @@ jobs:
           WHEEL_SHA: ${{ inputs.wheel_source_sha }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           SELECTED_MATRIX: ${{ inputs.selected_matrix }}
+          LIGHT_PERF_MATRIX: ${{ inputs.light_perf_matrix }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
@@ -165,6 +170,8 @@ jobs:
             test "${SKIP_WHEEL_BUILD:-false}" = false
             test -n "$MODELS"
             test -z "$SELECTED_MATRIX"
+          else
+            test -z "${LIGHT_PERF_MATRIX:-}"
           fi
           if [[ -n "${IMAGE_TAG:-}" ]]; then
             if [[ "$IMAGE_TAG" == *".."* || ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
@@ -182,7 +189,42 @@ jobs:
           else
             test "$BUILD_RUN_ID" = "$GITHUB_RUN_ID"
           fi
-          if [[ -n "${SELECTED_MATRIX:-}" ]]; then
+          if [[ -n "${LIGHT_PERF_MATRIX:-}" ]]; then
+            # Reuse the parent selection without installing PyYAML a second
+            # time. Keep PR Nightly's selected_matrix and probe path separate.
+            test -n "$SOURCE_SHA"
+            test "$WHEEL_SHA" = "$SOURCE_SHA"
+            python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import os
+          import re
+
+          entries = json.loads(os.environ["LIGHT_PERF_MATRIX"])["include"]
+          expected = os.environ["MODELS"].split(",")
+          capture = os.environ.get("CAPTURE_BASELINE") == "true"
+          if not isinstance(entries, list) or not entries or (capture and len(expected) != 1):
+              raise SystemExit("Expected a nonempty Light Perf job matrix")
+          keys = set()
+          policies = {}
+          for entry in entries:
+              key = entry["key"]
+              policy = re.fullmatch(r"tests/ppu/policy/models/([a-z0-9][a-z0-9.-]*)\.yaml", entry["policy_path"])
+              if (
+                  not policy or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key)
+                  or not (key == policy[1] or key.startswith(policy[1] + "-"))
+                  or key in keys or entry["hardware"] != "zhenwu_m890"
+                  or type(entry["ppu_count"]) is not int or not 1 <= entry["ppu_count"] <= 8
+                  or (not capture and "capture_cases" in entry)
+                  or (capture and not (entry.get("capture_cases") or entry.get("presets")))
+              ):
+                  raise SystemExit("Invalid Light Perf matrix entry")
+              keys.add(key)
+              policies[policy[1]] = None
+          if list(policies) != expected:
+              raise SystemExit("Light Perf matrix does not match the selected policies")
+          print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
+          PY
+          elif [[ -n "${SELECTED_MATRIX:-}" ]]; then
             python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
           import json
           import os

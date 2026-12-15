@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -295,3 +296,109 @@ def test_capture_requires_same_run_wheels(selector, tmp_path):
     jobs = json.loads(values["recipe_matrix"])["include"]
     assert len(jobs) == 6
     assert all(job["capture_cases"] for job in jobs)
+
+
+@pytest.mark.parametrize(
+    "capture, grouped, count",
+    [(False, False, 2), (True, False, 6), (True, True, 1), (False, True, 1)],
+)
+def test_nightly_passes_exact_matrix_without_second_selector_install(
+    selector, tmp_path, capture, grouped, count
+):
+    workflows = ROOT / ".github/workflows"
+    nightly = yaml.safe_load((workflows / "ppu-accuracy-nightly.yaml").read_text())[
+        "jobs"
+    ]
+    prepare = yaml.safe_load((workflows / "_ppu-recipe-model-sanity.yaml").read_text())[
+        "jobs"
+    ]["prepare"]
+    parent = next(s for s in nightly["select"]["steps"] if s.get("id") == "select")
+    worker = next(s for s in prepare["steps"] if s.get("id") == "select")
+    install = next(
+        s
+        for s in prepare["steps"]
+        if s.get("name") == "Install Recipe selector dependency"
+    )
+    assert (
+        install["if"]
+        == "inputs.selected_matrix == '' && inputs.light_perf_matrix == ''"
+    )
+    assert parent["env"]["CAPTURE_BASELINE"] == "${{ inputs.capture_baseline }}"
+    assert (
+        nightly["select"]["outputs"]["light_perf_matrix"]
+        == "${{ steps.select.outputs.light_perf_matrix }}"
+    )
+    assert (
+        nightly["recipe-light-perf"]["with"]["light_perf_matrix"]
+        == "${{ needs.select.outputs.light_perf_matrix }}"
+    )
+    assert worker["env"]["LIGHT_PERF_MATRIX"] == "${{ inputs.light_perf_matrix }}"
+    if grouped:
+        policy = yaml.safe_load((tmp_path / POLICY).read_text())
+        policy["tiers"]["light_perf"]["group_by_topology"] = True
+        (tmp_path / POLICY).write_text(yaml.safe_dump(policy))
+    ci = tmp_path / "scripts/ci"
+    ci.mkdir(parents=True)
+    for name in ("ppu_e2e_select.py", "ppu_recipe.py"):
+        (ci / name).write_bytes((ROOT / "scripts/ci" / name).read_bytes())
+    script = parent["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    out = tmp_path / "parent-output"
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_OUTPUT": str(out),
+        "GITHUB_RUN_ID": "11",
+        "GITHUB_SHA": "a" * 40,
+        "TARGET_SHA": "a" * 40,
+        "RECIPE_PUBLIC_ENABLED": "true",
+        "MODELS": f"light_perf:{SLUG}",
+        "SKIP_WHEEL_BUILD": "false",
+        "CAPTURE_BASELINE": str(capture).lower(),
+    }
+    subprocess.run(
+        [sys.executable, "-B", "-c", script], env=env, cwd=tmp_path, check=True
+    )
+    values = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    matrix = json.loads(values["light_perf_matrix"])
+    assert len(matrix["include"]) == count
+    assert values["light_perf_keys"].split(",") == [e["key"] for e in matrix["include"]]
+    assert matrix == selector.build_recipe_matrix(
+        SLUG, "light_perf", repo_root=tmp_path, capture_baseline=capture
+    )
+
+    # No local recipe code or YAML parser is needed by the receiving step.
+    work = tmp_path / "empty"
+    work.mkdir()
+    env.update(
+        GITHUB_OUTPUT=str(work / "output"),
+        TIER="light_perf",
+        MODELS=values["light_perf_models"],
+        SOURCE_SHA=values["target_sha"],
+        WHEEL_SHA=values["target_sha"],
+        BUILD_RUN_ID="11",
+        PR_MODE="false",
+        SELECTED_MATRIX="",
+        LIGHT_PERF_MATRIX=values["light_perf_matrix"],
+    )
+    job = matrix["include"][0]
+    for override in [
+        {"MODELS": "unrelated"},
+        {"WHEEL_SHA": "b" * 40},
+        {"SELECTED_MATRIX": values["light_perf_matrix"]},
+        {"LIGHT_PERF_MATRIX": json.dumps({"include": [job, job]})},
+        {
+            "LIGHT_PERF_MATRIX": json.dumps(
+                {"include": [{**job, "hardware": "zhenwu_810e"}]}
+            )
+        },
+        {"LIGHT_PERF_MATRIX": json.dumps({"include": [{**job, "ppu_count": 9}]})},
+        {},
+    ]:
+        result = subprocess.run(
+            ["bash", "-eu", "-c", worker["run"]], env=env | override, cwd=work
+        )
+        assert (result.returncode == 0) == (not override)
+    received = dict(
+        line.split("=", 1) for line in (work / "output").read_text().splitlines()
+    )
+    assert json.loads(received["recipe_matrix"]) == matrix

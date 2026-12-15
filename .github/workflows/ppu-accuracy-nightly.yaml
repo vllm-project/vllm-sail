@@ -145,6 +145,7 @@ jobs:
       run_reuse: ${{ steps.select.outputs.run_reuse }}
       light_perf_models: ${{ steps.select.outputs.light_perf_models }}
       light_perf_keys: ${{ steps.select.outputs.light_perf_keys }}
+      light_perf_matrix: ${{ steps.select.outputs.light_perf_matrix }}
       target_sha: ${{ steps.select.outputs.target_sha }}
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -313,6 +314,7 @@ jobs:
           SCHEDULED_RECIPE_ENABLED: ${{ github.event_name == 'schedule' && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' }}
           SCHEDULED_LIGHT_PERF_ENABLED: "true"
           SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline }}
           VERIFIED_TARGET_SHA: ${{ steps.verify_target.outputs.target_sha }}
           SCHEDULED_REUSE: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
           TARGET_REF: ${{ inputs.target_ref }}
@@ -360,14 +362,17 @@ jobs:
                   handle.write(f"run_recipe{suffix}={str(bool(entries)).lower()}\n")
 
           def light_perf_models(models=""):
+              # Only the dispatch ref supports capture. Older target refs
+              # can still run regression with their original selector API.
+              options = {"capture_baseline": True} if os.environ.get("CAPTURE_BASELINE") == "true" else {}
               try:
-                  matrix = select.build_recipe_matrix(models, "light_perf", hardware="zhenwu_m890")
+                  matrix = select.build_recipe_matrix(models, "light_perf", hardware="zhenwu_m890", **options)
               except ValueError as error:
                   sys.exit(f"Light perf policy is unavailable for the selected target_ref: {error}")
               entries = matrix["include"]
-              # The reusable workflow selects policies. Reports identify jobs,
-              # which can include several presets for the same policy.
+              # Use one expansion for dispatch, worker jobs and notification keys.
               with output.open("a", encoding="utf-8") as handle:
+                  handle.write("light_perf_matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n")
                   handle.write("light_perf_keys=" + ",".join(e["key"] for e in entries) + "\n")
               return ",".join(dict.fromkeys(Path(e["policy_path"]).stem for e in entries))
 
@@ -627,6 +632,7 @@ jobs:
       wheel_source_sha: ${{ needs.select.outputs.target_sha }}
       build_run_id: ${{ github.run_id }}
       models: ${{ needs.select.outputs.light_perf_models }}
+      light_perf_matrix: ${{ needs.select.outputs.light_perf_matrix }}
       light_perf: true
       capture_baseline: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_baseline == true }}
       runtime_version: ${{ needs.select.outputs.version }}
