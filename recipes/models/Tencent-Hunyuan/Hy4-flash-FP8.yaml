@@ -49,6 +49,9 @@ features:
           - '{"method":"dfly","num_speculative_tokens":5}'
 variants:
   default:
+    sources:
+      huggingface: Tencent-Hunyuan/Hy4-flash-FP8
+      modelscope: Tencent-Hunyuan/Hy4-flash-FP8
     precision: fp8
     hardware: zhenwu_m890
     extra_args: []
