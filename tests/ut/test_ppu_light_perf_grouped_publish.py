@@ -42,7 +42,7 @@ def test_grouped_publisher(tmp_path, monkeypatch, mode, expected_status):
     measurements = {}
     reports = {}
     for preset, names in expected.items():
-        metrics = {name: {"median_us": 100, "cv": 0.01} for name in names}
+        metrics = {name: {"median_us": 100, "cv": 0.35} for name in names}
         current = {"metrics": metrics, "provenance": {"private": "private-content"}}
         measurements[preset] = current
         if capture:
@@ -66,7 +66,7 @@ def test_grouped_publisher(tmp_path, monkeypatch, mode, expected_status):
     if mode == "extra_preset":
         reports["private-content"] = reports["TP_cached"]
     if mode == "unstable":
-        measurements["TP_cached"]["metrics"]["cached"]["cv"] = 0.16
+        measurements["TP_cached"]["metrics"]["cached"]["cv"] = 0.35001
     perf.write_json(results / "summary.json", report)
     perf.write_json(results / "measurement.json", {"presets": measurements})
     subprocess.run(

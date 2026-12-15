@@ -916,8 +916,11 @@ def test_light_perf_selects_baseline_chip_for_matching_devices(modules):
         (105, 0, "PASS", "not_applicable"),
         (105.00001, 0, "FAIL", "light_perf_regression"),
         (106, 0.10, "FAIL", "light_perf_regression"),
-        (104, 0.16, "UNSTABLE", "light_perf_measurement_unstable"),
-        (106, 0.16, "FAIL", "light_perf_regression"),
+        (104, 0.16, "PASS", "not_applicable"),
+        (105, 0.35, "PASS", "not_applicable"),
+        (105.00001, 0.35, "FAIL", "light_perf_regression"),
+        (104, 0.35001, "UNSTABLE", "light_perf_measurement_unstable"),
+        (106, 0.35001, "FAIL", "light_perf_regression"),
     ],
 )
 def test_light_perf_regression_threshold(

@@ -225,12 +225,12 @@ def test_publish_capture(tmp_path, runner, invalid):
     results.mkdir()
     public = tmp_path / "public"
     public.mkdir()
-    metrics = {"short": {"median_us": MEDIAN, "cv": 0.0}}
+    metrics = {"short": {"median_us": MEDIAN, "cv": 0.35}}
     summary = runner.capture_summary(metrics, "short")
     if invalid == "median":
         summary["cases"][0]["median_us"] += 1
     if invalid == "unstable":
-        metrics["short"]["cv"] = 0.16
+        metrics["short"]["cv"] = 0.35001
     runner.write_json(results / "summary.json", summary)
     runner.write_json(
         results / "measurement.json",
