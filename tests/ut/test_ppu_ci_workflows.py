@@ -2407,9 +2407,13 @@ def test_accuracy_nightly_routes_selected_models(
         light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
     expect_light_perf = (
-        scheduled_recipe_enabled or models.strip() == "light_perf:deepseek-v4.1-flash"
+        full_selection or models.strip() == "light_perf:deepseek-v4.1-flash"
     )
     assert bool(expression(light_perf["if"], context)) == expect_light_perf
+    assert (
+        bool(expression(light_perf["if"], {**context, "inputs.notify": False}))
+        == expect_light_perf
+    )
     assert values.get("light_perf_models", "") == (
         "deepseek-v4.1-flash" if expect_light_perf else ""
     )

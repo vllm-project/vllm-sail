@@ -258,9 +258,11 @@ cases on eight M890 devices. The same selector accepts policies with multiple
 The Actions summary shows the measured latency, baseline and change for every
 shape, along with any differences in the runtime or recipe configuration. The
 performance job fails if any case's median latency is more than 5% above its
-checked-in baseline. The default-branch cron runs every eligible M890 policy
-with a `light_perf` tier when `PPU_RECIPE_PUBLIC_ENABLED=true`, through
-`SCHEDULED_LIGHT_PERF_ENABLED` in `ppu-accuracy-nightly.yaml`. Each selected
+checked-in baseline. Scheduled runs and full Nightly dispatches (`recipe:all`
+or blank) include every eligible M890 Light Perf policy when Recipe CI and
+`SCHEDULED_LIGHT_PERF_ENABLED` are enabled and the run builds its own wheels.
+This applies to bot dispatches regardless of notification settings. Prebuilt
+image runs and `recipe:<slug1,slug2>` selections run Model Sanity only. Each selected
 policy runs every `--case` in each selected preset. Record each case median
 in the corresponding preset baseline under `tests/e2e/perf/baselines/890p/`.
 
