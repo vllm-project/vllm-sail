@@ -324,6 +324,7 @@ def test_hy4_flash_recipe_uses_cpu_engram_and_native_dfly(preset: str | None) ->
         "--moe-backend",
         "--limit-mm-per-prompt",
         "--engram-config",
+        "--enable-auto-tool-choice",
         "--reasoning-parser",
         "--tool-call-parser",
     }
@@ -352,9 +353,33 @@ def test_hy4_flash_recipe_uses_cpu_engram_and_native_dfly(preset: str | None) ->
     }
     assert "VLLM_USE_RUST_FRONTEND=1" in doc["notes"]
     assert resolved["enabled_features"] == (
-        ["reasoning"] if preset == "prefill" else ["reasoning", "spec_decoding"]
+        ["tool_calling", "reasoning"]
+        if preset == "prefill"
+        else ["tool_calling", "reasoning", "spec_decoding"]
     )
     assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "1800"}
+
+
+@pytest.mark.parametrize("feature", ["tool_calling", "reasoning"])
+def test_hy4_flash_recipe_features_can_be_disabled_independently(feature) -> None:
+    recipe = RECIPES_DIR / "Tencent-Hunyuan" / "Hy4-flash-FP8.yaml"
+    doc = yaml.safe_load(recipe.read_text())
+    doc["presets"]["feature_contract"] = {
+        "select": {"features": {feature: False}},
+        "args": [],
+    }
+    resolved = ppu_recipe._resolve_recipe_from_doc(
+        doc,
+        recipe_label=str(recipe),
+        preset="feature_contract",
+        base_env={"VLLM_USE_RUST_FRONTEND": "0"},
+    )
+    flags = _flag_values(resolved["flags"])
+    assert ("--enable-auto-tool-choice" in flags) == (feature != "tool_calling")
+    assert ("--tool-call-parser" in flags) == (feature != "tool_calling")
+    assert ("--reasoning-parser" in flags) == (feature != "reasoning")
+    assert feature not in resolved["enabled_features"]
+    assert "--speculative-config" in flags
 
 
 def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:

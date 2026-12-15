@@ -14,6 +14,7 @@ ppu:
     nodes: 1
     devices_per_node: 8
   default_features:
+    - tool_calling
     - reasoning
     - spec_decoding
   external_env: []
@@ -34,11 +35,14 @@ model:
   base_env:
     VLLM_ENGINE_READY_TIMEOUT_S: "1800"
 features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - hy_v4
   reasoning:
     args:
       - --reasoning-parser
-      - hy_v4
-      - --tool-call-parser
       - hy_v4
   spec_decoding:
     default_mode: dfly
@@ -69,11 +73,13 @@ presets:
     args: []
 notes: >-
   Single-node Zhenwu M890 TP8 with native mixed FP8/BF16 weights and CPU-offloaded
-  Engram. Launch with VLLM_USE_RUST_FRONTEND=1 in the execution environment;
+  Engram. The default Python frontend enables automatic tool choice;
+  VLLM_USE_RUST_FRONTEND=1 is optional in the execution environment.
   Rust unified parsing requires matching hy_v4 tool and reasoning parsers.
   The baseline and decode preset enable checkpoint-native DFly with five draft
   tokens; prefill disables speculation. Serving dtype, context length, KV dtype,
   batch limits, prefix caching and graph execution retain framework defaults.
-  Text benchmarks were verified with the decode configuration; image accuracy,
-  full-context requests, other topologies and performance speedup are unverified.
+  Text benchmarks were verified with Rust before automatic tool choice was enabled;
+  Python frontend tool requests, image accuracy, full-context requests, other
+  topologies and performance speedup are unverified.
   CI promotion requires runner checkpoint availability and a reviewed accuracy golden.
