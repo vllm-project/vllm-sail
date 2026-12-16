@@ -50,6 +50,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_FORCE_MOE_WNA16_CUDA: bool = False
     VLLM_SAIL_ENABLE_MOE_MARLIN: bool = False
     VLLM_SAIL_MEGA_MOE_MMA_TYPE: str = "fp8xfp4"
+    VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
+    VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP: bool = True
     VLLM_SAIL_STEP5_TP_DENSE_FFN: bool = False
     VLLM_SAIL_MEGA_MOE_ULTRA_EP: bool = False
@@ -634,6 +636,25 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         getter=_int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
     ),
     # -- DeepSeek V4.1 -----------------------------------------------------
+    _bool_spec(
+        "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Overlap the shared MLP with native FP4 MegaMoE routing and execution "
+            "on M890 for single-token decode with TP1 and expert parallelism. "
+            "VLLM_DISABLE_SHARED_EXPERTS_STREAM takes precedence."
+        ),
+    ),
+    _positive_int_spec(
+        "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS",
+        section="DeepSeek V4.1",
+        default=64,
+        description=(
+            "Maximum padded tokens per rank for DeepSeek V4.1 shared expert "
+            "overlap. Batches of 16 tokens or fewer keep the native gate path."
+        ),
+    ),
     _choice_spec(
         "VLLM_SAIL_MEGA_MOE_MMA_TYPE",
         section="DeepSeek V4.1",
