@@ -29,18 +29,60 @@ def is_draft_weight(name: str) -> bool:
     )
 
 
-def main_checkpoint_weights(
-    weights: Iterable[tuple[str, _T]],
-) -> Iterator[tuple[str, _T]]:
-    """Also handle mixed shards and loaders without shard-level filtering."""
-    seen: set[str] = set()
-    for name, tensor in weights:
-        if is_draft_weight(name):
-            continue
-        if name in seen:
-            raise ValueError(f"Duplicate Inkling2 checkpoint tensor: {name}")
-        seen.add(name)
-        yield name, tensor
+class CheckpointLoad:
+    """Track destinations across all chunks of one checkpoint load."""
+
+    def __init__(
+        self,
+        renames: Sequence[tuple[str, str]],
+        shards: Mapping[str, tuple[str, int]],
+        session: set[str] | None = None,
+    ) -> None:
+        self.session = session
+        self._renames = renames
+        self._shards = shards
+        self._seen: dict[str, set[int | None]] = {}
+
+    def _target(self, name: str) -> tuple[str, int | None]:
+        # The vision encoder has its own QKV mapping and skips text renames.
+        if name.startswith("model.visual."):
+            name = name.removeprefix("model.")
+            for shard, proj in enumerate(("q_proj", "k_proj", "v_proj")):
+                if f".self_attn.{proj}." in name:
+                    return name.replace(proj, "qkv_proj"), shard
+            return name, None
+
+        # Apply the pinned Inkling2 loader's tables in the same order.
+        for old, new in self._renames:
+            name = name.replace(old, new)
+        for old, (new, shard) in self._shards.items():
+            if old in name:
+                return name.replace(old, new), shard
+        # Inkling2RMSNorm._load defaults to row zero, even on full attention.
+        return name, 0 if name.endswith(".attn_norm.weight") else None
+
+    def main_weights(
+        self, weights: Iterable[tuple[str, _T]]
+    ) -> Iterator[tuple[str, _T]]:
+        for name, tensor in weights:
+            if is_draft_weight(name):
+                continue
+            target, shard = self._target(name)
+            seen = self._seen.setdefault(target, set())
+            # A whole tensor overlaps every individual shard in either order.
+            if shard in seen or None in seen or (shard is None and seen):
+                raise ValueError(
+                    f"Duplicate Inkling2 checkpoint tensor: {name} -> {target}"
+                )
+            seen.add(shard)
+            yield name, tensor
+
+    def missing_norm_rows(self, name: str, num_inputs: int) -> list[str]:
+        # Whole missing parameters are checked separately by the model loader.
+        seen = self._seen.get(name)
+        if seen is None:
+            return []
+        return [f"{name}.{row}" for row in range(num_inputs) if row not in seen]
 
 
 def resolve_moe_backend(backend: str) -> Literal["w4a4", "w4a16"]:

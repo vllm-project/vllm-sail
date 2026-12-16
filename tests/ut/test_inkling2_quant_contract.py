@@ -4,7 +4,7 @@ import pytest
 
 from vllm_sail.models.inkling2.contracts import (
     QKVR_PROJECTIONS,
-    main_checkpoint_weights,
+    CheckpointLoad,
     normalize_channelwise_layers,
     parse_mixed_quant_config,
     projection_is_quantized,
@@ -26,7 +26,29 @@ def test_unsupported_moe_backend_is_not_silently_overridden(argument):
         resolve_moe_backend(argument)
 
 
-def test_mixed_checkpoint_keeps_target_and_ignores_only_draft_tensors():
+@pytest.fixture
+def checkpoint():
+    # A subset of the upstream tables, without importing torch or vLLM.
+    return CheckpointLoad(
+        (
+            ("model.llm.unembed.", "lm_head."),
+            ("model.llm.", "model."),
+            (".q_l2_clip.scale", ".q_scale"),
+        ),
+        {
+            **{
+                f".attn.{proj}.": (".attn.qkvr.", i)
+                for i, proj in enumerate(QKVR_PROJECTIONS)
+            },
+            **{
+                f".{proj}_input_norm.": (".attn_norm.", i)
+                for i, proj in enumerate("qkv")
+            },
+        },
+    )
+
+
+def test_mixed_checkpoint_keeps_target_and_ignores_only_draft_tensors(checkpoint):
     target = [
         "model.llm.embed.weight",
         "model.visual.layers.0.weight",
@@ -42,15 +64,65 @@ def test_mixed_checkpoint_keeps_target_and_ignores_only_draft_tensors():
         "mask_embed",
     ]
     weights = [(name, object()) for name in target + draft]
-    assert list(main_checkpoint_weights(weights)) == weights[: len(target)]
+    assert list(checkpoint.main_weights(weights)) == weights[: len(target)]
 
 
-def test_duplicate_target_tensor_rejected_before_second_write():
-    name = "model.llm.layers.0.mlp.experts.w2_weight"
-    weights = main_checkpoint_weights([(name, 1), (name, 2)])
-    assert next(weights) == (name, 1)
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("lm_head.weight", "lm_head.weight"),
+        ("model.llm.unembed.weight", "lm_head.weight"),
+        (
+            "model.llm.layers.0.mlp.experts.w2_weight",
+            "model.layers.0.mlp.experts.w2_weight",
+        ),
+        ("model.layers.0.attn.q_l2_clip.scale", "model.layers.0.attn.q_scale"),
+        ("model.llm.layers.0.attn.wk_dv.weight", "model.layers.0.attn.wk_dv.weight"),
+        ("model.layers.0.attn.qkvr.weight", "model.layers.0.attn.wk_dv.weight"),
+        (
+            "model.layers.0.attn.wq_du.weight_scale",
+            "model.layers.0.attn.qkvr.weight_scale",
+        ),
+        ("model.layers.0.attn_norm.weight", "model.llm.layers.0.q_input_norm.weight"),
+        (
+            "model.visual.layers.0.self_attn.v_proj.weight",
+            "visual.layers.0.self_attn.qkv_proj.weight",
+        ),
+    ],
+)
+def test_duplicate_target_tensor_rejected_before_second_write(
+    checkpoint, first, second
+):
+    assert list(checkpoint.main_weights([(first, 1)])) == [(first, 1)]
     with pytest.raises(ValueError, match="Duplicate Inkling2 checkpoint tensor"):
-        next(weights)
+        next(checkpoint.main_weights([(second, 2)]))
+
+
+def test_distinct_qkvr_shards_and_scales_are_independent(checkpoint):
+    weights = [
+        (f"model.llm.layers.{layer}.attn.{proj}.{leaf}", object())
+        for layer in (0, 1)
+        for proj in QKVR_PROJECTIONS
+        for leaf in ("weight", "weight_scale")
+    ]
+    assert list(checkpoint.main_weights(weights)) == weights
+
+
+@pytest.mark.parametrize("missing", range(3))
+def test_norm_rows_across_chunks(checkpoint, missing):
+    names = [f"model.llm.layers.2.{proj}_input_norm.weight" for proj in "qkv"]
+    target = "model.layers.2.attn_norm.weight"
+    list(checkpoint.main_weights((n, i) for i, n in enumerate(names) if i != missing))
+    assert checkpoint.missing_norm_rows(target, 3) == [f"{target}.{missing}"]
+    list(checkpoint.main_weights([(names[missing], missing)]))
+    assert checkpoint.missing_norm_rows(target, 3) == []
+
+
+def test_unsharded_norm_only_fills_row_zero(checkpoint):
+    name = "model.layers.2.attn_norm.weight"
+    list(checkpoint.main_weights([(name, 1)]))
+    assert checkpoint.missing_norm_rows(name, 1) == []
+    assert checkpoint.missing_norm_rows(name, 3) == [f"{name}.1", f"{name}.2"]
 
 
 def test_mixed_metadata_keeps_dense_selection_explicit():

@@ -39,7 +39,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 
 from vllm_sail.models.inkling2.attention import PPUInkling2Attention
-from vllm_sail.models.inkling2.contracts import is_draft_weight, main_checkpoint_weights
+from vllm_sail.models.inkling2.contracts import CheckpointLoad, is_draft_weight
 from vllm_sail.models.inkling2.moe import PPUInkling2MoE
 from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
 
@@ -173,6 +173,7 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
         if vllm_config.model_config.enable_prompt_embeds:
             raise ValueError("Inkling2 does not support prompt embeddings")
         self.config = config = vllm_config.model_config.hf_config
+        self._checkpoint_load: CheckpointLoad | None = None
         self.text_config = text_config = config.text_config
         self.visual = (
             Inkling2VisionEncoder(config.vision_config, text_config.hidden_size)
@@ -197,27 +198,48 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        loaded = super().load_weights(main_checkpoint_weights(weights))
-        # Direct updates may arrive in chunks. vLLM checks the combined set
-        # at finish, when the post-load hook also sees all QKVR shards.
-        if not direct_reload_active(self):
+        direct = direct_reload_active(self)
+        # vLLM creates a fresh tracking set on each begin_direct_reload, even
+        # after a failed update. Plan tracing temporarily removes that set.
+        session = getattr(self, "_loaded_params", None) if direct else None
+        load = self._checkpoint_load
+        if not direct or load is None or load.session is not session:
+            if load is not None:
+                # Discard partial linear-layer records from an aborted load.
+                for layer in self.model.layers:
+                    layer.attn.qkvr.pop_missing_shards()
+            load = self._checkpoint_load = CheckpointLoad(
+                self._renames, self._shards, session
+            )
+        loaded = super().load_weights(load.main_weights(weights))
+        # Direct updates may arrive in chunks. Check their union at finish.
+        if not direct:
             missing = set(dict(self.named_parameters())) - loaded
-            self._check_qkvr_shards()
+            self._check_shards()
             if missing:
                 raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
 
-    def _check_qkvr_shards(self) -> None:
-        missing = [
-            f"model.layers.{i}.attn.qkvr.{shard}"
-            for i, layer in enumerate(self.model.layers)
-            for shard in layer.attn.qkvr.pop_missing_shards()
-        ]
+    def _check_shards(self) -> None:
+        load, self._checkpoint_load = self._checkpoint_load, None
+        missing = []
+        for i, layer in enumerate(self.model.layers):
+            prefix = f"model.layers.{i}"
+            missing.extend(
+                f"{prefix}.attn.qkvr.{shard}"
+                for shard in layer.attn.qkvr.pop_missing_shards()
+            )
+            if load is not None:
+                missing.extend(
+                    load.missing_norm_rows(
+                        f"{prefix}.attn_norm.weight", layer.num_attn_inputs
+                    )
+                )
         if missing:
             raise ValueError(f"Missing checkpoint tensors: {missing}")
 
     def process_weights_after_loading(self) -> None:
-        self._check_qkvr_shards()
+        self._check_shards()
 
 
 @MULTIMODAL_REGISTRY.register_processor(

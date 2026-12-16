@@ -71,9 +71,9 @@ def _synthetic_weights(model):
             continue
         if isinstance(parent, Inkling2RMSNorm):
             for index in range(param.shape[0]):
-                source = (1 + torch.arange(param.shape[-1], device="cpu") % 4 / 32).to(
-                    param.dtype
-                )
+                source = (
+                    1 + index / 8 + torch.arange(param.shape[-1], device="cpu") % 4 / 32
+                ).to(param.dtype)
                 if param.shape[0] == 3:
                     projection = ("q_input_norm", "k_input_norm", "v_input_norm")[index]
                     source_name = _source_name(
@@ -122,14 +122,11 @@ def _synthetic_weights(model):
 
 
 @pytest.fixture(params=["plain", "loop"])
-def synthetic_model(inkling2_runtime, tmp_path, request):
-    import torch
-    from vllm.config import LoadConfig, ModelConfig, VllmConfig, set_current_vllm_config
-    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+def unloaded_model(inkling2_runtime, tmp_path, request):
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
     from vllm.model_executor.model_loader.utils import (
         get_model_architecture,
         initialize_model,
-        process_weights_after_loading,
     )
     from vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 
@@ -177,26 +174,71 @@ def synthetic_model(inkling2_runtime, tmp_path, request):
     with set_current_vllm_config(config):
         model = initialize_model(config)
         assert type(model) is cls
-        expected_parameters = set(dict(model.named_parameters()))
-        sources = dict(_synthetic_weights(model))
-        missing_scale = "model.llm.layers.0.attn.wv_dv.weight_scale"
-        with pytest.raises(
-            ValueError, match="Missing checkpoint tensors.*qkvr.weight_scale"
-        ):
-            model.load_weights(
-                (name, tensor)
-                for name, tensor in sources.items()
-                if name != missing_scale
-            )
-        loaded = model.load_weights(iter(sources.items()))
-        assert loaded == expected_parameters
-        loader = DefaultModelLoader(
-            LoadConfig(model_loader_extra_config={"enable_weights_track": True})
-        )
-        loader.track_weights_loading(model, loaded, quantized=True)
-        # Child hooks must follow quantized-layer postprocessing.
-        process_weights_after_loading(model, config.model_config, torch.device("cuda"))
-        yield model, config, sources
+        yield model, config, dict(_synthetic_weights(model))
+
+
+@pytest.fixture
+def synthetic_model(unloaded_model):
+    import torch
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+
+    model, config, sources = unloaded_model
+    expected_parameters = set(dict(model.named_parameters()))
+    loaded = model.load_weights(iter(sources.items()))
+    assert loaded == expected_parameters
+    loader = DefaultModelLoader(
+        LoadConfig(model_loader_extra_config={"enable_weights_track": True})
+    )
+    loader.track_weights_loading(model, loaded, quantized=True)
+    # Child hooks must follow quantized-layer postprocessing.
+    process_weights_after_loading(model, config.model_config, torch.device("cuda"))
+    return model, config, sources
+
+
+def test_checkpoint_rejects_missing_shards_and_aliases(unloaded_model):
+    model, _, sources = unloaded_model
+    expert = "model.llm.layers.0.mlp.experts.w2_weight"
+    alias = "model.layers.0.mlp.experts.w2_weight"
+    with pytest.raises(ValueError, match="Duplicate Inkling2 checkpoint tensor"):
+        model.load_weights([(expert, sources[expert]), (alias, sources[expert])])
+    for missing, target in (
+        ("model.llm.layers.0.attn.wv_dv.weight_scale", "qkvr.weight_scale"),
+        ("model.llm.layers.2.k_input_norm.weight", "attn_norm.weight.1"),
+    ):
+        with pytest.raises(ValueError, match=f"Missing checkpoint tensors.*{target}"):
+            model.load_weights((n, t) for n, t in sources.items() if n != missing)
+    assert model.load_weights(sources.items()) == set(dict(model.named_parameters()))
+
+
+def test_direct_reload_tracks_norm_rows_across_chunks(unloaded_model):
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        record_checkpoint_layout,
+    )
+
+    model, _, sources = unloaded_model
+    q, k, v = [f"model.llm.layers.2.{p}_input_norm.weight" for p in "qkv"]
+    record_checkpoint_layout(model)
+    begin_direct_reload(model)
+    model.load_weights([(q, sources[q])])
+    with pytest.raises(ValueError, match="Duplicate Inkling2 checkpoint tensor"):
+        model.load_weights([("model.layers.2.q_input_norm.weight", sources[q])])
+
+    # A fresh begin after a failed update must discard the old row record.
+    begin_direct_reload(model)
+    model.load_weights([(q, sources[q])])
+    model.load_weights([(v, sources[v])])
+    with pytest.raises(
+        ValueError, match="Missing checkpoint tensors.*attn_norm.weight.1"
+    ):
+        model.process_weights_after_loading()
+
+    begin_direct_reload(model)
+    for name in (v, q, k):
+        model.load_weights([(name, sources[name])])
+    model.process_weights_after_loading()
 
 
 def test_registered_model_complete_source_load_and_finalize(synthetic_model):
@@ -380,7 +422,7 @@ def test_loop_mro_controller_aliases_and_public_cache_owners(synthetic_model):
 def test_loaded_native_norms_against_exact_binary_reference(synthetic_model):
     import torch
 
-    model, _, _ = synthetic_model
+    model, _, sources = synthetic_model
     # All rows have RMS=1. With eps=1e-6 and binary weights from the synthetic
     # loader, the correction is much smaller than half a BF16 ULP. Its only
     # final BF16 rounding therefore gives exactly sign(x) * loaded weight.
@@ -390,10 +432,12 @@ def test_loaded_native_norms_against_exact_binary_reference(synthetic_model):
         .expand(3, -1)
         .contiguous()
     )
-    for layer in model.model.layers:
+    for i, layer in enumerate(model.model.layers):
         for index in range(layer.num_attn_inputs):
             actual = layer.attn_norm(x, index)
-            expected = (x * layer.attn_norm.weight[index].float()).to(torch.bfloat16)
+            norm = "attn_norm" if layer.is_local else f"{'qkv'[index]}_input_norm"
+            source = sources[f"model.llm.layers.{i}.{norm}.weight"]
+            expected = (x * source.to(x.device).float()).to(torch.bfloat16)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
