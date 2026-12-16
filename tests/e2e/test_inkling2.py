@@ -513,7 +513,6 @@ def test_real_image_processor_patch_order_and_padding(inkling2_runtime):
 def test_real_renderer_and_parser_with_local_tokenizer(inkling2_runtime):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
-    from transformers.models.gpt2.tokenization_gpt2 import bytes_to_unicode
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.parser.inkling import INKLING_CONTROL_TOKENS, InklingParser
     from vllm.renderers.inkling import _HfBackedTmlTokenizer
@@ -525,7 +524,8 @@ def test_real_renderer_and_parser_with_local_tokenizer(inkling2_runtime):
     # A real byte-level tokenizer, constructed locally with no Hub access or
     # checkpoint vocabulary. Unlike an internal mock, it genuinely tokenizes
     # and decodes the JSON and all ordinary message text.
-    vocab = {char: i for i, char in enumerate(bytes_to_unicode().values())}
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    vocab = {char: i for i, char in enumerate(alphabet)}
     backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
