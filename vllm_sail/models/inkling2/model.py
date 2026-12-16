@@ -9,7 +9,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.reload.direct import direct_reload_active
+from vllm.model_executor.model_loader.reload.direct import (
+    direct_reload_active,
+    reloads_directly,
+)
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.models.inkling2.nvidia.loop import (
@@ -196,6 +199,7 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
             org_vocab_size=text_config.vocab_size,
             soft_cap=text_config.final_logit_softcapping,
         )
+        self._dummy_start = vllm_config.load_config.load_format == "dummy"
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
         direct = direct_reload_active(self)
@@ -246,6 +250,12 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
 
     def process_weights_after_loading(self) -> None:
         self._check_shards()
+        if self._dummy_start and reloads_directly(self):
+            # DummyModelLoader reports no names. Seed vLLM's completeness
+            # check from the recorded layout so even the first real update
+            # cannot establish a partial checkpoint as the required set.
+            self._required_params = set(self._ckpt_param_names)
+            self._dummy_start = False
 
 
 @MULTIMODAL_REGISTRY.register_processor(

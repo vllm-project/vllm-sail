@@ -112,7 +112,7 @@ def _synthetic_weights(model):
                 source = torch.randint(
                     0, 256, shape, dtype=torch.uint8, generator=generator, device="cpu"
                 )
-        elif leaf == "weight_scale":
+        elif leaf.endswith("weight_scale"):
             source = torch.full(shape, 1 / 32, dtype=param.dtype, device="cpu")
         else:
             source = (torch.randn(shape, generator=generator, device="cpu") / 32).to(
@@ -251,6 +251,62 @@ def test_direct_reload_tracks_norm_rows_across_chunks(unloaded_model):
     for name in (v, q, k):
         model.load_weights([(name, sources[name])])
     model.process_weights_after_loading()
+
+
+def test_dummy_start_requires_complete_first_checkpoint(inkling2_runtime, monkeypatch):
+    import torch
+    from deep_gemm import preprocess_mxfp4_scales
+    from vllm.config import LoadConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+    from vllm.model_executor.model_loader.reload.direct import (
+        begin_direct_reload,
+        finish_direct_reload,
+    )
+
+    from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
+
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    config = VllmConfig(
+        model_config=inkling2_runtime.model_config,
+        parallel_config=inkling2_runtime.parallel_config,
+        load_config=LoadConfig(load_format="dummy"),
+        quant_config=PPUInkling2MixedConfig(["model.layers.3.mlp.experts"]),
+    )
+    with set_current_vllm_config(config):
+        loader = DummyModelLoader(config.load_config)
+        model = loader.load_model(config, config.model_config)
+        mxfp4 = model.model.layers[0].mlp.experts
+        fp8 = model.model.layers[3].mlp.experts
+        assert (mxfp4.weight_format, fp8.weight_format) == ("mxfp4", "fp8")
+        assert mxfp4._runtime_scales_ready and fp8._runtime_scales_ready
+        for name in ("w13", "w2"):
+            torch.testing.assert_close(
+                getattr(mxfp4, f"{name}_runtime_scale"),
+                preprocess_mxfp4_scales(getattr(mxfp4, f"{name}_weight_scale")),
+                rtol=0,
+                atol=0,
+            )
+            scale = getattr(fp8, f"{name}_runtime_scale")
+            assert (scale > 0).all()
+            torch.testing.assert_close(scale, getattr(fp8, f"{name}_weight_scale"))
+
+        begin_direct_reload(model)
+        sources = dict(_synthetic_weights(model))
+        missing = "model.llm.layers.3.mlp.experts.w2_weight_scale"
+        model.load_weights((n, t) for n, t in sources.items() if n != missing)
+        with pytest.raises(RuntimeError, match="direct reload: .*w2_weight_scale"):
+            finish_direct_reload(model, config.model_config, torch.device("cuda"))
+        # The expert must also leave dummy mode on its first real shard.
+        with pytest.raises(
+            RuntimeError, match="FP8 weights are incomplete.*w2_weight_scale"
+        ):
+            fp8.process_weights_after_loading()
+
+        begin_direct_reload(model)
+        model.load_weights(sources.items())
+        finish_direct_reload(model, config.model_config, torch.device("cuda"))
+        assert mxfp4._runtime_scales_ready and fp8._runtime_scales_ready
+        assert (fp8.w2_runtime_scale == 1 / 32).all()
 
 
 def test_registered_model_complete_source_load_and_finalize(synthetic_model):

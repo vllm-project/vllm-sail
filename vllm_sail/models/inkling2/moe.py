@@ -84,9 +84,9 @@ class PPUInkling2Experts(nn.Module):
     ) -> None:
         super().__init__()
         self._check_runtime_supported()
-        self.backend = resolve_moe_backend(
-            get_current_vllm_config().kernel_config.moe_backend
-        )
+        vllm_config = get_current_vllm_config()
+        self.backend = resolve_moe_backend(vllm_config.kernel_config.moe_backend)
+        self._dummy_weights = vllm_config.load_config.load_format == "dummy"
         self.weight_format = (
             "fp8"
             if quant_config is not None and quant_config.is_fp8_expert(prefix)
@@ -144,6 +144,9 @@ class PPUInkling2Experts(nn.Module):
                         )
                     },
                 )
+                if fp8 and suffix == "weight_scale":
+                    # DummyModelLoader otherwise samples signed FP32 scales.
+                    set_weight_attrs(param, {"dummy_weight_value": 1 / 128})
                 self.register_parameter(param_name, param)
             self.register_buffer(f"{name}_runtime_scale", None, persistent=False)
         start = self.ep_rank * self.num_experts
@@ -178,6 +181,7 @@ class PPUInkling2Experts(nn.Module):
             )
         start = self.ep_rank * self.num_experts
         _load_full(param, loaded.narrow(0, start, self.num_experts))
+        self._dummy_weights = False
         self._loaded_parameters.add(name)
         # A captured graph still holds the addresses of both scale buffers.
         self._runtime_scales_ready = False
@@ -189,9 +193,11 @@ class PPUInkling2Experts(nn.Module):
             "w13_weight_scale",
             "w2_weight_scale",
         }
-        if self._loaded_parameters != required:
+        # DummyModelLoader fills local tensors directly. Still prepare runtime
+        # scales, and require every shard as soon as a checkpoint is loaded.
+        if not self._dummy_weights and self._loaded_parameters != required:
             raise RuntimeError(
-                "Inkling2 MXFP4 weights are incomplete: "
+                f"Inkling2 {self.weight_format.upper()} weights are incomplete: "
                 f"{sorted(required - self._loaded_parameters)}"
             )
         if self.weight_format == "fp8":
