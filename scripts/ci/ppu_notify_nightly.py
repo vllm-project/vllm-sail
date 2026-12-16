@@ -38,6 +38,7 @@ SETUP = (
 )
 LIGHT_PERF = (
     "light_perf_measurement_failed",
+    "light_perf_measurement_oom",
     "light_perf_measurement_timeout",
     "light_perf_measurement_unstable",
     "light_perf_regression",
@@ -95,11 +96,9 @@ def failure(model, phase):
     return {"model": model, "status": "fail", "phase": phase}
 
 
-def light_perf_evidence(root, run_id, attempt):
+def light_perf_evidence(root, model, run_id, attempt):
     report = json_file(
-        root
-        / f"ppu-recipe-light_perf-deepseek-v4.1-flash-{run_id}-{attempt}"
-        / "summary.json"
+        root / f"ppu-recipe-light_perf-{model}-{run_id}-{attempt}" / "summary.json"
     )
     status = report["status"]
     if status == "pass" and not report["cases"]:
@@ -111,6 +110,50 @@ def light_perf_evidence(root, run_id, attempt):
         else runtime_failure_phase(reason)
     )
     return status, phase, None, None
+
+
+REUSE_JOB = "Upstream reuse / Check every upstream reuse shard"
+
+
+def reuse_results(root, run_id, job, outcome):
+    # Publish only validated module names and durations. The workflow summary
+    # carries the detailed file list and the resource breakdown.
+    missing = [failure("upstream-reuse", "missing evidence")]
+    if not job:
+        return missing
+    try:
+        summary = json_file(
+            root / f"reuse-summary-{run_id}-{job.attempt}" / "reuse-summary.json"
+        )
+        modules = summary["modules"]
+        if not isinstance(modules, dict) or not modules:
+            return missing
+        rows = []
+        for name, module in modules.items():
+            label = "reuse-" + name
+            if not MODEL.fullmatch(label) or not isinstance(module, dict):
+                return missing
+            if not isinstance(module["failed_files"], list) or module["files"] < 1:
+                return missing
+            passed = not module["failed_files"] and module["passed"] >= module["files"]
+            rows.append(
+                {
+                    "model": label,
+                    "status": "pass" if passed else "fail",
+                    "phase": "upstream reuse",
+                    "job_id": job.job_id,
+                    "job_elapsed_s": int(module["seconds"]),
+                }
+            )
+        if (
+            job.conclusion != "success"
+            or outcome != "success"
+            or summary["errors"] != []
+        ) and all(row["status"] == "pass" for row in rows):
+            rows.append(failure("upstream-reuse", "upstream reuse"))
+        return rows
+    except (OSError, KeyError, TypeError, OverflowError, ValueError, RecursionError):
+        return missing
 
 
 def collect(root):
@@ -127,15 +170,21 @@ def collect(root):
             for key in recipe_810e
         }
     )
-    light_perf = os.environ.get("NOTIFY_LIGHT_PERF_SELECTED") == "true"
-    light_perf_job = (
-        "Lightweight Performance Regression / Light perf deepseek-v4.1-flash"
-    )
-    light_perf_key = "deepseek-v4.1-flash-light-perf"
-    selected_keys = recipe + recipe_810e + ([light_perf_key] if light_perf else [])
-    expected_jobs = set(recipe_jobs)
-    if light_perf:
-        expected_jobs.add(light_perf_job)
+    light_perf_models = os.environ.get("NOTIFY_LIGHT_PERF_MODELS")
+    light_perf = light_perf_models.split(",") if light_perf_models else []
+    if len(light_perf) != len(set(light_perf)) or any(
+        not MODEL.fullmatch(key) for key in light_perf
+    ):
+        raise ValueError("Invalid lightweight performance selection")
+    light_perf_jobs = {
+        f"Lightweight Performance Regression / Light perf {key}": key
+        for key in light_perf
+    }
+    selected_keys = recipe + recipe_810e + [f"{key}-light-perf" for key in light_perf]
+    expected_jobs = recipe_jobs.keys() | light_perf_jobs.keys()
+    reuse = os.environ.get("NOTIFY_REUSE_RESULT")
+    if reuse:
+        expected_jobs.add(REUSE_JOB)
     jobs, elapsed = run_jobs(expected_jobs)
     build = os.environ["NOTIFY_BUILD_RESULT"]
     skip_build = os.environ.get("NOTIFY_SKIP_BUILD") == "true"
@@ -155,12 +204,12 @@ def collect(root):
             results.append(
                 model_result(key, jobs.get(name), partial(evidence, root, key, run_id))
             )
-        if light_perf:
+        for name, key in light_perf_jobs.items():
             results.append(
                 model_result(
-                    light_perf_key,
-                    jobs.get(light_perf_job),
-                    partial(light_perf_evidence, root, run_id),
+                    f"{key}-light-perf",
+                    jobs.get(name),
+                    partial(light_perf_evidence, root, key, run_id),
                 )
             )
         if not results:
@@ -169,4 +218,6 @@ def collect(root):
             os.environ["NOTIFY_RECIPE_RESULT"] == "failure"
         ):
             results.append(failure("model-matrix", "matrix"))
+    if reuse:
+        results.extend(reuse_results(root, run_id, jobs.get(REUSE_JOB), reuse))
     return {"elapsed_s": elapsed, "results": results}
