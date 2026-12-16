@@ -491,7 +491,9 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
         "vllm.models.glm5next.nvidia.sparse_indexer",
     ],
 )
-def test_optional_gates_rebind_preloaded_and_future_consumers(modules, cute_consumer):
+def test_optional_gates_rebind_preloaded_and_future_consumers(
+    modules, patch_utils_module, cute_consumer
+):
     platform = types.SimpleNamespace(ppu=True, is_ppu=lambda: platform.ppu)
     modules("vllm.platforms", current_platform=platform)
 
@@ -515,6 +517,15 @@ def test_optional_gates_rebind_preloaded_and_future_consumers(modules, cute_cons
     humming.has_humming = lambda: "other override"
     patched._rebind_loaded_consumers()
     assert humming.has_humming() == "other override"
+    assert {
+        record.target: record.conditional_rebind
+        for record in patch_utils_module.PATCH_REGISTRY
+    } == {
+        f"{provider.__name__}.has_cutedsl": False,
+        f"{provider.__name__}.has_humming": False,
+        f"{cute.__name__}.has_cutedsl": True,
+        f"{humming.__name__}.has_humming": True,
+    }
 
 
 @pytest.mark.parametrize(

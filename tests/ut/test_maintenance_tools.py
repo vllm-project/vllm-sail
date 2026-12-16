@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.modules import load_patch
 from tools import _common, check_patch_drift, patch_manifest, render_env_docs
 from tools import port_upstream_kernels as upstream
 
@@ -258,6 +259,35 @@ def test_check_patch_drift_distinguishes_known_soft_drift_from_incremental_drift
     assert json.loads(out_json.read_text(encoding="utf-8"))["incremental_drifted"] == [
         "vllm.b.fn"
     ]
+
+
+def test_patch_drift_tracks_providers_not_consumer_rebinds(modules, patch_utils_module):
+    def probe():
+        return True
+
+    modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: True))
+    modules("vllm.utils.import_utils", has_cutedsl=probe, has_humming=probe)
+    consumer = "vllm.model_executor.layers.sparse_attn_indexer"
+    modules(consumer, has_cutedsl=probe)
+    gates = load_patch("vllm_sail/patch/enhancement/import_gates.py")
+
+    providers = {f"vllm.utils.import_utils.{name}" for name in gates._CONSUMERS}
+    consumers = {
+        f"{module}.{name}"
+        for name, module_names in gates._CONSUMERS.items()
+        for module in module_names
+    }
+    baseline = check_patch_drift._read_baseline()
+    assert providers <= baseline.keys()
+    assert consumers.isdisjoint(baseline)
+
+    records = patch_utils_module.PATCH_REGISTRY
+    assert any(record.target == f"{consumer}.has_cutedsl" for record in records)
+    report = check_patch_drift.evaluate_drift(
+        records, dict.fromkeys(providers, "0" * 64)
+    )
+    assert report["drifted"] == sorted(providers)
+    assert not report["added"] and not report["removed"]
 
 
 def test_render_env_docs_cli_stdout_write_and_check(tmp_path, capsys):

@@ -93,6 +93,7 @@ def _rebind_loaded_consumers():
                     name,
                     reason="A preloaded consumer must observe the PPU optional-kernel gate.",
                     remove_when="vLLM resolves optional-kernel probes through their provider module.",
+                    conditional_rebind=True,
                 )(replacement)
 
 

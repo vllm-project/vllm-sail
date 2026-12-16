@@ -69,6 +69,11 @@ print("Platform:", type(current_platform).__name__)
 print("Device capability:", current_platform.get_device_capability())
 PY
 
+VERIFIED_VLLM_COMMIT="$(tr -d '[:space:]' < "${ROOT_DIR}/.github/vllm-main-verified.commit")"
+if [[ "${EXPECTED_VLLM_COMMIT}" == "${VERIFIED_VLLM_COMMIT}" ]]; then
+    python "${ROOT_DIR}/tools/check_patch_drift.py"
+fi
+
 cd "${ROOT_DIR}"
 git config --global --add safe.directory "${ROOT_DIR}"
 python -m pytest tests/ut -q -rs \
