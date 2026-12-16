@@ -65,6 +65,10 @@ def installed(modules):
         # provide every upstream attribute it reads.
         takes_bf16_logits = original
         resolve_backend = original
+        # The strict (no allow_missing) cooperative-topk replacement patch
+        # binds this pinned-upstream hook at install; the stub models the
+        # pinned mainline where it exists.
+        _cooperative_constraints = original
 
     modules("torch", int32="int32", bfloat16="bf16")
     modules("vllm.platforms", current_platform=platform)

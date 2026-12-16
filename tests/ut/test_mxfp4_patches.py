@@ -683,6 +683,12 @@ def test_oracle_convert_weights_preprocesses_scales(
     deep_gemm.preprocess_mxfp4_scales = preprocess_mxfp4_scales  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "deep_gemm", deep_gemm)
 
+    deep_gemm_utils = types.ModuleType("vllm_sail.utils.deep_gemm")
+    deep_gemm_utils.dg_has_renamed_entries = lambda: False  # type: ignore[attr-defined]
+    deep_gemm_utils.is_ppu_17 = lambda: False  # type: ignore[attr-defined]
+    deep_gemm_utils.mxfp4_scales_to_ppu17_packed = lambda scales, weight: scales  # type: ignore[attr-defined]
+    _register_chain(monkeypatch, "vllm_sail.utils.deep_gemm", deep_gemm_utils)
+
     mxfp4_module.install()
     oracle = modules["oracle"]
 

@@ -73,9 +73,27 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 [overlay.replace_text."csrc/moe/grouped_topk_kernels.cu"]
 "return hggc::std::isfinite(val);" = "return isfinite(cuda_cast<float, T>(val));"
 
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+"  T* s_group_scores = reinterpret_cast<T*>(ptr_u);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  T* s_group_scores = reinterpret_cast<T*>(ptr_u);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        is_padding && is_padding[token_id] ? 0.0f : lane_unbiased * scale;\n  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "        is_padding && is_padding[token_id] ? 0.0f : lane_unbiased * scale;\n  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    double const routedScalingFactor) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "    double const routedScalingFactor) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    }\n  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "    }\n  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      LaneOwnedRange::kEnabled && LaneOwnedResourcesFit;\n\n  static_assert(NumChunks <= 64);\n  static_assert(MaxNumTopExperts <= WARP_SIZE);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "      LaneOwnedRange::kEnabled && LaneOwnedResourcesFit;\n\n  static_assert(NumChunks <= 64);\n  static_assert(MaxNumTopExperts <= WARP_SIZE);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"            : 0.0F;\n    write_outputs(warp, lane_score, lane_unbiased, lane_expert, lane, token,\n                  topk_i32, topk_values, topk_indices, renormalize,\n                  routed_scaling_factor, is_padding);\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "            : 0.0F;\n    write_outputs(warp, lane_score, lane_unbiased, lane_expert, lane, token,\n                  topk_i32, topk_values, topk_indices, renormalize,\n                  routed_scaling_factor, is_padding);\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"                                                MaxNumTopExperts>;\n\n  static_assert(NumChunks <= 64);\n  static_assert(MaxNumTopExperts <= WARP_SIZE);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "                                                MaxNumTopExperts>;\n\n  static_assert(NumChunks <= 64);\n  static_assert(MaxNumTopExperts <= WARP_SIZE);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    }\n    write_outputs(warp, lane_score, lane_unbiased, lane_expert, lane, token,\n                  topk_i32, topk_values, topk_indices, renormalize,\n                  routed_scaling_factor, is_padding);\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    }\n    write_outputs(warp, lane_score, lane_unbiased, lane_expert, lane, token,\n                  topk_i32, topk_values, topk_indices, renormalize,\n                  routed_scaling_factor, is_padding);\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;\n" = "  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl ? VLLM_SAIL_PDL_HOST_ALLOWED : 0;\n"
+
 # PPU 1.0/1.5 do not use programmatic dependent launch. Reuse upstream's
 # ordinary launch branch while retaining the same kernel and arguments.
 # These exact anchors run after sailify; HG compilation defines __HGGCCC__.
+
 [overlay.replace_text."csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"]
 "#ifndef USE_ROCM\n  // PDL: enable programmatic stream serialization" = "#if !defined(USE_ROCM) && !defined(__HGGCCC__)\n  // PDL: enable programmatic stream serialization"
 # Keep PPU on the existing ordinary kernel. The new NVIDIA row-group path
@@ -87,8 +105,36 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 "#endif  // !USE_ROCM\n\n}  // namespace minimax_m3_fused_ops" = "#endif  // !__HGGCCC__\n#endif  // !USE_ROCM\n\n}  // namespace minimax_m3_fused_ops"
 "#ifdef USE_ROCM\n  STD_TORCH_CHECK(false, \"fused_minimax_m3_dspark_context_kv is CUDA-only\");" = "#if defined(USE_ROCM) || defined(__HGGCCC__)\n  STD_TORCH_CHECK(false, \"fused_minimax_m3_dspark_context_kv is CUDA-only\");"
 
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+"    // the griddepcontrol.wait PTX with the required memory clobber internally.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    // the griddepcontrol.wait PTX with the required memory clobber internally.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    // early.  No-op when PDL is not enabled on the launch.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    // early.  No-op when PDL is not enabled on the launch.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+
 [overlay.replace_text."csrc/fused_kimi_k3_mla_key_concat_kv_cache_kernel.cu"]
 "#ifndef USE_ROCM\n  static int const sm_version = getSMVersion();" = "#if !defined(USE_ROCM) && !defined(__HGGCCC__)\n  static int const sm_version = getSMVersion();"
+
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+"    int const num_heads, int const cache_block_size) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    int const num_heads, int const cache_block_size) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"          rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "          rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    int const h = slotIdx;\n" = "    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    int const h = slotIdx;\n"
+"          k_pe + tokenIdx * k_pe_tok_stride, laneId, 32, 1, ksi, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "          k_pe + tokenIdx * k_pe_tok_stride, laneId, 32, 1, ksi, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  if (globalWarpIdx * 2 >= totalRows) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "  if (globalWarpIdx * 2 >= totalRows) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      }\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "      }\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    scalar_t* qh = q + tokenIdx * q_tok_stride + slotIdx * q_head_stride;\n" = "    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    scalar_t* qh = q + tokenIdx * q_tok_stride + slotIdx * q_head_stride;\n"
+"    if (slot_id >= 0) {\n      uint8_t* row = k_cache +\n                     (slot_id / cache_block_size) * cache_block_stride +\n                     (slot_id % cache_block_size) * cache_token_stride;\n      writeDsMlaCache<scalar_t, APPLY_ROPE>(\n          row, kv_c + tokenIdx * kv_c_tok_stride,\n          k_pe + tokenIdx * k_pe_tok_stride, laneId, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n  hggcTriggerProgrammaticLaunchCompletion();\n#endif\n}\n\n// ────────────────────────────────────────────────────────────────────────────\n" = "    if (slot_id >= 0) {\n      uint8_t* row = k_cache +\n                     (slot_id / cache_block_size) * cache_block_stride +\n                     (slot_id % cache_block_size) * cache_token_stride;\n      writeDsMlaCache<scalar_t, APPLY_ROPE>(\n          row, kv_c + tokenIdx * kv_c_tok_stride,\n          k_pe + tokenIdx * k_pe_tok_stride, laneId, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n  hggcTriggerProgrammaticLaunchCompletion();\n#endif\n}\n\n// ────────────────────────────────────────────────────────────────────────────\n"
+"        q_pe + tokenIdx * qpe_tok_stride + slotIdx * qpe_head_stride;\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "        q_pe + tokenIdx * qpe_tok_stride + slotIdx * qpe_head_stride;\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"          lane, kLaneStride, kCacheElem, ksi, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "          lane, kLaneStride, kCacheElem, ksi, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    writeLatent576<scalar_t, false, APPLY_ROPE>(\n" = "    const int64_t* __restrict__ position_ids,\n    const float* __restrict__ cos_sin_cache) {\n  int const warpsPerBlock = blockDim.x / 32;\n  int const laneId = threadIdx.x % 32;\n  int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;\n  int const slotsPerToken = num_heads + 1;\n  int const tokenIdx = globalWarpIdx / slotsPerToken;\n  int const slotIdx = globalWarpIdx % slotsPerToken;\n  if (tokenIdx >= num_tokens) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n  hggcGridDependencySynchronize();\n#endif\n\n  const float* rope_cache = nullptr;\n  if constexpr (APPLY_ROPE) {\n    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;\n  }\n\n  if (slotIdx < num_heads) {\n    writeLatent576<scalar_t, false, APPLY_ROPE>(\n"
+"    if (slot_id >= 0) {\n      uint8_t* row = k_cache +\n                     (slot_id / cache_block_size) * cache_block_stride +\n                     (slot_id % cache_block_size) * cache_token_stride;\n      writeDsMlaCache<scalar_t, APPLY_ROPE>(\n          row, kv_c + tokenIdx * kv_c_tok_stride,\n          k_pe + tokenIdx * k_pe_tok_stride, laneId, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n  hggcTriggerProgrammaticLaunchCompletion();\n#endif\n}\n\n// PDL-aware launch of a (token, slots_per_token)-row grid, `rows_per_warp` rows\n" = "    if (slot_id >= 0) {\n      uint8_t* row = k_cache +\n                     (slot_id / cache_block_size) * cache_block_stride +\n                     (slot_id % cache_block_size) * cache_token_stride;\n      writeDsMlaCache<scalar_t, APPLY_ROPE>(\n          row, kv_c + tokenIdx * kv_c_tok_stride,\n          k_pe + tokenIdx * k_pe_tok_stride, laneId, rope_cache);\n    }\n  }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n  hggcTriggerProgrammaticLaunchCompletion();\n#endif\n}\n\n// PDL-aware launch of a (token, slots_per_token)-row grid, `rows_per_warp` rows\n"
 
 [overlay.replace_text."csrc/cache_kernels_fused.cu"]
 "  dim3 grid(num_tokens, 1, 1);" = "  if (num_tokens == 0) return;  // Empty graph slot mappings need no launch.\n  dim3 grid(num_tokens, 1, 1);"
@@ -137,6 +183,18 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 # Map GDN's PTX copies and group completion to the SAIL SDK pipeline on HGGC.
 # wait_all includes committing outstanding copies before waiting for all groups.
 # Keep upstream's double buffer, block barriers and CUDA PTX branch unchanged.
+
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+"    // `qkv`) to complete before touching any global memory.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    // `qkv`) to complete before touching any global memory.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      *reinterpret_cast<vec_T*>(&qkv[offsetThread]) = vec;\n    }\n\n    // PDL: signal completion so a dependent successor may launch early.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "      *reinterpret_cast<vec_T*>(&qkv[offsetThread]) = vec;\n    }\n\n    // PDL: signal completion so a dependent successor may launch early.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    // global memory, so this must precede the first commit group.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    // global memory, so this must precede the first commit group.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      }\n    }\n\n    // PDL: signal completion so a dependent successor may launch early.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "      }\n    }\n\n    // PDL: signal completion so a dependent successor may launch early.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;\n" = "  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl ? VLLM_SAIL_PDL_HOST_ALLOWED : 0;\n"
 [overlay.replace_text."csrc/gdn/fused_gdn_decode_kernel.cu"]
 "#include <hggc_runtime.h>" = "#include <hggc_runtime.h>\n#if defined(__HGGCCC__)\n#include <hggc_pipeline_primitives.h>\n#endif"
 "  const uint32_t smem_addr =" = "#if defined(__HGGCCC__)\n  __pipeline_memcpy_async(smem_ptr, gmem_ptr, 16);\n#else\n  const uint32_t smem_addr ="
@@ -148,6 +206,66 @@ _moe_C_stable_libtorch = "_upstream_moe_C"
 # __CUDA_ARCH__ to 800/890, so pin the host chooser to the plain SplitV=1
 # launch instead of relying on the unverified reported major.
 "int choose_split_v(int num_blocks, int device) {" = "int choose_split_v(int num_blocks, int device) {\n#if defined(__HGGCCC__)\n  return 1;\n#endif"
+
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+[overlay.replace_text."csrc/moe/topk_softplus_sqrt_kernels.cuh"]
+"                        token_id < image_sentinel_lo + 5;\n\n  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "                        token_id < image_sentinel_lo + 5;\n\n  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  }\n\n  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "  }\n\n  #if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  attr.val.programmaticStreamSerializationAllowed = 1;\n" = "  attr.val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;\n"
+"  float row_chunk[VPT];\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  float row_chunk[VPT];\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        }\n      }\n    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "        }\n      }\n    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        output[idx] = output[idx] * scale;\n      }\n    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "        output[idx] = output[idx] * scale;\n      }\n    }\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    attrs[0].val.programmaticStreamSerializationAllowed = 1;\n" = "    attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;\n"
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+[overlay.replace_text."csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu"]
+"    // PTX with the required memory clobber internally.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    // PTX with the required memory clobber internally.\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        kv_block_stride, kv_mxfp8, apply_q_rope);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "        kv_block_stride, kv_mxfp8, apply_q_rope);\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    if (tokenIdx >= num_tokens_full) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    if (tokenIdx >= num_tokens_full) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    }  // if (warpId < slot_end)\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    }  // if (warpId < slot_end)\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      sm_version);\n  hggcLaunchConfig_t config;\n  config.gridDim = dim3(grid);\n  config.blockDim = dim3(kBlockSize);\n  config.dynamicSmemBytes = 0;\n  config.stream = stream;\n  hggcLaunchAttribute attrs[1];\n  attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;\n  attrs[0].val.programmaticStreamSerializationAllowed = 1;\n" = "      sm_version);\n  hggcLaunchConfig_t config;\n  config.gridDim = dim3(grid);\n  config.blockDim = dim3(kBlockSize);\n  config.dynamicSmemBytes = 0;\n  config.stream = stream;\n  hggcLaunchAttribute attrs[1];\n  attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;\n  attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;\n"
+"    if (isKV && tokenIdx >= num_tokens_insert) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    if (isKV && tokenIdx >= num_tokens_insert) return;\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)\n" = "    }\n\n#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900) && VLLM_SAIL_PDL_AVAILABLE\n"
+"                  \" requires sm_80+ (Ampere or newer); got sm_\", sm_version);\n  hggcLaunchConfig_t config;\n  config.gridDim = dim3(grid);\n  config.blockDim = dim3(kBlockSize);\n  config.dynamicSmemBytes = 0;\n  config.stream = stream;\n  hggcLaunchAttribute attrs[1];\n  attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;\n  attrs[0].val.programmaticStreamSerializationAllowed = 1;\n" = "                  \" requires sm_80+ (Ampere or newer); got sm_\", sm_version);\n  hggcLaunchConfig_t config;\n  config.gridDim = dim3(grid);\n  config.blockDim = dim3(kBlockSize);\n  config.dynamicSmemBytes = 0;\n  config.stream = stream;\n  hggcLaunchAttribute attrs[1];\n  attrs[0].id = hggcLaunchAttributeProgrammaticStreamSerialization;\n  attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;\n"
+
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+[overlay.replace_text."csrc/quantization/w8a8/fp8/per_token_group_quant.cu"]
+"  static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  }\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        THREADS_PER_GROUP;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "        THREADS_PER_GROUP;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"    if (group_id >= num_groups) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "    if (group_id >= num_groups) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"        make_uint4(packed[0], packed[1], packed[2], packed[3]);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "        make_uint4(packed[0], packed[1], packed[2], packed[3]);\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      attrs[0].val.programmaticStreamSerializationAllowed = 1;              \\\n" = "      attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED; \\\n"
+"      attrs[0].val.programmaticStreamSerializationAllowed = 1;                \\\n" = "      attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED; \\\n"
+"  const int mn_idx = blockIdx.x * kRowsPerBlock + row_local;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  const int mn_idx = blockIdx.x * kRowsPerBlock + row_local;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  if (mn_idx >= tma_aligned_mn) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  if (mn_idx >= tma_aligned_mn) {\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"  *reinterpret_cast<uint4*>(group_output) = packed_out;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900))\n" = "  *reinterpret_cast<uint4*>(group_output) = packed_out;\n\n#if (defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH >= 900)) && VLLM_SAIL_PDL_AVAILABLE\n"
+"      attrs[0].val.programmaticStreamSerializationAllowed = 1;          \\\n" = "      attrs[0].val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED; \\\n"
+
+# V900 (PPU 1.7) PDL gates: the SDK (2.3.0-483ca6) lacks the ppu0017 ISel
+# for llvm.ppu.pre.exit, so device PDL intrinsics and host PDL launch
+# attributes are compiled out in lockstep; see csrc/ppu_compat.h
+# (VLLM_SAIL_PDL_AVAILABLE / VLLM_SAIL_PDL_HOST_ALLOWED). These overlay
+# rules keep the gates stable across kernel re-syncs; each anchor matches
+# exactly once after sailify.
+[overlay.replace_text."csrc/moe/topk_softmax_kernels.cu"]
+"#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n" = "#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE\n"
+"    attr.val.programmaticStreamSerializationAllowed = 1;\n" = "    attr.val.programmaticStreamSerializationAllowed = VLLM_SAIL_PDL_HOST_ALLOWED;\n"
+
 
 # ---------------------------------------------------------------------------
 # Tier a -- core inference.
