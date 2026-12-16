@@ -213,6 +213,8 @@ def test_checkpoint_rejects_missing_shards_and_aliases(unloaded_model):
 
 
 def test_direct_reload_tracks_norm_rows_across_chunks(unloaded_model):
+    from vllm.distributed.weight_transfer.base import ParamMeta
+    from vllm.model_executor.model_loader.reload import plan_loads
     from vllm.model_executor.model_loader.reload.direct import (
         begin_direct_reload,
         record_checkpoint_layout,
@@ -221,6 +223,16 @@ def test_direct_reload_tracks_norm_rows_across_chunks(unloaded_model):
     model, _, sources = unloaded_model
     q, k, v = [f"model.llm.layers.2.{p}_input_norm.weight" for p in "qkv"]
     record_checkpoint_layout(model)
+    # Even a complete plan can replay a subset that omits K. Refuse it
+    # before tracing can populate the shard record or produce a reusable plan.
+    begin_direct_reload(model)
+    metadata = [ParamMeta(n, sources[n].dtype, sources[n].shape) for n in (q, k, v)]
+    with pytest.raises(
+        RuntimeError, match="planned weight reloads.*use_load_plan=False"
+    ):
+        plan_loads(model, metadata)
+    assert model._checkpoint_load is None
+
     begin_direct_reload(model)
     model.load_weights([(q, sources[q])])
     with pytest.raises(ValueError, match="Duplicate Inkling2 checkpoint tensor"):

@@ -199,9 +199,15 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
         direct = direct_reload_active(self)
-        # vLLM creates a fresh tracking set on each begin_direct_reload, even
-        # after a failed update. Plan tracing temporarily removes that set.
+        # Each begin_direct_reload creates a fresh set. plan_loads removes it
+        # while tracing, then copies directly without reporting individual
+        # Q/K/V norm rows or QKVR shards. Never count a trace as a real load.
         session = getattr(self, "_loaded_params", None) if direct else None
+        if direct and session is None:
+            raise RuntimeError(
+                "Inkling2 PPU cannot validate shards during planned weight reloads. "
+                "Disable load plans (use_load_plan=False) and retry the full update."
+            )
         load = self._checkpoint_load
         if not direct or load is None or load.session is not session:
             if load is not None:
