@@ -8,7 +8,7 @@ module against an explicit stub module tree, mirroring
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock, sentinel
+from unittest.mock import Mock, call, sentinel
 
 import pytest
 
@@ -64,7 +64,18 @@ def mega_moe(modules):
     )
     router_cls = Mock(return_value=router)
     experts_cls = Mock(return_value=experts)
-    modules(_FUSED_MOE, GateLinear=Mock(return_value=gate))
+    modules(
+        _FUSED_MOE, GateLinear=Mock(return_value=gate), RoutedExperts=sentinel.routed
+    )
+    quant = "vllm.model_executor.layers.quantization"
+    modules(f"{quant}.mxfp4", Mxfp4Config=SimpleNamespace)
+    modules(
+        f"{quant}.utils.quant_utils",
+        is_layer_skipped=lambda prefix, ignored_layers, fused_mapping: any(
+            prefix in name for name in ignored_layers
+        ),
+        kMxfp4Static=sentinel.static_fp4,
+    )
     modules(
         f"{_FUSED_MOE}.deep_gemm_mega_moe",
         MEGA_MOE_MXFP4=sentinel.mxfp4,
@@ -86,7 +97,11 @@ def mega_moe(modules):
         # model.py's `from .mega_moe import Qwen4ExpMegaMoeBlock` binding.
         Qwen4ExpMegaMoeBlock=upstream_block,
     )
-    modules(_MEGA_MODULE, Qwen4ExpMegaMoeBlock=upstream_block)
+    modules(
+        _MEGA_MODULE,
+        Qwen4ExpMegaMoeBlock=upstream_block,
+        mega_moe_expert_formats=Mock(),
+    )
 
     # Default DeepGEMM view: no bf16_mega_gate (build predating
     # DeepGEMM-for-sail #252), so the mega forward keeps the
@@ -105,7 +120,12 @@ def mega_moe(modules):
     module = load_patch(_PATCH)
 
     config = SimpleNamespace(
-        quant_config=None,
+        quant_config=SimpleNamespace(
+            get_name=lambda: "mxfp4",
+            ignored_layers=None,
+            packed_modules_mapping={},
+            online_quantization_config=None,
+        ),
         parallel_config=SimpleNamespace(
             enable_expert_parallel=True,
             enable_eplb=False,
@@ -155,13 +175,33 @@ def _block(moe):
 # ---------------------------------------------------------------------------
 
 
-def test_install_replaces_mega_moe_symbol_and_model_consumer(mega_moe):
+def test_install_replaces_mega_moe_symbol_and_model_consumer(
+    mega_moe, patch_utils_module
+):
     moe = mega_moe
     # install() ran at module import: the defining module and the
     # already-imported model.py consumer are both rebound.
     assert moe.mega_module.Qwen4ExpMegaMoeBlock is moe.block_cls
     assert moe.model_module.Qwen4ExpMegaMoeBlock is moe.block_cls
     moe.module.install()
+    assert [r.target for r in patch_utils_module.PATCH_REGISTRY] == [
+        f"{_MEGA_MODULE}.Qwen4ExpMegaMoeBlock",
+        f"{_MODEL_MODULE}.Qwen4ExpMegaMoeBlock",
+    ]
+
+
+@pytest.mark.upstream_source
+def test_block_drift_targets_resolve(
+    mega_moe, patch_utils_module, upstream_source_root
+):
+    from tools.check_patch_drift import _fingerprints
+
+    records = patch_utils_module.PATCH_REGISTRY
+    _, current = _fingerprints(records, upstream_source_root, upstream_source_root)
+    assert set(current) == {
+        f"{_MEGA_MODULE}.Qwen4ExpMegaMoeBlock",
+        f"{_MODEL_MODULE}.Qwen4ExpMegaMoeBlock",
+    }
 
 
 def test_ppu_subclass_of_sparse_moe_block(mega_moe):
@@ -236,6 +276,66 @@ def test_moe_block_init_builds_ppu_experts(mega_moe):
     moe.router_cls.assert_called_once_with(
         top_k=2, global_num_experts=8, scoring_func="softmax", renormalize=True
     )
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "effective"),
+    [
+        ("bf16", sentinel.mxfp4),
+        ("mxfp8", sentinel.mxfp8),
+        ("mxfp4", sentinel.mxfp8),
+        ("mxfp4", sentinel.mxfp4),
+    ],
+)
+def test_native_formats_checked_before_allocation(mega_moe, checkpoint, effective):
+    moe = mega_moe
+    moe.config.quant_config = Mock()
+    resolve = moe.mega_module.mega_moe_expert_formats
+    resolve.return_value = checkpoint, effective
+    if checkpoint == "mxfp4" and effective is sentinel.mxfp4:
+        _block(moe)
+        moe.experts_cls.assert_called_once()
+    else:
+        with pytest.raises(NotImplementedError, match="MXFP4"):
+            _block(moe)
+        moe.experts_cls.assert_not_called()
+    resolve.assert_called_once_with(moe.config, "mlp.0.experts")
+
+
+@pytest.mark.parametrize("suffix", ["", ".w13_weight", ".routed_experts"])
+def test_ignored_mtp_experts_are_rejected(mega_moe, suffix):
+    moe = mega_moe
+    prefix = "mtp.layers.0.mlp"
+    moe.config.quant_config.ignored_layers = [f"{prefix}.experts{suffix}"]
+    with pytest.raises(NotImplementedError, match="mtp.layers.0.mlp.experts"):
+        moe.block_cls(moe.config, prefix=prefix)
+    moe.experts_cls.assert_not_called()
+
+
+def test_mxfp4_rejects_online_format_override(mega_moe):
+    moe = mega_moe
+    online = Mock()
+    online.resolve_quant_method_cls.return_value = (
+        None,
+        None,
+        None,
+        SimpleNamespace(weight=sentinel.mxfp8),
+        None,
+    )
+    moe.config.quant_config.online_quantization_config = online
+    with pytest.raises(NotImplementedError, match="MXFP4"):
+        _block(moe)
+    online.resolve_quant_method_cls.assert_called_once_with(
+        sentinel.routed, "mlp.0.experts"
+    )
+    moe.experts_cls.assert_not_called()
+
+
+def test_mxfp4_rejects_int8_expert_bank(mega_moe):
+    mega_moe.config.model_config.hf_text_config.expert_dtype = "int8"
+    with pytest.raises(NotImplementedError, match="MXFP4"):
+        _block(mega_moe)
+    mega_moe.experts_cls.assert_not_called()
 
 
 @pytest.mark.parametrize("sp", [False, True])
@@ -386,13 +486,17 @@ def test_forward_routes_with_softmax_mega_gate(mega_moe):
     block.shared_expert = sentinel.shared_expert
     hidden_states = Mock(shape=(3, 64), dtype=moe.torch.bfloat16)
     hidden_states.reshape.return_value = hidden_states
+    hidden_states.contiguous.return_value = sentinel.contiguous
     moe.experts.return_value.view.return_value = sentinel.output
     moe.experts.top_k = 2
 
+    launch = Mock(wraps=gate)
+    moe.deep_gemm_view.bf16_mega_gate = launch
     assert block.forward(hidden_states) is sentinel.output
 
     # The fused gate ran twice: once in the probe, once for routing.
     assert gate.calls == [2, 2]
+    assert launch.call_args.args[:2] == (sentinel.contiguous, moe.gate.weight)
     moe.router.select_experts.assert_not_called()
     moe.gate.assert_not_called()
     moe.experts.assert_called_once_with(
@@ -401,6 +505,43 @@ def test_forward_routes_with_softmax_mega_gate(mega_moe):
         sentinel.gate_topk_ids,
         sentinel.shared_expert,
     )
+
+    replacement = SimpleNamespace(
+        dtype=moe.torch.bfloat16, shape=(8, 64), device=sentinel.device
+    )
+    moe.gate.weight = replacement
+    block.forward(hidden_states)
+    assert launch.call_args.args[1] is replacement
+    assert gate.calls == [2, 2, 2]
+
+    moe.gate.weight = SimpleNamespace(dtype=moe.torch.float32)
+    moe.router.select_experts.return_value = (Mock(), sentinel.topk_ids)
+    block.forward(hidden_states)
+    moe.router.select_experts.assert_called_once()
+    assert gate.calls == [2, 2, 2]
+
+
+def test_empty_local_rank_skips_gate_but_participates_in_collectives(mega_moe):
+    moe = mega_moe
+    moe.config.parallel_config.use_sequence_parallel_moe = True
+    block = _block(moe)
+    local = Mock(shape=(0, 64), dtype=moe.torch.bfloat16)
+    local.new_empty.side_effect = [sentinel.weights, sentinel.ids]
+    moe.module.sequence_parallel_chunk.return_value = local
+    gather = moe.module.tensor_model_parallel_all_gather
+    gather.return_value.__getitem__ = Mock(return_value=Mock())
+
+    block.forward(Mock(shape=(0, 64)))
+
+    moe.deep_gemm_view._lazy_init.assert_not_called()
+    moe.gate.assert_not_called()
+    moe.router.select_experts.assert_not_called()
+    assert local.new_empty.call_args_list == [
+        call((0, 2), dtype=moe.torch.float32),
+        call((0, 2), dtype=moe.torch.int32),
+    ]
+    moe.experts.assert_called_once_with(local, sentinel.weights, sentinel.ids, None)
+    gather.assert_called_once_with(moe.experts.return_value, 0)
 
 
 def test_forward_mega_gate_probe_failure_falls_back(mega_moe):
@@ -502,7 +643,7 @@ def test_forward_moe_sp_chunks_and_gathers(mega_moe):
     moe.experts.return_value = Mock()
     moe.experts.return_value.view.return_value = sentinel.output
 
-    chunked = sentinel.chunked
+    chunked = Mock(shape=(3, 64), dtype=sentinel.non_bf16)
     moe.module.sequence_parallel_chunk = Mock(return_value=chunked)
     gathered = Mock()
     gathered.__getitem__ = Mock(return_value=Mock())
@@ -528,7 +669,7 @@ def test_forward_already_sequence_parallel_skips_chunk(mega_moe):
     block = _block(moe)
     block.shared_expert = None
     hidden_states = Mock(shape=(3, 64), dtype=sentinel.non_bf16)
-    hidden_states.reshape.return_value = sentinel.flattened
+    hidden_states.reshape.return_value = hidden_states
     logits = Mock()
     moe.gate.return_value = (logits, None)
     logits.to.return_value = sentinel.fp32_logits

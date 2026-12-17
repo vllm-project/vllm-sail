@@ -39,8 +39,8 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``qwen4_exp_mega_moe`` — uses SAIL experts with the upstream checkpoint loader.
 * ``qwen4_exp_mega_moe_block`` — replaces the native Qwen4Exp MegaMoE block
   introduced by upstream #64315. The decoder, MTP and expert-loader contracts
-  were checked in v0.35.0, SAIL's upstream pin ``974bded893`` and the v0.36.0
-  branch point (v0.36.0rc0). Installation uses the upstream symbol,
+  were checked in v0.35.0, ``974bded893`` and the v0.36.0 branch point
+  (``86057816a9``). Installation uses the upstream symbol,
   independent of the version string. Deploy SAIL with its pinned vLLM build.
 * ``qwen4_exp_qsa`` — route Qwen4Exp QSA through PPU FA3's CUDA kernel where it
   can run the shape; upstream hard-wires the Triton one.

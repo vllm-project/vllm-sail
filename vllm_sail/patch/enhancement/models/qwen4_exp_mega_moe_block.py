@@ -24,7 +24,7 @@ of ``Qwen4ExpSparseMoeBlock``:
 
 * ``__init__`` — builds the (already PPU-redirected)
   ``PPUDeepGemmMegaMoEExperts`` from ``vllm_sail``'s experts bank directly
-  (MXFP4, no upstream format negotiation), a ``FusedTopKRouter`` for the
+  (MXFP4 only, without requantization), a ``FusedTopKRouter`` for the
   softmax+renormalize fallback, and the sigmoid-gated shared MLP kept outside
   the megakernel (``disable_tp`` replication under SP). TP > 1 rides HC-SP:
   the block publishes ``experts.moe_config.skip_final_all_reduce=False`` so
@@ -68,7 +68,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.fused_moe import GateLinear, RoutedExperts
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_MXFP4,
     MegaMoEActivation,
@@ -77,6 +77,11 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    is_layer_skipped,
+    kMxfp4Static,
+)
 from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.models.qwen4_exp.common.hyperconnection import (
@@ -87,6 +92,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.patch.utils import patch
+from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
 
 _MEGA_MODULE = "vllm.models.qwen4_exp.nvidia.mega_moe"
 _MODEL_MODULE = "vllm.models.qwen4_exp.nvidia.model"
@@ -97,6 +103,39 @@ _PROJ_TO_SHARD = {
     "up_proj": ("w3", "w13"),
     "down_proj": ("w2", "w2"),
 }
+
+
+def _require_mxfp4_experts(vllm_config, prefix: str) -> None:
+    """The packed loader cannot convert checkpoint tensors or run BF16 layers."""
+    quant = vllm_config.quant_config
+    error = f"Qwen4Exp MegaMoE requires MXFP4 storage and execution at {prefix}."
+    if resolve_expert_dtype(vllm_config) != "fp4":
+        raise NotImplementedError(error)
+
+    if isinstance(quant, Mxfp4Config) and quant.get_name() == "mxfp4":
+        # Upstream's checkpoint resolver does not recognize the m21 config.
+        # Match the mapped checkpoint and runtime names used by SAIL's MXFP4 patch.
+        if quant.ignored_layers and any(
+            is_layer_skipped(
+                prefix=name,
+                ignored_layers=quant.ignored_layers,
+                fused_mapping=quant.packed_modules_mapping,
+            )
+            for name in (prefix, f"{prefix}.routed_experts")
+        ):
+            raise NotImplementedError(error)
+        online = quant.online_quantization_config
+        if online is not None:
+            target = online.resolve_quant_method_cls(RoutedExperts, prefix)
+            if target is not None and target[3].weight != kMxfp4Static:
+                raise NotImplementedError(error)
+        return
+
+    from vllm.models.qwen4_exp.nvidia.mega_moe import mega_moe_expert_formats
+
+    checkpoint, effective = mega_moe_expert_formats(vllm_config, prefix)
+    if checkpoint != "mxfp4" or effective != MEGA_MOE_MXFP4:
+        raise NotImplementedError(error)
 
 
 def _make_expert_load_weights(experts):
@@ -229,6 +268,8 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
         self.experts_start_idx = self.ep_rank * self.n_local_physical_experts
         self.experts_end_idx = self.experts_start_idx + self.n_local_physical_experts
 
+        expert_prefix = f"{prefix}.experts"
+        _require_mxfp4_experts(vllm_config, expert_prefix)
         self.gate = GateLinear(
             config.hidden_size,
             config.num_experts,
@@ -289,7 +330,7 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
             activation=MegaMoEActivation("swiglu"),
             weight_format=MEGA_MOE_MXFP4,
             shared_experts=None,
-            prefix=f"{prefix}.experts",
+            prefix=expert_prefix,
         )
         # AutoWeightsLoader delegates expert checkpoint tensors here; the
         # mega experts only expose the per-parameter shard-id loader.
@@ -402,7 +443,6 @@ def _probe_softmax_mega_gate(self) -> dict | None:
     except Exception:
         return None
     return {
-        "weight": weight,
         "num_experts": num_experts,
         "ep_rank": self.ep_rank,
         "top_k": self.experts.top_k,
@@ -418,6 +458,14 @@ def _route_mega_gate(self, hidden_states: torch.Tensor):
     matches ``FusedTopKRouter(scoring_func="softmax", renormalize=True)``
     exactly, including the all-zero-selection fallback to zero weights.
     """
+
+    # Even idle EP ranks must enter the expert kernel and any SP gather.
+    if hidden_states.shape[0] == 0:
+        shape = (0, self.top_k)
+        return (
+            hidden_states.new_empty(shape, dtype=torch.float32),
+            hidden_states.new_empty(shape, dtype=torch.int32),
+        )
 
     state = getattr(self, "_softmax_mega_gate", None)
     if state is None:
@@ -441,12 +489,19 @@ def _route_mega_gate(self, hidden_states: torch.Tensor):
             except Exception:
                 pass
 
-    if state and hidden_states.dtype is torch.bfloat16:
+    # Layerwise reload may replace the parameter after the capability probe.
+    weight = self.gate.weight
+    if (
+        state
+        and hidden_states.dtype is torch.bfloat16
+        and weight is not None
+        and weight.dtype is torch.bfloat16
+    ):
         from vllm.utils import deep_gemm as _dg
 
         topk_weights, topk_ids = _dg.bf16_mega_gate(
-            hidden_states,
-            state["weight"],
+            hidden_states.contiguous(),
+            weight,
             state["top_k"],
             scoring_func="softmax",
             routed_scaling_factor=1.0,
@@ -486,8 +541,7 @@ def install() -> None:
       itself, so it needs no rebinding.
 
     The native block and its decoder and MTP call sites were checked at
-    v0.35.0, SAIL's upstream pin ``974bded893`` and the v0.36.0 branch
-    point (v0.36.0rc0).
+    v0.35.0, ``974bded893`` and the v0.36.0 branch point (``86057816a9``).
     vLLM 0.34 has no native block. This hook skips a missing provider.
     """
     if not current_platform.is_ppu():
