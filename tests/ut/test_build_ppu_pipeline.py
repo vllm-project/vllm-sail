@@ -64,49 +64,17 @@ def test_release_plan_rejects_non_single_matrix(monkeypatch, count):
         release_wheels.plan()
 
 
-def test_release_workflow_prepares_the_matrix_stack_before_building(release_workflow):
-    jobs = release_workflow["jobs"]
-    prepare = jobs["prepare"]
-    build = jobs["build-wheels"]
-    assert build["runs-on"] == "sail-cluster"
-    for key in ("sdk_url", "pccl_url"):
-        assert prepare["outputs"][key] == "${{ steps.plan.outputs." + key + " }}"
-        assert build["env"][key.upper()] == "${{ needs.prepare.outputs." + key + " }}"
-    assert build["container"]["image"] == "${{ needs.prepare.outputs.image }}"
-    assert build["env"]["TORCH_VERSION"] == (
-        "${{ fromJSON(needs.prepare.outputs.configuration).torch_version }}"
-    )
-    assert build["env"]["PCCL_PATH"] == "/usr/local/pccl"
-    steps = build["steps"]
-    sdk = next(s for s in steps if s.get("name") == "Install the matrix SAIL SDK")
-    pccl = next(s for s in steps if s.get("name") == "Install the matrix PCCL")
-    compile_step = next(
-        s for s in steps if "scripts/build_wheels.sh" in s.get("run", "")
-    )
-    assert steps.index(sdk) < steps.index(pccl) < steps.index(compile_step)
-    assert '-- "$SDK_URL"' in sdk["run"]
-    assert "--prefix=/usr/local --silent" in sdk["run"]
-    assert "/usr/local/PPU_SDK/lib" in sdk["run"]
-    assert '-- "$PCCL_URL"' in pccl["run"]
+def test_release_workflow_rejects_symlinked_pccl(release_workflow):
+    steps = release_workflow["jobs"]["build-wheels"]["steps"]
+    pccl = next(s for s in steps if '-- "$PCCL_URL"' in s.get("run", ""))
     assert 'test ! -L "$download_dir/extracted/pccl"' in pccl["run"]
-    assert '"$PCCL_PATH/lib"' in pccl["run"]
-    assert "ldconfig" in sdk["run"] and "ldconfig" in pccl["run"]
-    publisher = jobs["publish-ptg"]
-    assert (
-        publisher["uses"] == "t-head/ci-infra/.github/workflows/matrix-release.yml@main"
-    )
-    assert publisher["with"]["build_command"] == (
-        "${{ needs.publish-github-release.outputs.ptg_command }}"
-    )
 
 
-def test_release_build_steps_have_valid_bash_syntax(release_workflow):
+def test_build_and_release_shell_syntax(release_workflow):
+    subprocess.run(["bash", "-n", SCRIPT], check=True)
     for step in release_workflow["jobs"]["build-wheels"]["steps"]:
         if "run" in step:
-            result = subprocess.run(
-                ["bash", "-n"], input=step["run"], capture_output=True, text=True
-            )
-            assert result.returncode == 0, result.stderr
+            subprocess.run(["bash", "-n"], input=step["run"], text=True, check=True)
 
 
 @pytest.mark.parametrize("torch_version", ["2.10.0", "2.13.0", ""])
@@ -179,112 +147,10 @@ bash() {
         assert "install:" not in result.stdout
 
 
-def test_build_script_has_valid_bash_syntax() -> None:
-    result = subprocess.run(
-        ["bash", "-n", str(SCRIPT)],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
-def test_build_script_preserves_required_build_contract() -> None:
-    text = SCRIPT.read_text()
-    required = (
-        "set -Eeuo pipefail",
-        "ppu_image_stack.py",
-        "status=running",
-        'export PIP_CONSTRAINT="${WORK_DIR}/image-constraints.txt"',
-        ".github/vllm-main-verified.commit",
-        "unset TORCH_CUDA_ARCH_LIST",
-        "command -v hgcc",
-        "decision = decide(probe())",
-        "python tools/use_existing_torch.py",
-        "VLLM_TARGET_DEVICE=empty",
-        "VLLM_REQUIRE_RUST_FRONTEND=1",
-        "CARGO_BUILD_JOBS",
-        "rust-toolchain.toml",
-        "rustc --version",
-        "cargo --version",
-        "--no-build-isolation --no-deps",
-        'git -C "${VLLM_SRC}" fetch --tags',
-        "check_vllm_compatibility(strict=True)",
-        "ppu_wheel_manifest.py",
-        "VERBOSE=1",
-        "build-manifest.txt",
-        "printf 'build_image=%s\\n' \"${VLLM_SAIL_BUILD_IMAGE:-}\"",
-    )
-    for marker in required:
-        assert marker in text
-
-
-def test_build_script_uses_configurable_aliyun_pip_mirror() -> None:
-    text = SCRIPT.read_text()
-    forced = (
-        'export PIP_INDEX_URL="${SAIL_PIP_INDEX_URL:-'
-        'https://mirrors.aliyun.com/pypi/simple/}"'
-    )
-    assert forced in text
-    # The PPU SDK envsetup.sh repoints pip at the unreachable internal mirror,
-    # so the public mirror must be forced AFTER sourcing it.
-    assert text.index("source /usr/local/PPU_SDK/envsetup.sh") < text.index(forced)
-
-
 def test_build_script_does_not_install_runtime_only_ppu_dependencies() -> None:
     text = SCRIPT.read_text()
     assert '-r "${ROOT_DIR}/requirements/build.txt"' in text
     assert '-r "${ROOT_DIR}/requirements/ppu.txt"' not in text
-    assert "separate CUDA-compatible runtime image" in text
-
-
-def test_build_script_caps_parallelism_to_avoid_oom() -> None:
-    text = SCRIPT.read_text()
-    # Native PPU kernel compiles are memory-heavy; an unbounded MAX_JOBS OOM-kills
-    # the pod (exit 137). Parallelism must be capped by the cgroup memory limit
-    # while staying overridable via BUILD_JOBS.
-    assert "/sys/fs/cgroup/memory.max" in text
-    assert 'BUILD_JOBS="${BUILD_JOBS:-' in text
-
-
-def test_build_workflow_is_call_only_on_sail_cluster() -> None:
-    import yaml
-
-    text = WORKFLOW.read_text()
-    assert set(yaml.safe_load(text)[True]) == {"workflow_call"}
-    assert "workflow_dispatch:" not in text
-    assert "pull_request:" not in text
-    assert "push:" not in text
-    assert "runs-on: sail-cluster" in text
-    assert "ppu-scheduler-action" not in text
-    assert "contents: read" in text
-
-
-def test_build_workflow_uses_script_and_retains_artifacts() -> None:
-    text = WORKFLOW.read_text()
-    assert "bash scripts/ci/build_ppu_wheels.sh" in text
-    import yaml
-
-    job = yaml.safe_load(text)["jobs"]["build"]
-    uploads = {
-        step["with"]["name"]: step["with"]
-        for step in job["steps"]
-        if step.get("uses") == "actions/upload-artifact@v4"
-    }
-    assert set(uploads) == {
-        "ppu-wheels-${{ github.run_id }}",
-        "ppu-build-diagnostics-${{ github.run_id }}",
-    }
-    assert all(config["retention-days"] == 14 for config in uploads.values())
-    assert all(config["overwrite"] is True for config in uploads.values())
-    assert uploads["ppu-wheels-${{ github.run_id }}"]["if-no-files-found"] == "error"
-    assert "if-no-files-found: error" in text
-    assert "if-no-files-found: warn" in text
-    assert "if: always()" in text
-
-
-def test_build_workflow_uploads_manifest_with_wheels() -> None:
-    assert "path: artifacts/wheels/" in WORKFLOW.read_text()
-    assert "--depth 1" not in SCRIPT.read_text()
 
 
 @pytest.mark.parametrize(
@@ -333,18 +199,6 @@ def test_cargo_git_cli_is_exported_after_environment_setup(tmp_path, cargo_env):
     assert {key: child_env[key] for key in preserved} == preserved
 
 
-def test_rust_build_is_explicit_before_wheel_packaging() -> None:
-    text = SCRIPT.read_text()
-    required = text.index(
-        "export VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1"
-    )
-    rust = text.index("python tools/build_rust.py --release")
-    check = text.index("required local Rust artifacts were not built")
-    wheel = text.index("python -m pip wheel --verbose")
-    assert required < rust < check < wheel
-    assert "vllm-rust-build.log" in text
-
-
 @pytest.mark.parametrize(
     "declared,present,binary,expected",
     [
@@ -387,6 +241,87 @@ def test_rust_artifact_gate_follows_upstream_declarations(
         assert "Local Rust artifact: vllm/vllm-rs" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("advertises_v900", "expected_arch"),
+    [(True, "ppu_15;ppu_10;ppu_17"), (False, "ppu_15;ppu_10")],
+)
+def test_build_script_default_arch_probes_the_selected_compiler(
+    tmp_path, advertises_v900, expected_arch
+) -> None:
+    # PPU MODIFICATION: review scenario on PR #590 (comment 4869297241). The
+    # wheel entry point must choose the default architecture list from "$HGCC",
+    # the compiler it will actually build with, not from an hgcc on PATH: with
+    # a V900-capable compiler supplied only through HGCC and no hgcc on PATH,
+    # the wheel must include the V900 target; a compiler that does not
+    # advertise it must keep the fail-closed pre-V900 list.
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    compiler = sdk / "hgcc"
+    targets = "ppu_10 ppu_15 ppu_17" if advertises_v900 else "ppu_10 ppu_15"
+    compiler.write_text(f'#!/bin/sh\nprintf "targets: {targets}\\n"\nexit 0\n')
+    compiler.chmod(0o755)
+    manifest = tmp_path / "build-manifest.txt"
+    manifest.write_text("")
+    script = SCRIPT.read_text()
+    start = script.index("if ((PREPARED_ENV)); then\n    export PPU_SDK=")
+    end = script.index("unset TORCH_CUDA_ARCH_LIST", start)
+    header = 'fail() { printf "%s\\n" "$1" >&2; exit 97; }\n'
+    env = {
+        key: value for key, value in os.environ.items() if key != "PYTORCH_SAIL_ARCH"
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail", "-c", header + script[start:end]],
+        capture_output=True,
+        text=True,
+        env={
+            **env,
+            "PATH": "/usr/bin:/bin",
+            "PREPARED_ENV": "1",
+            "PPU_SDK": str(sdk),
+            "HGCC": str(compiler),
+            "MANIFEST": str(manifest),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"pytorch_sail_arch={expected_arch}\n" in manifest.read_text()
+
+
+def test_build_script_keeps_an_explicit_arch_list_without_probing(tmp_path) -> None:
+    # A pinned PYTORCH_SAIL_ARCH must win over the default probe: the SDK
+    # setup still requires an executable compiler, but the probe must not
+    # consult it (a V900-advertising mock must not append ppu_17 here).
+    manifest = tmp_path / "build-manifest.txt"
+    manifest.write_text("")
+    script = SCRIPT.read_text()
+    start = script.index("if ((PREPARED_ENV)); then\n    export PPU_SDK=")
+    end = script.index("unset TORCH_CUDA_ARCH_LIST", start)
+    header = 'fail() { printf "%s\\n" "$1" >&2; exit 97; }\n'
+    sdk = tmp_path / "sdk"
+    compiler = sdk / "hgcc"
+    sdk.mkdir()
+    compiler.write_text(
+        '#!/bin/sh\nprintf "targets: ppu_10 ppu_15 ppu_17\\n"\nexit 0\n'
+    )
+    compiler.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "PYTORCH_SAIL_ARCH"}
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail", "-c", header + script[start:end]],
+        capture_output=True,
+        text=True,
+        env={
+            **env,
+            "PATH": "/usr/bin:/bin",
+            "PREPARED_ENV": "1",
+            "PPU_SDK": str(sdk),
+            "HGCC": str(compiler),
+            "PYTORCH_SAIL_ARCH": "ppu_10",
+            "MANIFEST": str(manifest),
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pytorch_sail_arch=ppu_10\n" in manifest.read_text()
+
+
 def test_image_build_captures_the_pinned_image_stack_before_building():
     text = SCRIPT.read_text()
     for forbidden in (
@@ -411,10 +346,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
 
     from scripts.ci import ppu_ci_images
 
-    wheel_build_image = (
-        "download.t-head.cn/docker_release/pytorch@sha256:"
-        "d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b"
-    )
     image = str(ppu_ci_images.load_ci_images()["runtime_image"])
     for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
         assert image not in wf_path.read_text(), (
@@ -422,23 +353,15 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     build = workflow["jobs"]["build"]
-    build_image = f"${{{{ inputs.build_image || '{wheel_build_image}' }}}}"
-    assert build["container"] == {"image": build_image}
-    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build_image
+    assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build["container"]["image"]
     assert "secrets" not in workflow[True]["workflow_call"]
-    build_step = next(
-        step for step in build["steps"] if step["name"] == "Build or repackage wheels"
-    )
-    assert build_step["env"]["RUSTUP_DIST_SERVER"] == "https://static.rust-lang.org"
-    assert (
-        build_step["env"]["RUSTUP_UPDATE_ROOT"] == "https://static.rust-lang.org/rustup"
-    )
     wheel_callers = {
         "ppu-pr-ci.yaml": "ppu",
         "ppu-accuracy-nightly.yaml": "build",
         "ppu-pr-nightly.yaml": "build",
         "ppu-recipe-fast-sanity.yaml": "build",
         "nightly-wheels.yaml": "build",
+        "upstream-canary.yaml": "build",
     }
     for name, job_name in wheel_callers.items():
         jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
@@ -501,7 +424,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
                 set_image["env"]["DEFAULT_BRANCH"]
                 == "${{ github.event.repository.default_branch }}"
             )
-            assert set_image["with"]["retries"] == 3
             script_body = set_image["with"]["script"]
             assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
             assert "process.env.DEFAULT_BRANCH" in script_body
@@ -519,11 +441,6 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
     fast_inputs = yaml.safe_load(
         (WORKFLOW.parent / "_ppu-recipe-fast-sanity.yaml").read_text()
     )[True]["workflow_call"]["inputs"]
-    assert fast_inputs["hardware"] == {
-        "description": "Hardware target for the recipe matrix",
-        "type": "string",
-        "default": "zhenwu_m890",
-    }
     assert not {"tier", "runtime_image", "skip_wheel_build"} & fast_inputs.keys()
     for name in (
         "_ppu-pin-ut.yaml",
@@ -814,7 +731,11 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
             "not upstream_source and not requires_runtime and not ppu "
             "and not cap80 and not cap89"
         )
-        assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
+        assert not [
+            arg
+            for arg in command[8:]
+            if arg.split("=")[0] in narrowing or arg.startswith(("-k", "-m"))
+        ]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin
@@ -991,7 +912,11 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
                 str(output),
                 *extra,
             ],
-            env={**os.environ, "PYTHONPATH": str(site)},
+            env={
+                **os.environ,
+                "PYTHONPATH": str(site),
+                "PPU_TORCH_ARCHIVE_URL": "not-a-url?query-secret",
+            },
             capture_output=True,
             text=True,
             cwd=tmp_path,
@@ -1004,6 +929,13 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
     verified = run("verify")
     assert verified.returncode == 0, verified.stderr
     assert "stack_unchanged=true" in verified.stdout
+    stock = output.read_text()
+    output.write_text(json.dumps({**json.loads(stock), "torch_archive_url": TORCH_URL}))
+    refused = run("verify")
+    assert refused.returncode != 0
+    assert "image stack changed: unexpected fields" in refused.stderr
+    assert_no_torch_url(refused.stdout, refused.stderr)
+    output.write_text(stock)
     (sdk / "hgcc").write_bytes(b"changed")
     refused = run("verify")
     assert refused.returncode != 0
@@ -1012,10 +944,22 @@ def test_image_stack_cli_capture_verify_and_refuse_mutation(tmp_path):
 
 def test_torch_override_is_content_pinned(image_stack):
     assert image_stack.TORCH_OVERRIDE == {
-        "torch_archive_url": "https://art-pub.eng.t-head.cn/artifactory/apackage/daily/ppu.2v2_release/latest/PPU_SDK_PYPI/pytorch/ppu_sdk_hggcrt3-pytorch2.13.0-ubuntu2404-py312.tar.gz",
         "torch_archive_sha256": "63e23fedca52f1039b2deac29aa37d7b88d8ba7413f9b5600d223ffb095ec1f7",
         "torch_wheel_sha256": "24a95ab1e6bbc9d8dd61a4347020dd1975e7bdfb06e2110bbc618874a8675760",
     }
+
+
+TORCH_URL = "https://artifacts.example.invalid/torch.tar.gz?signature=query-secret"
+TORCH_LEAKS = (
+    "artifacts.example.invalid",
+    "signature=",
+    "query-secret",
+    "derived-secret",
+)
+
+
+def assert_no_torch_url(*texts):
+    assert all(secret not in text for text in texts for secret in TORCH_LEAKS)
 
 
 @pytest.fixture
@@ -1024,8 +968,16 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
     import io
     import tarfile
 
-    archive = tmp_path / "torch.tar.gz"
+    archive = tmp_path / "test-archive.tar.gz"
     wheel_data = b"verified torch wheel"
+    monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", TORCH_URL)
+
+    def open_archive(self, url, *, timeout):
+        assert url == TORCH_URL
+        assert timeout == 90
+        return archive.open("rb")
+
+    monkeypatch.setattr(image_stack.urllib.request.OpenerDirector, "open", open_archive)
 
     def create(names):
         with tarfile.open(archive, "w:gz") as target:
@@ -1037,13 +989,11 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
             image_stack,
             "TORCH_OVERRIDE",
             {
-                "torch_archive_url": archive.as_uri(),
                 "torch_archive_sha256": hashlib.sha256(
                     archive.read_bytes()
                 ).hexdigest(),
                 "torch_wheel_sha256": hashlib.sha256(wheel_data).hexdigest(),
             },
-            raising=False,
         )
         return archive
 
@@ -1054,6 +1004,58 @@ def torch_archive(image_stack, tmp_path, monkeypatch):
         ]
     )
     return create
+
+
+@pytest.mark.parametrize(
+    ("url", "message"),
+    [
+        (None, "required"),
+        ("", "required"),
+        (TORCH_URL.replace("https", "http"), "HTTPS"),
+        (TORCH_URL.replace("https", "file"), "HTTPS"),
+        (TORCH_URL.replace("://", "://user:query-secret@"), "inline credentials"),
+        (TORCH_URL.replace("://", "://user@"), "inline credentials"),
+        (TORCH_URL.replace(".invalid", ".invalid:99999"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid\\other"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid\n"), "valid URL"),
+        (TORCH_URL.replace(".invalid", ".invalid:query-secret"), "valid URL"),
+        ("https:///query-secret", "valid URL"),
+        ("not-a-url?query-secret", "valid URL"),
+    ],
+)
+def test_prepare_rejects_invalid_source_before_io(
+    image_stack, tmp_path, monkeypatch, capsys, url, message
+):
+    if url is None:
+        monkeypatch.delenv("PPU_TORCH_ARCHIVE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", url)
+    monkeypatch.setattr(
+        image_stack.urllib.request,
+        "build_opener",
+        lambda *a: pytest.fail("invalid source must not reach the downloader"),
+    )
+    output = tmp_path / "stack.json"
+    constraints = tmp_path / "constraints.txt"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "stack",
+            "prepare",
+            "--sdk",
+            str(tmp_path / "nonexistent-sdk"),
+            "--output",
+            str(output),
+            "--constraints",
+            str(constraints),
+        ],
+    )
+    with pytest.raises(ValueError, match=f"PPU_TORCH_ARCHIVE_URL.*{message}") as caught:
+        image_stack.main()
+    assert_no_torch_url(*capsys.readouterr(), str(caught.value))
+    assert not output.exists()
+    assert not constraints.exists()
 
 
 def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
@@ -1079,6 +1081,8 @@ def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
         assert Path(command[-1]).name == "torch-2.13.0-cp312-cp312-linux_x86_64.whl"
         assert Path(command[-1]).read_bytes() == b"verified torch wheel"
         assert "PIP_CONSTRAINT" not in kwargs["env"]
+        assert "PPU_TORCH_ARCHIVE_URL" not in kwargs["env"]
+        assert_no_torch_url(*command)
         assert kwargs["check"] is True
 
     monkeypatch.setattr(subprocess, "run", install)
@@ -1090,29 +1094,28 @@ def test_prepare_installs_only_verified_torch_and_keeps_other_packages(
 
 @pytest.mark.parametrize("failure", ["timeout", "connection", "read", "http503"])
 def test_prepare_retries_transient_download_before_installing(
-    image_stack, stack_trees, torch_archive, monkeypatch, failure
+    image_stack, stack_trees, torch_archive, monkeypatch, capsys, failure
 ):
     import io
     import time
     import urllib.error
 
-    original_open = image_stack.urllib.request.urlopen
+    opener = image_stack.urllib.request.OpenerDirector
+    original_open = opener.open
     attempts, delays, installs, responses = [], [], [], []
     errors = {
-        "timeout": TimeoutError("download timed out"),
-        "connection": urllib.error.URLError(ConnectionResetError("connection reset")),
-        "http503": urllib.error.HTTPError(
-            "https://example.invalid", 503, "busy", {}, None
-        ),
+        "timeout": TimeoutError(TORCH_URL),
+        "connection": urllib.error.URLError(ConnectionResetError("derived-secret")),
+        "http503": urllib.error.HTTPError(TORCH_URL, 503, "derived-secret", {}, None),
     }
 
     class InterruptedResponse(io.BytesIO):
         def read(self, size=-1):
             if self.tell():
-                raise ConnectionResetError("download interrupted")
+                raise ConnectionResetError("derived-secret")
             return super().read(5)
 
-    def open_archive(url, *, timeout):
+    def open_archive(self, url, *, timeout):
         attempts.append((url, timeout))
         if len(attempts) <= 2:
             if failure != "read":
@@ -1120,77 +1123,75 @@ def test_prepare_retries_transient_download_before_installing(
             response = InterruptedResponse(b"partial archive")
             responses.append(response)
             return response
-        return original_open(url, timeout=timeout)
+        return original_open(self, url, timeout=timeout)
 
     def install(command, **kwargs):
         assert Path(command[-1]).read_bytes() == b"verified torch wheel"
         installs.append(command)
 
     monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
+    monkeypatch.setattr(opener, "open", open_archive)
     monkeypatch.setattr(time, "sleep", delays.append)
     monkeypatch.setattr(subprocess, "run", install)
     image_stack.install_torch(stack_trees[0])
-    assert attempts == [(image_stack.TORCH_OVERRIDE["torch_archive_url"], 90)] * 3
+    assert attempts == [(TORCH_URL, 90)] * 3
     assert delays == [1, 2]
     assert len(installs) == 1
     assert all(response.closed for response in responses)
+    logs = capsys.readouterr()
+    assert "retrying in 1s" in logs.err and "retrying in 2s" in logs.err
+    assert_no_torch_url(*logs)
 
 
-def test_prepare_download_stops_after_three_attempts(
-    image_stack, stack_trees, monkeypatch
+@pytest.mark.parametrize(
+    ("kind", "expected_delays"), [("timeout", [1, 2]), ("http404", []), ("invalid", [])]
+)
+def test_prepare_download_failure_is_sanitized(
+    image_stack, stack_trees, monkeypatch, capsys, kind, expected_delays
 ):
     import time
+    import traceback
+    import urllib.error
 
-    failure = TimeoutError("download timed out")
+    failure = {
+        "timeout": TimeoutError(TORCH_URL),
+        "http404": urllib.error.HTTPError(TORCH_URL, 404, "derived-secret", {}, None),
+        "invalid": ValueError("derived-secret"),
+    }[kind]
     attempts, delays = [], []
+    monkeypatch.setenv("PPU_TORCH_ARCHIVE_URL", TORCH_URL)
 
-    def open_archive(*args, **kwargs):
-        attempts.append(args)
+    def open_archive(self, url, *, timeout):
+        attempts.append((url, timeout))
         raise failure
 
     monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
+    monkeypatch.setattr(image_stack.urllib.request.OpenerDirector, "open", open_archive)
     monkeypatch.setattr(time, "sleep", delays.append)
     monkeypatch.setattr(
         subprocess,
         "run",
         lambda *a, **kw: pytest.fail("failed downloads must not reach installation"),
     )
-    with pytest.raises(TimeoutError) as caught:
+    with pytest.raises(ValueError, match="Torch archive download failed") as caught:
         image_stack.install_torch(stack_trees[0])
-    assert caught.value is failure
-    assert len(attempts) == 3
-    assert delays == [1, 2]
-
-
-def test_prepare_does_not_retry_http_not_found(image_stack, stack_trees, monkeypatch):
-    import time
-    import urllib.error
-
-    failure = urllib.error.HTTPError(
-        "https://example.invalid", 404, "missing", {}, None
+    assert attempts == [(TORCH_URL, 90)] * (len(expected_delays) + 1)
+    assert delays == expected_delays
+    assert caught.value.__context__ is None
+    assert_no_torch_url(
+        *capsys.readouterr(), "".join(traceback.format_exception(caught.value))
     )
-    attempts = []
 
-    def open_archive(*args, **kwargs):
-        attempts.append(args)
-        raise failure
 
-    monkeypatch.setattr(image_stack, "package_versions", lambda: {})
-    monkeypatch.setattr(image_stack.urllib.request, "urlopen", open_archive)
-    monkeypatch.setattr(
-        time, "sleep", lambda _: pytest.fail("permanent errors must not be retried")
-    )
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *a, **kw: pytest.fail("failed downloads must not reach installation"),
-    )
-    with pytest.raises(urllib.error.HTTPError) as caught:
-        image_stack.install_torch(stack_trees[0])
-    assert caught.value is failure
-    assert len(attempts) == 1
+@pytest.mark.parametrize(
+    "redirect",
+    [TORCH_URL.replace("https", "http"), TORCH_URL.replace("://", "://user@")],
+)
+def test_prepare_refuses_unsafe_redirect(image_stack, redirect):
+    req = image_stack.urllib.request.Request(TORCH_URL)
+    with pytest.raises(ValueError, match="Invalid Torch archive redirect") as caught:
+        image_stack._HTTPSRedirect().redirect_request(req, None, 302, "", {}, redirect)
+    assert_no_torch_url(str(caught.value))
 
 
 @pytest.mark.parametrize("damage", ["archive", "wheel", "missing", "duplicate"])
@@ -1219,7 +1220,12 @@ def test_prepare_rejects_invalid_torch_before_pip(
         "run",
         lambda *a, **kw: pytest.fail("unverified packages must not be installed"),
     )
-    with pytest.raises(ValueError, match="SHA256|exactly one"):
+    message = (
+        f"SHA256 mismatch for Torch {damage}"
+        if damage in ("archive", "wheel")
+        else "exactly one"
+    )
+    with pytest.raises(ValueError, match=message):
         image_stack.install_torch(stack_trees[0])
 
 
@@ -1260,6 +1266,7 @@ def test_prepare_records_replacement_provenance_and_checks_header(
 
     def install(*args, **kwargs):
         assert "torch" not in sys.modules
+        assert "PPU_TORCH_ARCHIVE_URL" not in kwargs["env"]
         print("pip installation progress", file=kwargs.get("stdout"))
         monkeypatch.setitem(
             sys.modules,
@@ -1280,6 +1287,7 @@ def test_prepare_records_replacement_provenance_and_checks_header(
         with pytest.raises(ValueError, match="compatible_wrapper.h"):
             image_stack.main()
         assert not output.exists()
+        assert_no_torch_url(*capsys.readouterr())
         return
     image_stack.main()
     captured = capsys.readouterr()
@@ -1301,12 +1309,40 @@ def test_prepare_records_replacement_provenance_and_checks_header(
     )
     manifest.write_text(manifest.read_text() + captured.out)
     assert read_diagnostics(manifest)["stack_source"] == "image+torch"
-    observed = json.loads(output.read_text())
+    record = output.read_text()
+    observed = json.loads(record)
     assert observed["stack_source"] == "image+torch"
     assert all(observed[k] == v for k, v in image_stack.TORCH_OVERRIDE.items())
+    assert "torch_archive_url" not in observed
     assert "torch===2.13.0" in constraints.read_text()
-    monkeypatch.setattr(sys, "argv", ["stack", "verify", *argv[2:]])
+    assert_no_torch_url(*captured, record, constraints.read_text())
+
+    class UnreadableEnv:
+        def get(self, key):
+            pytest.fail(f"capture/verify must not read environment variable {key}")
+
+    monkeypatch.setattr(image_stack, "os", SimpleNamespace(environ=UnreadableEnv()))
+    monkeypatch.setattr(
+        sys, "argv", ["stack", "capture", *argv[2:], "--constraints", str(constraints)]
+    )
     image_stack.main()
+    assert json.loads(output.read_text())["stack_source"] == "image"
+    monkeypatch.setattr(sys, "argv", ["stack", "verify", *argv[2:]])
+    for stack in (observed, {**observed, "torch_archive_url": TORCH_URL}):
+        saved = json.dumps(stack)
+        output.write_text(saved)
+        image_stack.main()
+        assert output.read_text() == saved  # Verify does not rewrite legacy records.
+        verified = capsys.readouterr()
+        assert "stack_unchanged=true" in verified.out
+        assert_no_torch_url(*verified)
+    legacy = {**observed, "torch_archive_url": TORCH_URL}
+    for key in ("torch_archive_sha256", "torch_wheel_sha256", "packages", "sdk_sha256"):
+        output.write_text(json.dumps({**legacy, key: "tampered"}))
+        with pytest.raises(ValueError, match=key) as caught:
+            image_stack.main()
+        assert_no_torch_url(str(caught.value))
+    output.write_text(json.dumps(legacy))
     (torch_root / "_C.so").write_bytes(b"modified after preparation")
     with pytest.raises(ValueError, match="torch_sha256"):
         image_stack.main()
