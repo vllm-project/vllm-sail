@@ -928,15 +928,21 @@ def _single_summary(private, report, capture, reason):
     status = "fail"
     rows = []
     config_mismatch = []
-    if report["status"] == "fail" and report["failure_reason"] in {
-        # Older target refs can fail this check before measuring.
-        "light_perf_config_mismatch",
-        "light_perf_regression",
-        "light_perf_measurement_oom",
-        "light_perf_measurement_timeout",
-        "light_perf_measurement_unstable",
-    }:
-        reason = report["failure_reason"]
+    if report["status"] == "fail":
+        failure = report["failure_reason"]
+        if failure in {
+            "light_perf_measurement_oom",
+            "light_perf_measurement_timeout",
+            "light_perf_measurement_unstable",
+        }:
+            # Failed captures have no publishable timings, and a failed
+            # launch may not even produce measurement.json.
+            if capture and report["cases"] == []:
+                return _failure(failure)
+            reason = failure
+        elif failure in {"light_perf_config_mismatch", "light_perf_regression"}:
+            # Older target refs can fail the config check before measuring.
+            reason = failure
     reported_mismatch = report.get("config_mismatch")
     if isinstance(reported_mismatch, list):
         config_mismatch = [

@@ -217,14 +217,41 @@ def test_prefix_replay_only_for_cache_hits(runner):
         runner.scheduled_tokens(case, None)
 
 
+def _publish_capture(
+    tmp_path, *, outcome="success", retention="success", capture="true", cases="short"
+):
+    public = tmp_path / "public"
+    public.mkdir()
+    (tmp_path / "recipe-phase.txt").write_text("light_perf_measurement\n")
+    step = tmp_path / "step.md"
+    output = tmp_path / "output"
+    subprocess.run(
+        [sys.executable, "-IB", str(CI_DIR / "ppu_recipe_light_perf.py"), "publish"],
+        env={
+            **os.environ,
+            "PRIVATE_DIR": str(tmp_path),
+            "PUBLIC_DIR": str(public),
+            "RECIPE_OUTCOME": outcome,
+            "RETENTION_OUTCOME": retention,
+            "PPU_LIGHT_PERF_CAPTURE_BASELINE": capture,
+            "PPU_LIGHT_PERF_CAPTURE_CASES": cases,
+            "PPU_LIGHT_PERF_PRESET_CASES": "",
+            "GITHUB_STEP_SUMMARY": str(step),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    report = (public / "summary.json").read_text()
+    assert "private-checkpoint" not in report + step.read_text()
+    return json.loads(report), output.read_text(), step.read_text()
+
+
 @pytest.mark.parametrize(
     "invalid", [None, "mode", "retention", "median", "unstable", "cases"]
 )
 def test_publish_capture(tmp_path, runner, invalid):
     results = tmp_path / "results"
     results.mkdir()
-    public = tmp_path / "public"
-    public.mkdir()
     metrics = {"short": {"median_us": MEDIAN, "cv": 0.35}}
     summary = runner.capture_summary(metrics, "short")
     if invalid == "median":
@@ -236,31 +263,66 @@ def test_publish_capture(tmp_path, runner, invalid):
         results / "measurement.json",
         {"metrics": metrics, "config": "private-checkpoint"},
     )
-    step = tmp_path / "step.md"
-    output = tmp_path / "output"
-    subprocess.run(
-        [sys.executable, "-IB", str(CI_DIR / "ppu_recipe_light_perf.py"), "publish"],
-        env={
-            **os.environ,
-            "PRIVATE_DIR": str(tmp_path),
-            "PUBLIC_DIR": str(public),
-            "RECIPE_OUTCOME": "success",
-            "RETENTION_OUTCOME": "failure" if invalid == "retention" else "success",
-            "PPU_LIGHT_PERF_CAPTURE_BASELINE": "false" if invalid == "mode" else "true",
-            "PPU_LIGHT_PERF_CAPTURE_CASES": "short,short"
-            if invalid == "cases"
-            else "short",
-            "GITHUB_STEP_SUMMARY": str(step),
-            "GITHUB_OUTPUT": str(output),
-        },
-        check=True,
+    report, output, step = _publish_capture(
+        tmp_path,
+        retention="failure" if invalid == "retention" else "success",
+        capture="false" if invalid == "mode" else "true",
+        cases="short,short" if invalid == "cases" else "short",
     )
-    report = (public / "summary.json").read_text()
-    assert "private-checkpoint" not in report + step.read_text()
     if invalid:
-        assert output.read_text() == "status=fail\n"
-        assert json.loads(report)["cases"] == []
+        assert output == "status=fail\n"
+        assert report["cases"] == []
     else:
-        assert output.read_text() == "status=captured\n"
-        assert json.loads(report) == summary
-        assert str(MEDIAN) in step.read_text()
+        assert output == "status=captured\n"
+        assert report == summary
+        assert str(MEDIAN) in step
+
+
+@pytest.mark.parametrize("failure", ["oom", "timeout", "unstable"])
+def test_publish_failed_capture(tmp_path, runner, failure):
+    results = tmp_path / "results"
+    results.mkdir()
+    reason = f"light_perf_measurement_{failure}"
+    summary = {"status": "fail", "failure_reason": reason, "cases": []}
+    runner.write_json(
+        results / "summary.json", {**summary, "detail": "private-checkpoint"}
+    )
+    # A failed launch can leave no measurement file.
+    if failure == "unstable":
+        runner.write_json(
+            results / "measurement.json",
+            {"metrics": {"short": {"median_us": MEDIAN, "cv": 0.36}}},
+        )
+    report, output, step = _publish_capture(tmp_path, outcome="failure")
+    assert report == summary
+    assert output == "status=fail\n"
+    assert f"Result: **fail** ({reason})" in step
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"status": "pass"},
+        {"cases": [{"case": "short", "median_us": MEDIAN}]},
+        {"failure_reason": "light_perf_regression"},
+        {"failure_reason": "private-checkpoint"},
+    ],
+)
+def test_reject_invalid_capture_failure(tmp_path, runner, override):
+    results = tmp_path / "results"
+    results.mkdir()
+    runner.write_json(
+        results / "summary.json",
+        {
+            "status": "fail",
+            "failure_reason": "light_perf_measurement_oom",
+            "cases": [],
+            **override,
+        },
+    )
+    report, _, _ = _publish_capture(tmp_path, outcome="failure")
+    assert report == {
+        "status": "fail",
+        "failure_reason": "light_perf_measurement_failed",
+        "cases": [],
+    }
