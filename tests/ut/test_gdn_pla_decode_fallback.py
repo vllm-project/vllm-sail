@@ -7,10 +7,10 @@ Triton kernel, whose state write-back reads
 ``ssm_state_indices[i_n * stride_indices_seq + i_t]`` with a *unit* per-token
 stride. These tests pin the fallback's shape handling:
 
-* a 1D table (one slot per sequence) is broadcast to a contiguous ``(N, T)``
-  table, so the fallback is capture-safe and never re-raises;
+* non-spec 1D and single-column tables provide one slot per sequence.
+  Only the active rows are broadcast to a contiguous ``(N, T)`` table;
 * a genuine multi-column 2D spec table falls back after ``contiguous()``;
-* a 2D table that cannot cover its tokens (zero token stride, or a single
+* a 2D spec table that cannot cover its tokens (zero token stride, or a single
   column) re-raises instead of reading past itself;
 * a KDA sequence that may hold more than one token re-raises, because its
   recurrence cannot be reproduced by the Triton fallback;
@@ -58,12 +58,16 @@ class Tensor:
         return self
 
     def __getitem__(self, index):
-        # The body slices only as ssm_state_indices[:, None], adding a trailing
-        # axis before broadcasting a 1D table to (N, T).
+        if isinstance(index, slice):
+            rows = len(range(self.shape[0])[index])
+            return Tensor((rows, *self.shape[1:]), self.dtype)
         assert index == (slice(None), None), index
         return Tensor((self.shape[0], 1), self.dtype)
 
     def expand(self, *shape):
+        for current, target in zip(self.shape, shape, strict=True):
+            if current not in (1, target):
+                raise RuntimeError(f"Cannot expand {self.shape} to {shape}")
         return Tensor(shape, self.dtype)
 
 
@@ -188,7 +192,7 @@ def test_other_runtime_error_propagates(modules):
     ids=["single", "multi-token", "capture", "empty-and-multi", "decode64"],
 )
 def test_1d_miss_broadcasts_and_falls_back(modules, offsets, tokens, capturing):
-    """A 1D table is broadcast to a contiguous (N, T) table, never re-raised."""
+    """A complete 1D table is broadcast to a contiguous (N, T) table."""
     cu = Offsets(offsets) if offsets is not None else None
     (_, final_state), state, launches = _run(
         modules, _miss, tokens=tokens, cu_seqlens=cu, capturing=capturing
@@ -198,6 +202,47 @@ def test_1d_miss_broadcasts_and_falls_back(modules, offsets, tokens, capturing):
     indices = kwargs["ssm_state_indices"]
     assert indices.ndim == 2  # the 1D table was widened
     assert indices.shape == (kwargs["N"], kwargs["T"])  # to a contiguous (N, T)
+
+
+@pytest.mark.parametrize(
+    ("shape", "offsets"),
+    [
+        ((3,), [0, 1, 2]),  # decode prefix of a mixed decode + prefill batch
+        ((1, 1), [0, 1]),  # Qwen startup warmup
+        ((3, 1), [0, 2, 3]),  # single-column slots with an unused trailing row
+    ],
+    ids=["mixed", "warmup", "single-column-varlen"],
+)
+def test_non_spec_miss_uses_active_rows(modules, shape, offsets):
+    n = len(offsets) - 1
+
+    def pla_k_last(*args):
+        assert args[10].shape == (n, *shape[1:])
+        assert args[18] is None
+        raise RuntimeError(MISS)
+
+    (_, final_state), state, launches = _run(
+        modules,
+        pla_k_last,
+        indices=Tensor(shape, "int32"),
+        cu_seqlens=Offsets(offsets),
+        capturing=True,
+    )
+    assert final_state is state
+    [(_, kwargs)] = launches
+    assert kwargs["ssm_state_indices"].shape == (n, offsets[-1])
+
+
+@pytest.mark.parametrize("shape", [(1,), (1, 1)])
+def test_non_spec_miss_does_not_broadcast_across_sequences(modules, shape):
+    """A single slot cannot be shared by two active requests."""
+    with pytest.raises(RuntimeError, match=MISS):
+        _run(
+            modules,
+            _miss,
+            indices=Tensor(shape, "int32"),
+            cu_seqlens=Offsets([0, 1, 2]),
+        )
 
 
 @pytest.mark.parametrize(

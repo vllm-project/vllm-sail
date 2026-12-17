@@ -377,6 +377,49 @@ def test_pla_miss_flattened_decode_matches_triton(monkeypatch, batch, is_kda):
     torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
 
 
+def test_pla_miss_mixed_batch_uses_decode_prefix(monkeypatch):
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(2, num_slots=4, seed=19)
+    # Qwen passes block_table[:, 0] for the whole batch, but only the
+    # first two rows have decode tokens. The last slot belongs to prefill.
+    table = torch.tensor([[2, 0], [1, 0], [3, 0]], dtype=torch.int32, device=DEVICE)
+    _force_triton(monkeypatch)
+    expected_state = inp.ssm_state.clone()
+    expected = _run_update(inp, expected_state, ssm_state_indices=table[:2, 0])
+
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    calls.k_last.side_effect = RuntimeError("No kernel instantiation for BV=16")
+    state = inp.ssm_state.clone()
+    out = _run_update(inp, state, ssm_state_indices=table[:, 0])
+
+    calls.k_last.assert_called_once()
+    torch.testing.assert_close(calls.k_last.call_args.args[10], table[:2, 0])
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(state, expected_state, atol=0, rtol=0)
+    torch.testing.assert_close(state[3], inp.ssm_state[3], atol=0, rtol=0)
+
+
+def test_pla_miss_qwen_warmup_preserves_null_slot(monkeypatch):
+    pla_module = _requires_ppu_pla()
+    inp = _make_decode_inputs(1, seed=20)
+    state = inp.ssm_state[:1].flatten(1).clone()
+    indices = torch.zeros((1, 1), dtype=torch.int32, device=DEVICE)
+    calls = _force_cuda(monkeypatch, pla_module, record_calls=True)
+    calls.k_last.side_effect = RuntimeError("No kernel instantiation for BV=16")
+    out = _run_update(
+        inp,
+        state,
+        a=inp.a.unsqueeze(0),
+        b=inp.b.unsqueeze(0),
+        ssm_state_indices=indices,
+    )
+
+    calls.k_last.assert_called_once()
+    assert calls.k_last.call_args.args[10] is indices
+    assert out.shape == inp.v.shape  # The kernel skips the null slot.
+    torch.testing.assert_close(state, inp.ssm_state[:1].flatten(1), atol=0, rtol=0)
+
+
 def test_pla_miss_multi_token_kda_preserves_state(monkeypatch):
     pla_module = _requires_ppu_pla()
     inp = _make_decode_inputs(1, query_lens=[2], seed=18)

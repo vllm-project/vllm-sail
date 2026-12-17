@@ -280,6 +280,14 @@ def fused_sigmoid_gating_delta_rule_update(
         and K == 128
         and V == 128
     ):
+        # Mixed batches pass decode-only offsets but keep the prefill rows
+        # in the block table. Give both kernels just the active prefix.
+        per_sequence_slots = not is_kda and not is_spec and (
+            ssm_state_indices.ndim == 1
+            or (ssm_state_indices.ndim == 2 and ssm_state_indices.shape[1] == 1)
+        )
+        if per_sequence_slots and ssm_state_indices.shape[0] > N:
+            ssm_state_indices = ssm_state_indices.contiguous()[:N]
         try:
             o_cuda = cuda_k_last(
                 A_log,
@@ -331,14 +339,15 @@ def fused_sigmoid_gating_delta_rule_update(
                     cu_seqlens = cu_seqlens.contiguous()
                     if cu_seqlens.diff().amax().item() > 1:
                         raise
-            elif ssm_state_indices.ndim == 1:
-                # A 1D table holds one slot per sequence. Broadcast it to a
-                # contiguous (N, T) table so the write-back reuses that slot
-                # for every one of the sequence's tokens and stays in bounds
-                # for any token count. This is capture-safe -- a device-side
-                # copy with no host synchronization -- so full-cudagraph decode
-                # with batch size > 1 falls back instead of re-raising.
-                ssm_state_indices = ssm_state_indices[:, None].expand(N, T).contiguous()
+            elif per_sequence_slots:
+                # Never broadcast a single row across multiple requests.
+                if ssm_state_indices.shape[0] < N:
+                    raise
+                # Qwen warmup already supplies a column. Repeat each slot
+                # across tokens without reading device lengths during capture.
+                if ssm_state_indices.ndim == 1:
+                    ssm_state_indices = ssm_state_indices[:, None]
+                ssm_state_indices = ssm_state_indices.expand(N, T).contiguous()
             elif ssm_state_indices.stride(1) == 0 or ssm_state_indices.shape[1] < 2:
                 # A 2D spec table must carry a distinct slot per accepted
                 # token. A broadcast view (zero token stride) or a
