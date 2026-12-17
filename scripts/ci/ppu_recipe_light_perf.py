@@ -804,7 +804,6 @@ def run_grouped(args):
                     results[name] = data
                     measurements[name] = current
                     if args.capture_baseline:
-                        reason = "light_perf_measurement_unstable"
                         reports[name] = capture_summary(
                             current["metrics"], ",".join(plan.expected)
                         )
@@ -844,12 +843,15 @@ def capture_summary(metrics, capture_cases):
         if (
             not positive(metric["median_us"])
             or type(cv) not in (int, float)
-            or not 0 <= cv <= MAX_CV
+            or not math.isfinite(cv)
+            or cv < 0
         ):
-            raise ValueError(
-                "Cannot capture invalid or unstable light perf measurements"
-            )
+            raise ValueError("Invalid light perf capture metric")
         rows.append({"case": name, "median_us": metric["median_us"]})
+    # Validate every case before reporting noise, so bad data cannot be
+    # mistaken for a valid but unstable measurement.
+    if any(metric["cv"] > MAX_CV for metric in metrics.values()):
+        return _failure("light_perf_measurement_unstable")
     return {"status": "captured", "failure_reason": "not_applicable", "cases": rows}
 
 

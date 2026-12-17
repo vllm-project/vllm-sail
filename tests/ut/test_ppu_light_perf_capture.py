@@ -55,9 +55,11 @@ def _result(name="short"):
     }
 
 
-@pytest.mark.parametrize("ci_capture", [True, False])
-def test_scenario_capture(tmp_path, runner, monkeypatch, ci_capture):
+@pytest.mark.parametrize("mode", ["ci", "local", "unstable"])
+def test_scenario_capture(tmp_path, runner, monkeypatch, mode):
     import ppu_recipe
+
+    ci_capture = mode != "local"
 
     checkpoint = tmp_path / "checkpoint"
     checkpoint.mkdir()
@@ -158,10 +160,14 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, ci_capture):
         assert str(checkpoint) in argv and cwd == output
         assert Path(log.name).name == "forward.log"
         assert argv.count("--case") == len(names)
-        runner.write_json(cwd / "forward.json", [_result(name) for name in names])
+        rows = [_result(name) for name in names]
+        if mode == "unstable":
+            for rank in rows[0]["ranks"]:
+                rank["latency_us"]["samples_us"][0] = MEDIAN * 6
+        runner.write_json(cwd / "forward.json", rows)
 
     monkeypatch.setattr(runner, "run_benchmark", launch)
-    assert runner.run(args) == 0
+    assert runner.run(args) == (1 if mode == "unstable" else 0)
     measurement = json.loads((output / "measurement.json").read_text())
     config = measurement["config"]
     assert config["benchmark_args"][args.preset].count("--case") == len(names)
@@ -171,6 +177,16 @@ def test_scenario_capture(tmp_path, runner, monkeypatch, ci_capture):
     baseline = output / "policy-dep-cached-light-perf.json"
     if ci_capture:
         assert not baseline.exists()
+        if mode == "unstable":
+            assert measurement["metrics"]["short"]["cv"] > runner.MAX_CV
+            assert summary == {
+                "status": "fail",
+                "failure_reason": "light_perf_measurement_unstable",
+                "cases": [],
+            }
+            report, _, _ = _publish_capture(tmp_path, outcome="failure")
+            assert report == summary
+            return
         assert summary["status"] == "captured"
         assert summary["cases"] == [{"case": "short", "median_us": MEDIAN}]
         args.capture_baseline = False
@@ -207,6 +223,16 @@ def test_invalid_scenario_measurements(tmp_path, runner, invalid):
         runner.read_measurements(
             path, {"short": _result()["requests"]}, 8, expected_tokens={"short": 640}
         )
+
+
+@pytest.mark.parametrize("bad_cv", [-1, float("nan"), float("inf"), True])
+def test_invalid_capture_metric_is_not_instability(runner, bad_cv):
+    metrics = {
+        "noisy": {"median_us": MEDIAN, "cv": 0.36},
+        "invalid": {"median_us": MEDIAN, "cv": bad_cv},
+    }
+    with pytest.raises(ValueError):
+        runner.capture_summary(metrics, "noisy,invalid")
 
 
 def test_prefix_replay_only_for_cache_hits(runner):
