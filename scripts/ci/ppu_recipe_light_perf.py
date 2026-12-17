@@ -32,6 +32,15 @@ PERF_BOARDS = {
     "zhenwu_m890": ("ZW-M890P", "890p"),
     "zhenwu_810e": ("PPU-ZW810E", "810e"),
 }
+# A regression requires case evidence. The other failures can have no timings.
+EMPTY_CASE_FAILURES = (
+    "light_perf_measurement_oom",
+    "light_perf_measurement_timeout",
+    "light_perf_measurement_failed",
+    "light_perf_config_mismatch",
+    "light_perf_measurement_unstable",
+)
+GROUP_FAILURE_PRIORITY = ("light_perf_regression", *EMPTY_CASE_FAILURES)
 BASELINE_CONFIG_FIELDS = (
     "benchmark_args",
     "checkpoint_files_sha256",
@@ -718,6 +727,22 @@ def _run_group(command, plans, combined_log):
         return None, results
 
 
+def _group_verdict(presets, capture):
+    """Keep regressions and launch failures ahead of noise regardless of policy order."""
+    status = "captured" if capture else "pass"
+    failures = {
+        child["failure_reason"]
+        for child in presets.values()
+        if child["status"] != status
+    }
+    reason = min(failures, key=GROUP_FAILURE_PRIORITY.index, default="not_applicable")
+    return {
+        "status": "fail" if failures else status,
+        "failure_reason": reason,
+        "presets": presets,
+    }
+
+
 def run_grouped(args):
     """Launch compatible presets together, retaining independent verdicts."""
     from ppu_recipe import LIGHT_PERF_PRESETS, redact_and_verify_public_payload
@@ -793,20 +818,13 @@ def run_grouped(args):
                     print(f"Light perf preset {name} failed", file=sys.stderr)
                     reports[name] = _failure(reason)
 
-    status = "captured" if args.capture_baseline else "pass"
-    reason = "not_applicable"
-    for name in names:
-        if reports[name]["status"] != status:
-            status = "fail"
-            reason = reports[name]["failure_reason"]
-            break
+    summary = _group_verdict(
+        {name: reports[name] for name in names}, args.capture_baseline
+    )
     write_json(output / "forward.json", {"presets": results})
     write_json(output / "measurement.json", {"presets": measurements})
-    write_json(
-        output / "summary.json",
-        {"status": status, "failure_reason": reason, "presets": reports},
-    )
-    return int(status == "fail")
+    write_json(output / "summary.json", summary)
+    return int(summary["status"] == "fail")
 
 
 def capture_summary(metrics, capture_cases):
@@ -856,8 +874,6 @@ def _grouped_summary(private, report, expected, capture):
     ):
         raise ValueError("Unexpected light perf presets")
     summaries = {}
-    status = "captured" if capture else "pass"
-    reason = "not_applicable"
     for preset, names in expected.items():
         if (
             not re.fullmatch(
@@ -871,13 +887,7 @@ def _grouped_summary(private, report, expected, capture):
         ):
             raise ValueError("Invalid preset or case list")
         child = children[preset]
-        if not child["cases"] and child["failure_reason"] in {
-            "light_perf_measurement_failed",
-            "light_perf_measurement_oom",
-            "light_perf_measurement_timeout",
-            "light_perf_measurement_unstable",
-            "light_perf_config_mismatch",
-        }:
+        if not child["cases"] and child["failure_reason"] in EMPTY_CASE_FAILURES:
             # A failed launch or invalid baseline can have no usable timings.
             summary = _failure(child["failure_reason"])
         elif capture:
@@ -908,9 +918,7 @@ def _grouped_summary(private, report, expected, capture):
         if summary != child:
             raise ValueError("Inconsistent light perf preset verdict")
         summaries[preset] = summary
-        if summary["status"] == "fail" and status != "fail":
-            status, reason = "fail", summary["failure_reason"]
-    result = {"status": status, "failure_reason": reason, "presets": summaries}
+    result = _group_verdict(summaries, capture)
     if result != report:
         raise ValueError("Inconsistent light perf group verdict")
     return result

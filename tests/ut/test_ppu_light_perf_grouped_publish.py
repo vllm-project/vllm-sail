@@ -19,6 +19,8 @@ CI = Path(__file__).resolve().parents[2] / "scripts/ci"
         ("regression", "pass"),
         ("slow", "fail"),
         ("oom", "fail"),
+        ("timeout", "fail"),
+        ("failed", "fail"),
         ("missing", "fail"),
         ("wrong_median", "fail"),
         ("extra_preset", "fail"),
@@ -54,9 +56,14 @@ def test_grouped_publisher(tmp_path, monkeypatch, mode, expected_status):
             reports[preset] = perf.assess(
                 current, {"schema_version": 1, "metrics": baseline}
             )
-    if mode == "oom":
+    if mode == "slow":
+        reports["TP_decode_only"] = perf._failure("light_perf_config_mismatch")
+    launch_failure = mode in {"oom", "timeout", "failed"}
+    if launch_failure:
+        measurements["TP_decode_only"]["metrics"]["bs8"]["cv"] = 0.36
+        reports["TP_decode_only"] = perf._failure("light_perf_measurement_unstable")
         del measurements["TP_cached"]
-        reports["TP_cached"] = perf._failure("light_perf_measurement_oom")
+        reports["TP_cached"] = perf._failure(f"light_perf_measurement_{mode}")
     report = {**reports["TP_cached"], "presets": reports}
     del report["cases"]
     if mode == "missing":
@@ -78,7 +85,7 @@ def test_grouped_publisher(tmp_path, monkeypatch, mode, expected_status):
             "PRIVATE_DIR": str(tmp_path),
             "PUBLIC_DIR": str(public),
             "RECIPE_OUTCOME": "failure"
-            if mode in {"failed_worker", "slow", "oom"}
+            if launch_failure or mode in {"failed_worker", "slow"}
             else "success",
             "RETENTION_OUTCOME": "failure" if mode == "no_retention" else "success",
             "GITHUB_STEP_SUMMARY": str(gh_summary),
@@ -90,9 +97,18 @@ def test_grouped_publisher(tmp_path, monkeypatch, mode, expected_status):
     assert "private-content" not in output + gh_summary.read_text()
     assert json.loads(output)["status"] == expected_status
     assert (tmp_path / "output").read_text() == f"status={expected_status}\n"
-    if mode in {"capture", "regression", "slow", "oom"}:
+    if launch_failure or mode in {"capture", "regression", "slow"}:
+        assert (
+            f"Result: **{expected_status}** ({report['failure_reason']})"
+            in gh_summary.read_text()
+        )
         assert json.loads(output) == report
         assert all(name in gh_summary.read_text() for name in expected)
+    if mode == "slow":
+        assert notify.light_perf_evidence(tmp_path, "model-tp", 1, 1)[:2] == (
+            "fail",
+            "lightweight performance regression",
+        )
     if mode == "regression":
         assert notify.light_perf_evidence(tmp_path, "model-tp", 1, 1)[0] == "pass"
         reports["TP_cached"]["cases"] = []

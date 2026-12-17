@@ -312,3 +312,50 @@ def test_independent_baseline_gates(bench, mode):
             "ok": "not_applicable",
         }[mode]
     )
+
+
+@pytest.mark.parametrize(
+    "prefill_reason", ["light_perf_measurement_unstable", "light_perf_config_mismatch"]
+)
+def test_group_regression_takes_precedence(bench, prefill_reason):
+    bench.args.capture_baseline = False
+    bench.args.presets = "TP_prefill_only,TP_decode_only"
+    bench.baseline.mkdir(parents=True)
+    if prefill_reason == "light_perf_measurement_unstable":
+        bench.invalid = "unstable"
+        bench.runner.write_json(
+            bench.baseline / "example-tp-prefill-only-light-perf.json",
+            {
+                "schema_version": 1,
+                "metrics": {k: {"median_us": 100} for k in ("small", "medium")},
+            },
+        )
+    bench.runner.write_json(
+        bench.baseline / "example-tp-decode-only-light-perf.json",
+        {"schema_version": 1, "metrics": {"small": {"median_us": 90}}},
+    )
+
+    assert bench.runner.run_grouped(bench.args) == 1
+    report = read(bench, "summary.json")
+    assert report["presets"]["TP_prefill_only"]["failure_reason"] == prefill_reason
+    assert (
+        report["presets"]["TP_decode_only"]["failure_reason"] == "light_perf_regression"
+    )
+    assert report["failure_reason"] == "light_perf_regression"
+
+    # Publication must independently rebuild the same verdict in either order.
+    expected = {"TP_prefill_only": ["small", "medium"], "TP_decode_only": ["small"]}
+    for cases in (expected, dict(reversed(expected.items()))):
+        assert (
+            bench.runner._grouped_summary(
+                bench.args.results_dir, report, cases, capture=False
+            )
+            == report
+        )
+    with pytest.raises(ValueError, match="Inconsistent light perf group verdict"):
+        bench.runner._grouped_summary(
+            bench.args.results_dir,
+            {**report, "failure_reason": prefill_reason},
+            expected,
+            capture=False,
+        )
