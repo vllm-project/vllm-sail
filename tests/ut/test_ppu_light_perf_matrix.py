@@ -402,3 +402,37 @@ def test_nightly_passes_exact_matrix_without_second_selector_install(
         line.split("=", 1) for line in (work / "output").read_text().splitlines()
     )
     assert json.loads(received["recipe_matrix"]) == matrix
+
+
+@pytest.mark.parametrize("hardware", [{}, {"hardware": None}, {"hardware": ""}])
+def test_legacy_light_perf_matrix_defaults_only_missing_hardware(tmp_path, hardware):
+    workflow = ROOT / ".github/workflows/_ppu-recipe-model-sanity.yaml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["prepare"]["steps"]
+    worker = next(s for s in steps if s.get("id") == "select")
+    # Older target refs select a single eight-card job per M890 policy.
+    job = {"key": SLUG, "policy_path": str(POLICY), "ppu_count": 8, **hardware}
+    matrix = {"include": [job]}
+    output = tmp_path / "output"
+    env = dict.fromkeys(worker["env"], "")
+    env.update(
+        PATH=os.environ["PATH"],
+        GITHUB_OUTPUT=str(output),
+        GITHUB_RUN_ID="11",
+        BUILD_RUN_ID="11",
+        SOURCE_SHA="a" * 40,
+        WHEEL_SHA="a" * 40,
+        TIER="light_perf",
+        MODELS=SLUG,
+        HARDWARE="zhenwu_m890",
+        LIGHT_PERF_MATRIX=json.dumps(matrix),
+    )
+    result = subprocess.run(
+        ["bash", "-eu", "-c", worker["run"]], env=env, cwd=tmp_path, capture_output=True
+    )
+    if "hardware" in job:
+        assert result.returncode != 0
+        assert b"Invalid Light Perf matrix entry" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert json.loads(values["recipe_matrix"]) == matrix

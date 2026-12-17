@@ -212,7 +212,9 @@ jobs:
               if (
                   not policy or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", key)
                   or not (key == policy[1] or key.startswith(policy[1] + "-"))
-                  or key in keys or entry["hardware"] != "zhenwu_m890"
+                  or key in keys
+                  # Older target refs omitted hardware for M890 jobs.
+                  or entry.get("hardware", "zhenwu_m890") != "zhenwu_m890"
                   or type(entry["ppu_count"]) is not int or not 1 <= entry["ppu_count"] <= 8
                   or (not capture and "capture_cases" in entry)
                   or (capture and not (entry.get("capture_cases") or entry.get("presets")))
