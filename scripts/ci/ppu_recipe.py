@@ -212,10 +212,11 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "prefill_light_perf",
         "prefill_long",
         "tp8",
+        "tp8_longctx",
         *LIGHT_PERF_PRESETS,
     }
 )
-LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
+LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long", "tp8_longctx"})
 _PRESET_SETTINGS = frozenset(
     {"topology", "tp", "select", "args", "env", "remove_args", "json_args"}
 )
@@ -7193,7 +7194,7 @@ def _infer_doc_section(preset_name: str | None, topo_kind: str) -> str:
         return "pd_disagg"
     if preset_name in {"prefill", "prefill_long"}:
         return "prefill"
-    if preset_name == "eval_longctx":
+    if preset_name in {"eval_longctx", "tp8_longctx"}:
         return "long_context"
     if preset_name in {"decode", "decode_ep", "decode_nographs", "dp_ep_low_latency"}:
         return "decode"
