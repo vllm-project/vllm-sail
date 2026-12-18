@@ -81,6 +81,150 @@ def test_installed_sampler_matches_stock_eager(samplers, case, top_k):
             assert bool((floor > module.LOWEST.value).all()), "span never narrowed"
 
 
+def test_installed_sampler_matches_stock_topk_cut_in_open_last_bin(samplers):
+    torch, stock, installed = samplers
+    device = "cuda:0"
+    top_k = 768  # Bypass the small-selection tiers.
+    head_size, tail_size = 128, 2048
+    row = torch.full((VOCAB,), -float("inf"), device=device, dtype=torch.float32)
+    row[:head_size] = -torch.arange(head_size, device=device, dtype=row.dtype) / 64
+    row[head_size : head_size + tail_size] = (
+        -24 - torch.arange(tail_size, device=device, dtype=row.dtype) / 1024
+    )
+    logits = torch.stack([row.roll(17 * i) for i in range(ROWS)])
+    k = torch.full((ROWS,), top_k, device=device, dtype=torch.int32)
+
+    # Fewer than k logits precede the open last bin, but at least k are finite.
+    # The finite tail fits in WINDOW, so the first round can gather the cut bin.
+    last_bin_start = logits.amax(dim=1, keepdim=True) - (stock.BINS - 1) / stock.BIN_SCALE
+    above_last_bin = (logits > last_bin_start).sum(dim=1)
+    finite = torch.isfinite(logits).sum(dim=1)
+    assert bool(((above_last_bin < k) & (k <= finite)).all())
+    assert bool(((finite - above_last_bin) <= stock.WINDOW).all())
+
+    expected = stock.apply_top_k_top_p_triton(logits.clone(), k, None)
+    actual = installed.apply_top_k_top_p_triton(logits.clone(), k, None)
+    _assert_bits(torch, actual, expected)
+    for module, output in ((stock, expected), (installed, actual)):
+        buffers = module.buffers(logits.device, ROWS, VOCAB)
+        assert bool((buffers["state"][:ROWS] == module.SELF_C.value).all())
+        # The gather planner stores the selected top-k bin in window slot 2.
+        cut_bin = buffers["window"].view(-1, 4)[:ROWS, 2]
+        assert bool((cut_bin == module.BINS - 1).all())
+        assert bool((torch.isfinite(output).sum(dim=1) == k).all())
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["open-last-bin", "narrowed-span"])
+def test_installed_histogram_matches_stock_bin_counts(samplers, first):
+    from vllm.triton_utils import tl, triton
+
+    torch, stock, installed = samplers
+
+    @triton.jit
+    def probe(
+        logits,
+        hist,
+        span,
+        above,
+        tail,
+        vocab,
+        HISTOGRAM: tl.constexpr,
+        FIRST: tl.constexpr,
+        CHUNK: tl.constexpr,
+        BINS: tl.constexpr,
+        BIN_SCALE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        HISTOGRAM(
+            logits,
+            hist,
+            span,
+            above,
+            tail,
+            0.0,
+            True,
+            FIRST,
+            tl.program_id(0) * CHUNK,
+            vocab,
+            CHUNK,
+            BINS,
+            BIN_SCALE,
+            BLOCK,
+        )
+
+    if first:
+        values = [
+            0.0,
+            -1 / 1024,
+            -1 / 512,
+            -1 / 512,
+            -1.0,
+            -8190 / 512,
+            -8191 / 512,
+            -16.0,
+            -24.0,
+            -float("inf"),
+        ]
+        nonzero = {0: 2, 1: 2, 512: 1, 8190: 1, 8191: 3}
+    else:
+        # Includes both span endpoints, as well as logits above and below.
+        # The inclusive floor (-3) saturates to the final bin.
+        values = [
+            0.0,
+            -0.5,
+            -1.0,
+            -1 - 1 / 8192,
+            -1 - 1 / 4096,
+            -1 - 1 / 4096,
+            -3 + 2 / 4096,
+            -3 + 1 / 4096,
+            -3.0,
+            -3 - 1 / 4096,
+            -4.0,
+            -float("inf"),
+        ]
+        nonzero = {0: 2, 1: 2, 8190: 1, 8191: 2}
+
+    device = "cuda:0"
+    block = stock.BLOCK
+    sample = torch.tensor(values, device=device, dtype=torch.float32)
+    # Two blocks in the first chunk, then a second chunk with a partial block.
+    # This checks accumulation across both blocks and programs.
+    logits = sample.new_full((2 * block + len(values),), -float("inf"))
+    for offset in (0, block, 2 * block):
+        logits[offset : offset + len(values)] = sample
+    span = sample.new_tensor([-1.0, -3.0, 4096.0, 0.0])
+    expected = torch.zeros(stock.BINS, dtype=torch.int32, device=device)
+    for index, count in nonzero.items():
+        expected[index] = 3 * count
+
+    counts = []
+    for module in (stock, installed):
+        hist = torch.zeros_like(expected)
+        above = torch.zeros(4, dtype=torch.float64, device=device)
+        tail = sample.new_tensor([-float("inf"), float("inf")])
+        probe[(2,)](
+            logits,
+            hist,
+            span,
+            above,
+            tail,
+            logits.numel(),
+            HISTOGRAM=module._histogram,
+            FIRST=first,
+            CHUNK=2 * block,
+            BINS=module.BINS,
+            BIN_SCALE=module.BIN_SCALE,
+            BLOCK=block,
+            num_warps=module.WARPS,
+        )
+        counts.append(hist)
+
+    for hist in counts:
+        torch.testing.assert_close(hist, expected, rtol=0, atol=0)
+    torch.testing.assert_close(counts[0], counts[1], rtol=0, atol=0)
+
+
 def test_installed_sampler_matches_stock_graph_replay(samplers):
     torch, stock, installed = samplers
     first = _inputs(torch, "tail")
