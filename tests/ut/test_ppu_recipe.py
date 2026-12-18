@@ -203,6 +203,20 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     full_report = ppu_recipe.validate_paths(files, vllm_parser_mode="skip")
     assert len(full_report["validated_files"]) == len(files)
     assert full_report["checked_combinations"] >= 35
+    for relative, context in (
+        ("MiniMaxAI/MiniMax-M3.1-Flash.yaml", "40960"),
+        ("Qwen/Qwen3.8-27B.yaml", "40960"),
+        ("Qwen/Qwen3.8-Flash-Next.yaml", "40960"),
+        ("deepseek-ai/DeepSeek-V4-Flash.yaml", "40960"),
+        ("moonshotai/Kimi-K2.6.yaml", "40960"),
+        ("stepfun-ai/Step-5-Preview.yaml", "40960"),
+        ("zai-org/GLM-5.3-Flash.yaml", "40960"),
+        ("zai-org/GLM-5.3.yaml", "16384"),
+    ):
+        flags = ppu_recipe.resolve_recipe(
+            RECIPES_DIR / relative, hardware="zhenwu_m890"
+        )["flags"]
+        assert flags[flags.index("--max-model-len") + 1] == context
     # The CPU stub covers the pilot flags. The runtime parser validates new recipes.
     report = ppu_recipe.validate_paths(
         [
@@ -233,14 +247,17 @@ def test_glm53_flash_matches_legacy_tp2_and_default_fast_sanity() -> None:
     assert resolved["ppu_count"] == legacy["ppu_count"] == 2
     assert resolved["hf_model_id"] == legacy["model_id"]
     assert resolved["golden_model_key"] == legacy["model_key"]
+    legacy_flags = {
+        flag: value
+        for flag, value, _ in ppu_recipe._parse_flag_entries(legacy["server_cmd"][9:])
+    }
+    assert legacy_flags["--max-model-len"] == "16384"
+    legacy_flags["--max-model-len"] = "40960"
     assert {
         flag: value
         for flag, value, _ in ppu_recipe._parse_flag_entries(resolved["flags"])
         if flag != "--enable-prefix-caching"
-    } == {
-        flag: value
-        for flag, value, _ in ppu_recipe._parse_flag_entries(legacy["server_cmd"][9:])
-    }
+    } == legacy_flags
     fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
     assert any(
         item["key"] == "glm-5.3-flash" and item["ppu_count"] == 2 for item in fast
@@ -405,11 +422,11 @@ def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
         "8",
         "--gpu-memory-utilization",
         "0.9",
-        "--max-model-len",
-        "16384",
         "--trust-remote-code",
         "--seed",
         "0",
+        "--max-model-len",
+        "40960",
         "--enable-prefix-caching",
     ]
 
@@ -543,7 +560,7 @@ def test_resolve_new_tp8_fp8_recipes_and_golden_contracts(
     flags = resolved_ms["flags"]
     assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
     assert flags[flags.index("--gpu-memory-utilization") + 1] == "0.9"
-    assert flags[flags.index("--max-model-len") + 1] == "16384"
+    assert flags[flags.index("--max-model-len") + 1] == "40960"
     assert flags[flags.index("--tool-call-parser") + 1] == tool_parser
     assert flags[flags.index("--reasoning-parser") + 1] == reasoning_parser
     for flag, value in extra_flags.items():
@@ -633,7 +650,10 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
 
     effective = flags(resolved["flags"])
     assert "--tensor-parallel-size" not in effective
-    for key, value in flags(legacy["server_cmd"][9:]).items():
+    legacy_flags = flags(legacy["server_cmd"][9:])
+    assert legacy_flags["--max-model-len"] == "16384"
+    legacy_flags["--max-model-len"] = "40960"
+    for key, value in legacy_flags.items():
         if key.endswith("-config"):
             assert json.loads(effective[key]) == json.loads(value)
         else:
@@ -782,7 +802,12 @@ def test_resolve_kimi_k26_matches_catalog_and_sampling_contract() -> None:
         for entry in json.loads((CI_DIR / "ppu_e2e_models.json").read_text())
     }
     legacy = catalog["kimi-k2.6-mxfp4-tp8"]
-    cat_flags = legacy["server_cmd"][9:]
+    cat_flags = {
+        name: value
+        for name, value, _ in ppu_recipe._parse_flag_entries(legacy["server_cmd"][9:])
+    }
+    assert cat_flags["--max-model-len"] == "16384"
+    cat_flags["--max-model-len"] = "40960"
 
     resolved_ms = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
@@ -793,7 +818,11 @@ def test_resolve_kimi_k26_matches_catalog_and_sampling_contract() -> None:
     # must not hardcode it, and the resolved command still covers every
     # legacy serve flag.
     assert resolved_ms["flags"][-1] == "--enable-prefix-caching"
-    assert set(cat_flags) <= set(resolved_ms["flags"])
+    assert {
+        name: value
+        for name, value, _ in ppu_recipe._parse_flag_entries(resolved_ms["flags"])
+        if name != "--enable-prefix-caching"
+    } == cat_flags
     recipe_doc = yaml.safe_load(recipe.read_text())
     assert "--enable-prefix-caching" not in recipe_doc["model"]["base_args"]
     assert "--load-format" not in recipe_doc["model"]["base_args"]
@@ -1053,6 +1082,20 @@ def test_qwen_fast_sanity_is_selected_at_tp2() -> None:
     qwen = next(item for item in matrix["include"] if item["key"] == "qwen3.8-27b")
     assert qwen["ppu_count"] == 2
     assert qwen["model_id"] == "Qwen/Qwen3.8-27B"
+    recipe = RECIPES_DIR / "Qwen" / "Qwen3.8-27B.yaml"
+    for hardware, variant, context, sequences in (
+        ("zhenwu_m890", "default", "40960", None),
+        ("zhenwu_810e", "default", "16384", "512"),
+        ("zhenwu_m890", "tp1", "16384", None),
+    ):
+        flags = ppu_recipe.resolve_recipe(recipe, hardware=hardware, variant=variant)[
+            "flags"
+        ]
+        assert flags[flags.index("--max-model-len") + 1] == context
+        if sequences is None:
+            assert "--max-num-seqs" not in flags
+        else:
+            assert flags[flags.index("--max-num-seqs") + 1] == sequences
     nightly = ppu_e2e_select.build_recipe_matrix("", tier="model_sanity")
     assert "qwen3.8-27b" not in {item["key"] for item in nightly["include"]}
 
@@ -3088,6 +3131,8 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
     assert resolved_tp4["server_env"] == tp4_legacy["server_env"]
     tp4_flags = flags(resolved_tp4["flags"])
     tp4_legacy_flags = flags(tp4_legacy["server_cmd"][9:])
+    assert tp4_legacy_flags["--max-model-len"] == "16384"
+    tp4_legacy_flags["--max-model-len"] = "40960"
     assert set(tp4_flags) == set(tp4_legacy_flags)
     for key, value in tp4_legacy_flags.items():
         if key.endswith("-config"):
@@ -3122,6 +3167,8 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
     assert resolved_dpep["flags"].count("--gpu-memory-utilization") == 1
     dpep_flags = flags(resolved_dpep["flags"])
     dpep_legacy_flags = flags(dpep_legacy["server_cmd"][9:])
+    assert dpep_legacy_flags["--max-model-len"] == "16384"
+    dpep_legacy_flags["--max-model-len"] = "40960"
     assert set(dpep_flags) - {"--enable-prefix-caching"} == set(dpep_legacy_flags)
     for key, value in dpep_legacy_flags.items():
         if key.endswith("-config"):
@@ -8386,10 +8433,10 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
     for slot_name in ("eval_longctx", "prefill_long"):
         for equivalent_args in (
             [],
-            ["--max-model-len", "16384"],
-            ["--max-model-len", "16K"],
-            ["--max-model-len=16K"],
-            ["--max-model-len", "16.384k"],
+            ["--max-model-len", "40960"],
+            ["--max-model-len", "40K"],
+            ["--max-model-len=40K"],
+            ["--max-model-len", "40.960k"],
             ["--cpu-distributed-timeout-seconds=3600"],
             ["--cpu-distributed-timeout-seconds=03600"],
             ["--gpu-memory-utilization", "0.90"],

@@ -23,6 +23,9 @@ model:
 variants:
   default:
     precision: bf16
+    extra_args:
+      - --max-model-len
+      - "40960"
   tp1:
     precision: bf16
     hardware: zhenwu_m890
@@ -41,6 +44,8 @@ variants:
 hardware_overrides:
   zhenwu_810e:
     extra_args:
+      - --max-model-len
+      - "16384"
       - --tensor-parallel-size
       - "1"
       - --gpu-memory-utilization
@@ -51,6 +56,7 @@ hardware_overrides:
       - '{"cudagraph_mode": "PIECEWISE"}'
     extra_env: {}
 notes: >-
-  Portable BF16 serving recipe across Zhenwu M890 (TP2 fast_sanity baseline,
-  plus 1-card TP1 post-merge probe variant) and Zhenwu 810E (TP1,
+  Portable BF16 serving recipe across Zhenwu M890 (TP2 fast_sanity baseline
+  with 40K context, plus a 1-card TP1 post-merge probe variant with 16K context)
+  and Zhenwu 810E (TP1, 16K context,
   max_num_seqs=512, PIECEWISE CUDA graph via hardware_overrides.zhenwu_810e).

@@ -46,7 +46,9 @@ features:
 variants:
   default:
     precision: fp8
-    extra_args: []
+    extra_args:
+      - --max-model-len
+      - "40960"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
@@ -54,5 +56,5 @@ hardware_overrides:
     extra_env: {}
 notes: >-
   Default serving configuration aligns with the single-node 8-card Zhenwu M890
-  FP8 baseline (TP8, 16K context window, and Step-5 tool-call/reasoning
+  FP8 baseline (TP8, 40K context window, and Step-5 tool-call/reasoning
   parsers). Prefix caching is controlled by the test policy.

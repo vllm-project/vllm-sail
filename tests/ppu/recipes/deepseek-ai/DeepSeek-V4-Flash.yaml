@@ -59,7 +59,9 @@ variants:
     hf_model_id: T-HEAD/DeepSeek-V4-Flash-0731-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
     golden_model_key: deepseek_v4_mxfp4
     served_name: deepseek-v4-mxfp4
-    extra_args: []
+    extra_args:
+      - --max-model-len
+      - "40960"
     extra_env: {}
   w8a8_int8:
     precision: w8a8_int8

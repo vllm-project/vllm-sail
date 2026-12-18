@@ -37,7 +37,9 @@ model:
 variants:
   default:
     precision: mxfp4
-    extra_args: []
+    extra_args:
+      - --max-model-len
+      - "40960"
     extra_env: {}
 hardware_overrides:
   zhenwu_m890:
