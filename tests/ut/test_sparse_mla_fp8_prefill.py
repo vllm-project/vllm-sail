@@ -11,7 +11,8 @@ from __future__ import annotations
 import ast
 import importlib.util
 from pathlib import Path
-from types import MethodType, SimpleNamespace as NS
+from types import MethodType
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -173,9 +174,7 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
             kv.reshape(-1, kv.shape[-1]),
             None,
         ),
-        current_workspace_manager=lambda: NS(
-            get_simultaneous=lambda *specs: workspace
-        ),
+        current_workspace_manager=lambda: NS(get_simultaneous=lambda *specs: workspace),
         current_stream=lambda: NS(wait_event=lambda event: None),
         round_up=lambda value, multiple: (
             (value + multiple - 1) // multiple * multiple
@@ -596,8 +595,7 @@ def test_shardq_prefill_hands_the_kernel_the_workspace_and_skips_the_copy(
     assert call["out"].data_ptr() == run.attn_out.data_ptr()
     assert tuple(run.attn_out.shape) == (TOKENS, HEADS, 512)
     assert any(
-        "writes straight into the output workspace" in m
-        for m in fp8_prefill.messages
+        "writes straight into the output workspace" in m for m in fp8_prefill.messages
     )
 
 
