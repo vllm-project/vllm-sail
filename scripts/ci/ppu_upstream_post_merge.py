@@ -8461,6 +8461,9 @@ def install_cpu_fast_check_deps(
         or base_env.get("PIP_INDEX_URL", "").strip()
     )
 
+    err_stage = "plugin_registration"
+    err_sig = "none"
+    err_is_public = False
     try:
         sail_dev_req = sail_root / "requirements" / "dev.txt"
         if sail_dev_req.is_file():
@@ -8491,6 +8494,9 @@ def install_cpu_fast_check_deps(
                 )
                 return 2
 
+        err_stage = "wheel_build"
+        err_sig = "VLLM_TARGET_DEVICE=empty"
+        err_is_public = True
         vllm_reqs_dir = vllm_src / "requirements"
         vllm_common_req = vllm_reqs_dir / "common.txt"
         if vllm_common_req.is_file():
@@ -8577,16 +8583,16 @@ def install_cpu_fast_check_deps(
     ) as exc:
         err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
             f"{type(exc).__name__}: {exc}",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
+            stage=err_stage,
+            target_signature=err_sig,
         )
         try:
             _write_probe_result(
                 output_json,
                 status="infra_error",
-                stage="wheel_build",
-                target_signature="VLLM_TARGET_DEVICE=empty",
-                is_public_plugin_interface=True,
+                stage=err_stage,
+                target_signature=err_sig,
+                is_public_plugin_interface=err_is_public,
                 error_summary=err_sum,
                 traceback_excerpt=tb_excerpt,
             )
@@ -8623,6 +8629,9 @@ def run_cpu_bisect_probe(
     with tempfile.TemporaryDirectory(prefix="cpu-bisect-wt-") as td:
         wt_dir = Path(td) / "vllm"
         wt_added = False
+        err_stage = "wheel_build"
+        err_sig = "VLLM_TARGET_DEVICE=empty"
+        err_is_public = True
         try:
             add_proc = subprocess.run(
                 [
@@ -8784,6 +8793,9 @@ def run_cpu_bisect_probe(
                 )
                 return 2 if is_infra else 1
 
+            err_stage = "plugin_registration"
+            err_sig = "none"
+            err_is_public = False
             if sail_wheels_dir is not None:
                 sail_whls = (
                     sorted(sail_wheels_dir.glob("*.whl"))
@@ -8855,16 +8867,16 @@ def run_cpu_bisect_probe(
         except (subprocess.TimeoutExpired, OSError) as exc:
             err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
                 f"{type(exc).__name__}: {exc}",
-                stage="wheel_build",
-                target_signature="VLLM_TARGET_DEVICE=empty",
+                stage=err_stage,
+                target_signature=err_sig,
             )
             try:
                 _write_probe_result(
                     output_json,
                     status="infra_error",
-                    stage="wheel_build",
-                    target_signature="VLLM_TARGET_DEVICE=empty",
-                    is_public_plugin_interface=True,
+                    stage=err_stage,
+                    target_signature=err_sig,
+                    is_public_plugin_interface=err_is_public,
                     error_summary=err_sum,
                     traceback_excerpt=tb_excerpt,
                 )
