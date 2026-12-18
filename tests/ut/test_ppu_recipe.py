@@ -180,9 +180,6 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--distributed-timeout-seconds", type=int)
     parser.add_argument("--cpu-distributed-timeout-seconds", type=int)
     parser.add_argument("--enable-auto-tool-choice", action="store_true")
-    parser.add_argument(
-        "--enable-chunked-prefill", action=argparse.BooleanOptionalAction
-    )
     parser.add_argument("--tool-call-parser")
     parser.add_argument("--tokenizer-mode")
     parser.add_argument("--reasoning-parser")
@@ -192,6 +189,10 @@ def _sample_vllm_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kernel-config", type=json.loads)
     parser.add_argument("--compilation-config")
     parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction)
+    parser.add_argument(
+        "--enable-chunked-prefill", action=argparse.BooleanOptionalAction
+    )
+    parser.add_argument("--disable-hybrid-kv-cache-manager", action="store_true")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--enable-prefix-caching", action="store_true")
     parser.add_argument("--no-enable-prefix-caching", action="store_true")
@@ -239,7 +240,9 @@ def _write_recipe_repo(root, monkeypatch, *, full_catalog=False, decode_policy=F
 def _make_serving_recipe(base, preset, *args, env=None, **preset_fields):
     """Change one preset without leaking mutations between control cases."""
     doc = copy.deepcopy(base)
-    slot = doc["presets"][preset]
+    # Detach YAML aliases shared with other presets before mutating args or env.
+    slot = copy.deepcopy(base["presets"][preset])
+    doc["presets"][preset] = slot
     slot.update(preset_fields)
     slot.setdefault("args", []).extend(args)
     if env:
@@ -310,6 +313,8 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
             RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml",
             RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml",
             RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml",
+            RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.yaml",
+            RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml",
         ],
         vllm_parser_mode="required",
         parser=_sample_vllm_parser(),
@@ -632,6 +637,92 @@ def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
 
 
 @pytest.mark.parametrize(
+    "model,variant,tp,dp,local_dp,seqs",
+    [
+        ("Flash", "default", 4, 8, 8, 128),
+        ("Flash", "w8a8_int8", 8, 16, 16, 128),
+        ("Pro", "default", 8, 32, 8, 128),
+        ("Pro", "w8a8_int8", 16, 64, 16, 64),
+    ],
+)
+def test_deepseek_v4_serving_layouts(model, variant, tp, dp, local_dp, seqs):
+    recipe = RECIPES_DIR / "deepseek-ai" / f"DeepSeek-V4-{model}.yaml"
+    pro = model == "Pro"
+    int8 = variant == "w8a8_int8"
+    decode = "decode_ep" if pro else "decode"
+    for preset in ("prefill", decode, "pd_prefill", "pd_decode"):
+        result = ppu_recipe.resolve_recipe(
+            recipe, variant=variant, preset=preset, base_env={}
+        )
+        flags = _flag_values(result["flags"])
+        env = result["server_env"]
+        pd = preset.startswith("pd_")
+        prefill = preset.endswith("prefill")
+        assert "--no-enable-prefix-caching" not in flags
+        assert "--no-enable-flashinfer-autotune" not in flags
+        assert flags["--kv-cache-dtype"] == "fp8"
+        assert flags["--block-size"] == "256"
+        assert "--enable-auto-tool-choice" in flags
+        for key in ("--tokenizer-mode", "--tool-call-parser", "--reasoning-parser"):
+            assert flags[key] == "deepseek_v4"
+        if preset == "prefill":
+            assert "--speculative-config" not in flags
+            assert flags.get("--seed") == (None if pro else "0")
+        else:
+            assert json.loads(flags["--speculative-config"]) == {
+                "method": "dspark",
+                "num_speculative_tokens": 5,
+                "draft_sample_method": "probabilistic",
+            }
+
+        if prefill:
+            assert flags["--tensor-parallel-size"] == str(8 if pd and not pro else tp)
+            assert "--enable-expert-parallel" not in flags
+            if pro and int8:
+                assert result["ppu_count"] == 32
+                assert flags.get("--pipeline-parallel-size") == (None if pd else "2")
+                assert flags.get("--data-parallel-size") == ("2" if pd else None)
+                assert flags["--gpu-memory-utilization"] == ("0.85" if pd else "0.9")
+            if pd and not pro:
+                assert "--enable-chunked-prefill" in flags
+                assert flags["--max-num-seqs"] == "32"
+        else:
+            assert result["ppu_count"] == dp
+            assert flags["--data-parallel-size"] == str(dp)
+            assert "--enable-expert-parallel" in flags
+            assert flags["--all2all-backend"] == "deepep_low_latency"
+            assert flags["--max-num-seqs"] == str(seqs)
+            assert flags["--max-num-batched-tokens"] == str(seqs * 8)
+            assert flags.get("--max-model-len") == (
+                ("102400" if pro else None) if pd else "auto"
+            )
+            if pro:
+                assert flags["--nnodes"] == "4"
+                assert flags["--data-parallel-size-local"] == str(local_dp)
+                assert flags["--api-server-count"] == str(local_dp)
+                assert flags["--data-parallel-rpc-port"] == "13345"
+                assert env["VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL"] == (
+                    "0" if int8 else "1"
+                )
+                assert env.get("DEEPEP_NUM_MAX_ICN_PEERS") == (None if int8 else "32")
+
+        if pd:
+            role = "prefill" if prefill else "decode"
+            assert result["topology"]["role"] == env["VLLM_DISAGGREGATION_MODE"] == role
+            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
+            assert env["VLLM_HOST_IP"] == "{kv_ip}"
+            assert env.get("VLLM_MOONCAKE_BOOTSTRAP_PORT") == (
+                "{kv_port}" if prefill else None
+            )
+            transfer = json.loads(flags["--kv-transfer-config"])
+            assert transfer["kv_connector"] == "MooncakeConnector"
+            assert transfer["kv_role"] == ("kv_producer" if prefill else "kv_consumer")
+        else:
+            assert "--kv-transfer-config" not in flags
+            assert "VLLM_DISAGGREGATION_MODE" not in env
+
+
+@pytest.mark.parametrize(
     "slug,recipe_rel,hf_model_id,expected_env",
     [
         (
@@ -811,15 +902,10 @@ def test_step5_quantized_presets_match_best_practice(variant, preset) -> None:
 
 def test_minimax_flash_megamoe_recipe() -> None:
     recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml"
-    prefill = _flag_values(ppu_recipe.resolve_recipe(recipe, preset="prefill")["flags"])
-    assert prefill["--tensor-parallel-size"] == "8"
-    assert "--enable-expert-parallel" in prefill
-    assert prefill["--moe-backend"] == "deep_gemm_mega_moe"
-
-    decode = _flag_values(ppu_recipe.resolve_recipe(recipe, preset="decode")["flags"])
-    assert "--moe-backend" not in decode
-    assert "--enable-expert-parallel" in decode
-    assert decode["--all2all-backend"] == "deepep_low_latency"
+    baseline = _flag_values(ppu_recipe.resolve_recipe(recipe)["flags"])
+    assert baseline["--tensor-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in baseline
+    assert baseline["--moe-backend"] == "deep_gemm_mega_moe"
 
     int8 = ppu_recipe.resolve_recipe(recipe, variant="w8a8_int8", preset="prefill")
     assert "--enable-expert-parallel" not in int8["flags"]
@@ -827,89 +913,99 @@ def test_minimax_flash_megamoe_recipe() -> None:
 
 
 @pytest.mark.parametrize(
-    "model,variant,tp,dp,local_dp,seqs",
+    ("model", "variant"),
     [
-        ("Flash", "default", 4, 8, 8, 128),
-        ("Flash", "w8a8_int8", 8, 16, 16, 128),
-        ("Pro", "default", 8, 32, 8, 128),
-        ("Pro", "w8a8_int8", 16, 64, 16, 64),
+        ("MiniMax-M3", "default"),
+        ("MiniMax-M3", "mxfp4_fp8"),
+        ("MiniMax-M3", "w8a8_int8"),
+        ("MiniMax-M3.1-Flash", "default"),
+        ("MiniMax-M3.1-Flash", "w8a8_int8"),
     ],
 )
-def test_deepseek_v4_serving_layouts(model, variant, tp, dp, local_dp, seqs):
-    recipe = RECIPES_DIR / "deepseek-ai" / f"DeepSeek-V4-{model}.yaml"
-    pro = model == "Pro"
+def test_minimax_quantized_serving_presets(model, variant) -> None:
+    recipe = RECIPES_DIR / "MiniMaxAI" / f"{model}.yaml"
+    flash = model == "MiniMax-M3.1-Flash"
     int8 = variant == "w8a8_int8"
-    decode = "decode_ep" if pro else "decode"
-    for preset in ("prefill", decode, "pd_prefill", "pd_decode"):
-        result = ppu_recipe.resolve_recipe(
-            recipe, variant=variant, preset=preset, base_env={}
-        )
-        flags = _flag_values(result["flags"])
-        env = result["server_env"]
-        pd = preset.startswith("pd_")
-        prefill = preset.endswith("prefill")
-        assert "--no-enable-prefix-caching" not in flags
-        assert "--no-enable-flashinfer-autotune" not in flags
-        assert flags["--kv-cache-dtype"] == "fp8"
-        assert flags["--block-size"] == "256"
-        assert "--enable-auto-tool-choice" in flags
-        for key in ("--tokenizer-mode", "--tool-call-parser", "--reasoning-parser"):
-            assert flags[key] == "deepseek_v4"
-        if preset == "prefill":
-            assert "--speculative-config" not in flags
-            assert flags.get("--seed") == (None if pro else "0")
-        else:
-            assert json.loads(flags["--speculative-config"]) == {
-                "method": "dspark",
-                "num_speculative_tokens": 5,
-                "draft_sample_method": "probabilistic",
-            }
 
-        if prefill:
-            assert flags["--tensor-parallel-size"] == str(8 if pd and not pro else tp)
-            assert "--enable-expert-parallel" not in flags
-            if pro and int8:
-                assert result["ppu_count"] == 32
-                assert flags.get("--pipeline-parallel-size") == (None if pd else "2")
-                assert flags.get("--data-parallel-size") == ("2" if pd else None)
-                assert flags["--gpu-memory-utilization"] == ("0.85" if pd else "0.9")
-            if pd and not pro:
-                assert "--enable-chunked-prefill" in flags
-                assert flags["--max-num-seqs"] == "32"
+    def resolve(preset):
+        return ppu_recipe.resolve_recipe(recipe, variant=variant, preset=preset)
+
+    prefill_config = resolve("tp8" if int8 else "prefill")
+    prefill = _flag_values(prefill_config["flags"])
+    assert prefill["--distributed-timeout-seconds"] == "3600"
+    assert prefill["--cpu-distributed-timeout-seconds"] == "3600"
+    assert prefill["--tensor-parallel-size"] == "8"
+    if flash and not int8:
+        assert "--enable-expert-parallel" in prefill
+        assert prefill["--moe-backend"] == "deep_gemm_mega_moe"
+        assert prefill_config["server_env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "3600"
+        assert prefill_config["server_env"]["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+    else:
+        assert "--enable-expert-parallel" not in prefill
+        assert "--moe-backend" not in prefill
+    assert "--speculative-config" not in prefill
+    if flash:
+        assert prefill["--max-model-len"] == "auto"
+        assert prefill["--max-num-batched-tokens"] == "32768"
+    if int8:
+        assert prefill["--gpu-memory-utilization"] == "0.9"
+
+    for preset in ("decode", "pd_prefill", "pd_decode"):
+        resolved = resolve(preset)
+        flags = _flag_values(resolved["flags"])
+        env = resolved["server_env"]
+        assert flags["--distributed-timeout-seconds"] == "3600"
+        assert flags["--cpu-distributed-timeout-seconds"] == "3600"
+        assert flags["--max-model-len"] == "auto"
+        assert "--moe-backend" not in flags
+        if flash and variant == "default" and preset in ("decode", "pd_decode"):
+            assert flags["--max-num-seqs"] == "256"
+            assert flags["--max-num-batched-tokens"] == "2048"
         else:
-            assert result["ppu_count"] == dp
+            assert "--max-num-seqs" not in flags
+            assert "--max-num-batched-tokens" not in flags
+        spec = json.loads(flags["--speculative-config"])
+        assert spec["attention_backend"] == "FLASH_ATTN"
+        if flash:
+            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "60000"
+            assert env["VLLM_PROCESS_GROUP_TIMEOUT_M"] == "60"
+            assert spec["method"] == "dspark"
+            assert spec["num_speculative_tokens"] == 7
+            dtype = "bfloat16" if int8 else "fp8"
+            assert spec["kv_cache_dtype"] == flags["--kv-cache-dtype"] == dtype
+            assert flags["--gpu-memory-utilization"] == ("0.95" if int8 else "0.9")
+        else:
+            assert spec["method"] == "eagle3"
+            assert spec["num_speculative_tokens"] == 3
+            assert spec["model"] == "Inferact/MiniMax-M3-EAGLE3"
+            if int8:
+                assert "--kv-cache-dtype" not in flags
+
+        if flash or preset == "decode":
+            dp = 16 if int8 and not flash else 8
+            assert resolved["ppu_count"] == dp
             assert flags["--data-parallel-size"] == str(dp)
+            assert "--tensor-parallel-size" not in flags
             assert "--enable-expert-parallel" in flags
             assert flags["--all2all-backend"] == "deepep_low_latency"
-            assert flags["--max-num-seqs"] == str(seqs)
-            assert flags["--max-num-batched-tokens"] == str(seqs * 8)
-            assert flags.get("--max-model-len") == (
-                ("102400" if pro else None) if pd else "auto"
-            )
-            if pro:
-                assert flags["--nnodes"] == "4"
-                assert flags["--data-parallel-size-local"] == str(local_dp)
-                assert flags["--api-server-count"] == str(local_dp)
-                assert flags["--data-parallel-rpc-port"] == "13345"
-                assert env["VLLM_DEEPEP_LOW_LATENCY_USE_MNNVL"] == (
-                    "0" if int8 else "1"
-                )
-                assert env.get("DEEPEP_NUM_MAX_ICN_PEERS") == (None if int8 else "32")
-
-        if pd:
-            role = "prefill" if prefill else "decode"
-            assert result["topology"]["role"] == env["VLLM_DISAGGREGATION_MODE"] == role
-            assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
-            assert env["VLLM_HOST_IP"] == "{kv_ip}"
-            assert env.get("VLLM_MOONCAKE_BOOTSTRAP_PORT") == (
-                "{kv_port}" if prefill else None
-            )
-            transfer = json.loads(flags["--kv-transfer-config"])
-            assert transfer["kv_connector"] == "MooncakeConnector"
-            assert transfer["kv_role"] == ("kv_producer" if prefill else "kv_consumer")
         else:
+            assert flags["--tensor-parallel-size"] == "8"
+            if int8 or preset == "pd_decode":
+                assert flags["--data-parallel-size"] == "1"
+                assert "--enable-expert-parallel" in flags
+            else:
+                assert "--enable-chunked-prefill" in flags
+
+        if preset == "decode":
             assert "--kv-transfer-config" not in flags
-            assert "VLLM_DISAGGREGATION_MODE" not in env
+            continue
+        role = preset.removeprefix("pd_")
+        assert env["VLLM_DISAGGREGATION_MODE"] == role
+        assert ("MC_TE_FILTERS" in env) == (not int8)
+        assert ("--disable-hybrid-kv-cache-manager" in flags) == flash
+        kv = json.loads(flags["--kv-transfer-config"])
+        assert kv["kv_connector"] == "MooncakeConnector"
+        assert kv["kv_role"] == ("kv_producer" if role == "prefill" else "kv_consumer")
 
 
 def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
