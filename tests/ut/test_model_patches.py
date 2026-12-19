@@ -305,6 +305,7 @@ _EXPECTED_TARGETS = {
     ),
     ("vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner._select_tail_tier"),
     "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner.__init__",
+    "vllm.models.kimi_k3.nvidia.low_latency_gemm._low_latency_table",
     "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward",
     "vllm.model_executor.models.llama4.Llama4MoE.custom_routing_function",
     "vllm.model_executor.models.qwen3_moe.Qwen3MoeSparseMoeBlock.__init__",
@@ -941,3 +942,21 @@ def test_replacements_accept_upstream_keywords(
     assert_accepts_upstream_keywords(
         local, local_name, upstream_source_root, upstream, upstream_name
     )
+
+
+@pytest.mark.parametrize("ppu", [True, False])
+def test_kimi_low_latency_table(ppu):
+    from types import SimpleNamespace
+
+    from tests.support.source import function
+
+    table = object()
+    select = function(
+        MODELS_PATCH_DIR / "kimi_k3.py",
+        "_low_latency_table",
+        dict(
+            current_platform=SimpleNamespace(is_ppu=lambda: ppu),
+            _upstream_low_latency_table=lambda: table,
+        ),
+    )
+    assert select() is (None if ppu else table)
