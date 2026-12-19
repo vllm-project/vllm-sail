@@ -13,14 +13,12 @@ The matrix asserted here is the user-confirmed **hardware capability support**:
 backend              ZW-810E ``(8, 0)``          ZW-890P ``(8, 9)``
 ===================  ==========================  =======================================
 DeepGEMM             bf16, w8a8-int8             bf16, w8a8-int8, w8a8-fp8, mxfp4
-ACEXT                bf16, w8a8-int8, w4a8-int8  unavailable
 ===================  ==========================  =======================================
 
 Hardware capability support is deliberately kept distinct from *default
 auto-selection* (e.g. BF16 dense DeepGEMM auto-enable is gated by
-``VLLM_SAIL_DENSE_BF16_DEEPGEMM`` on PPU 1.5, and the 810E default dense
-backend is ACEXT). Those two layers are covered by ``test_backend_selection``
-and ``test_acext_deepgemm_gating``.
+``VLLM_SAIL_DENSE_BF16_DEEPGEMM``). See ``test_backend_selection`` and
+``test_deepgemm_gating``.
 """
 
 from __future__ import annotations
@@ -42,11 +40,6 @@ ROOT = Path(__file__).resolve().parents[2]
 DEEPGEMM_SUPPORT: dict[str, frozenset[str]] = {
     "810e": frozenset({"bf16", "w8a8-int8"}),
     "890p": frozenset({"bf16", "w8a8-int8", "w8a8-fp8", "mxfp4"}),
-}
-ACEXT_SUPPORT: dict[str, frozenset[str]] = {
-    "810e": frozenset({"bf16", "w8a8-int8", "w4a8-int8"}),
-    # ACEXT is not available on ZW-890P: its capability gate is ``(8, 0)`` only.
-    "890p": frozenset(),
 }
 CHIPS = sorted(CHIP_PROFILES)
 
@@ -156,17 +149,6 @@ def _deepgemm_support(chip: str) -> frozenset[str]:
     return frozenset(support)
 
 
-def _acext_capability_gate(chip: str) -> bool:
-    """ACEXT is gated to ``(8, 0)`` only; verified structurally below."""
-    return CHIP_PROFILES[chip].capability == DeviceCapability(8, 0)
-
-
-def _acext_support(chip: str, *, importable: bool = True) -> frozenset[str]:
-    if not (_acext_capability_gate(chip) and importable):
-        return frozenset()
-    return frozenset({"bf16", "w8a8-int8", "w4a8-int8"})
-
-
 # ---------------------------------------------------------------------------
 # Static chip-profile matrix (name / capability / boolean feature bits).
 # ---------------------------------------------------------------------------
@@ -174,10 +156,10 @@ def test_chip_profile_static_matrix() -> None:
     assert set(CHIP_PROFILES) == {"810e", "890p"}
     e = CHIP_PROFILES["810e"]
     assert (e.name, e.capability) == ("PPU-ZW810E", DeviceCapability(8, 0))
-    assert (e.fp8, e.acext, e.bf16_dense_deepgemm) == (False, True, False)
+    assert (e.fp8, e.bf16_dense_deepgemm) == (False, False)
     p = CHIP_PROFILES["890p"]
     assert (p.name, p.capability) == ("PPU-ZW890P", DeviceCapability(8, 9))
-    assert (p.fp8, p.acext, p.bf16_dense_deepgemm) == (True, False, True)
+    assert (p.fp8, p.bf16_dense_deepgemm) == (True, True)
 
 
 def test_device_probe_matches_profile(fake_ppu_platform: FakePPUPlatform) -> None:
@@ -242,54 +224,3 @@ def test_fp8_deepgemm_kernel_excludes_810e(chip: str) -> None:
 def test_deepgemm_hardware_support_matrix(chip: str) -> None:
     """Derived DeepGEMM support must equal the authoritative matrix exactly."""
     assert _deepgemm_support(chip) == DEEPGEMM_SUPPORT[chip]
-
-
-def test_acext_capability_gate_is_810e_only() -> None:
-    """Structurally verify the module-level ACEXT availability gate.
-
-    ``acext.py`` computes ``_ACEXT_AVAILABLE`` only when
-    ``is_ppu() and is_device_capability((8, 0))`` and the import succeeds, so
-    ACEXT can never light up on ZW-890P regardless of importability.
-    """
-    tree = ast.parse(
-        (
-            ROOT / "vllm_sail/model_executor/layers/fused_moe/experts/acext.py"
-        ).read_text()
-    )
-    gate = next(
-        (node for node in tree.body if isinstance(node, ast.If)),
-        None,
-    )
-    assert gate is not None, "acext.py lost its module-level availability gate"
-    assert ast.unparse(gate.test) == (
-        "current_platform.is_ppu() and current_platform.is_device_capability((8, 0))"
-    )
-    # The True assignment lives behind a `from acext import ...` inside the gate.
-    assigned = [
-        target.id
-        for stmt in gate.body
-        if isinstance(stmt, ast.Try)
-        for inner in stmt.body
-        if isinstance(inner, ast.Assign)
-        for target in inner.targets
-        if isinstance(target, ast.Name)
-    ]
-    assert "_ACEXT_AVAILABLE" in assigned
-
-
-@pytest.mark.parametrize("chip", CHIPS)
-def test_acext_hardware_support_matrix(chip: str) -> None:
-    """Derived ACEXT support must equal the authoritative matrix exactly."""
-    assert _acext_support(chip) == ACEXT_SUPPORT[chip]
-    # Even a hypothetically importable acext stays unavailable on ZW-890P:
-    # the capability gate, not importability, is decisive.
-    assert _acext_support(chip, importable=True) == ACEXT_SUPPORT[chip]
-
-
-def test_matrices_are_disjoint_on_acext_and_fp8() -> None:
-    """Cross-check the two exclusivity claims the user called out."""
-    # ACEXT exists only where fp8 DeepGEMM does not, and vice versa.
-    assert "w8a8-fp8" not in DEEPGEMM_SUPPORT["810e"]
-    assert ACEXT_SUPPORT["890p"] == frozenset()
-    assert DEEPGEMM_SUPPORT["810e"].isdisjoint({"w8a8-fp8", "mxfp4"})
-    assert ACEXT_SUPPORT["810e"] == frozenset({"bf16", "w8a8-int8", "w4a8-int8"})

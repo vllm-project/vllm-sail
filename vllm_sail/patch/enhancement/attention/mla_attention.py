@@ -5,7 +5,7 @@
 
 The copied forward body preserves SAIL's profile-run allocation workaround.
 vLLM 0.30 centralizes projection input casting in a helper; patching that helper
-keeps floating activations for ACEXT across all prefill paths.
+keeps floating activations for the INT8 linear kernel across all prefill paths.
 """
 
 from __future__ import annotations
@@ -360,7 +360,7 @@ _upstream_kv_b_proj_input_dtype = _mla_attention._get_kv_b_proj_input_dtype
 @patch(
     _MODULE,
     "_get_kv_b_proj_input_dtype",
-    reason="SAIL ACEXT quantizes floating activations internally for INT8 kv_b_proj weights.",
+    reason="The SAIL INT8 linear kernel quantizes floating activations internally for INT8 kv_b_proj weights.",
     remove_when="The upstream input-dtype helper recognizes SAIL INT8 linear kernels.",
 )
 def _get_kv_b_proj_input_dtype(kv_b_proj, use_fp8_prefill):

@@ -5,7 +5,7 @@ Covers the patch modules that wire the compute core into stock vLLM:
 
 * ``deep_gemm_redirect``  — fp8_utils / fp8 / input_quant_fp8 helper rebinding
 * ``kernel_warmup``       — PPU DeepGEMM warmup appended to kernel_warmup
-* ``quant_keys``          — int8 QuantKey constants for the Acext path
+* ``quant_keys``          — int8 QuantKey constants for the DeepGEMM path
 * ``tuned_config_lookup`` — block-quant configs found in the plugin directory
 * ``int8_quant``          — Triton int8 quant with rounding + forced-Triton knobs
 
@@ -167,8 +167,8 @@ def test_ppu_deep_gemm_warmup_gate(monkeypatch: pytest.MonkeyPatch, installed) -
     monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "deepgemm")
     assert kw_patch._ppu_deep_gemm_warmup_enabled() is True
 
-    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "acext")
-    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "acext")
+    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "triton")
+    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "triton")
     assert kw_patch._ppu_deep_gemm_warmup_enabled() is False
 
     # Either selector allowing DeepGEMM is enough.

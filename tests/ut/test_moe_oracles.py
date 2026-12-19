@@ -251,8 +251,6 @@ def test_real_public_moe_selectors_preserve_ppu_format_boundary(
     backend = function(path, enum_name, {"Enum": Enum})
     for name in ("PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM"):
         extend_enum(backend, name, name)
-    if module in ("int8", "unquantized"):
-        extend_enum(backend, "ACEXT", "ACEXT")
     config = boundary.config(format_name, "ppu_deep_gemm" if explicit else "auto")
     candidates = [backend.PPU_DEEPGEMM, backend.BATCHED_PPU_DEEPGEMM]
     if module == "fp8":
@@ -444,7 +442,7 @@ def _real_unquantized_lora_selector(modules, boundary, accelerated):
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("format_name", ["BatchedExperts", "PaddedStandard"])
-@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm", "ppu_acext"])
+@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm"])
 def test_real_unquantized_lora_rejects_nonstandard_before_ppu_probe(
     modules, moe_source_boundary, format_name, backend_name
 ):
@@ -467,7 +465,7 @@ def test_real_unquantized_lora_rejects_nonstandard_before_ppu_probe(
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("accelerated", [False, True])
-@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm", "ppu_acext"])
+@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm"])
 def test_real_unquantized_lora_standard_preserves_upstream_expert_choice(
     modules, moe_source_boundary, accelerated, backend_name
 ):
@@ -1281,7 +1279,6 @@ def _set_platform(monkeypatch: pytest.MonkeyPatch, oracles, *, ppu: bool) -> Non
             {
                 "PPU_DEEPGEMM": "PPU_DEEPGEMM",
                 "BATCHED_PPU_DEEPGEMM": "BATCHED_PPU_DEEPGEMM",
-                "ACEXT": "ACEXT",
             },
         ),
         (
@@ -1296,7 +1293,6 @@ def _set_platform(monkeypatch: pytest.MonkeyPatch, oracles, *, ppu: bool) -> Non
             {
                 "PPU_DEEPGEMM": "PPU_DEEPGEMM",
                 "BATCHED_PPU_DEEPGEMM": "BATCHED_PPU_DEEPGEMM",
-                "ACEXT": "ACEXT",
             },
         ),
         (
@@ -1427,21 +1423,6 @@ def test_backend_to_kernel_cls_returns_ppu_expert(
     ]
 
 
-@pytest.mark.parametrize("oracle_name", ["unquantized", "int8"])
-@pytest.mark.requires_runtime
-def test_backend_to_kernel_cls_returns_acext_expert(oracles, oracle_name) -> None:
-    from vllm_sail.model_executor.layers.fused_moe.experts.acext import AcextExperts
-
-    plugin = getattr(oracles, oracle_name)
-    assert plugin.backend_to_kernel_cls(
-        plugin.__dict__[
-            "UnquantizedMoeBackend"
-            if oracle_name == "unquantized"
-            else "Int8MoeBackend"
-        ].ACEXT
-    ) == [AcextExperts]
-
-
 @pytest.mark.requires_runtime
 def test_map_functions_add_ppu_names_and_delegate_upstream_names(oracles) -> None:
     unquantized, fp8, int8, mxfp4 = (
@@ -1453,11 +1434,8 @@ def test_map_functions_add_ppu_names_and_delegate_upstream_names(oracles) -> Non
     assert unquantized.map_unquantized_backend("ppu_deep_gemm") is (
         unquantized.UnquantizedMoeBackend.PPU_DEEPGEMM
     )
-    assert unquantized.map_unquantized_backend("ppu_acext") is (
-        unquantized.UnquantizedMoeBackend.ACEXT
-    )
     assert fp8.oracle.map_fp8_backend("ppu_deep_gemm") is fp8.Fp8MoeBackend.PPU_DEEPGEMM
-    assert int8.map_int8_backend("ppu_acext") is int8.Int8MoeBackend.ACEXT
+    assert int8.map_int8_backend("ppu_deep_gemm") is int8.Int8MoeBackend.PPU_DEEPGEMM
     assert mxfp4.map_mxfp4_backend("ppu_deep_gemm") == [
         mxfp4.Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4,
         mxfp4.Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4,
@@ -1477,13 +1455,11 @@ def test_priority_lists_include_ppu_members(
     monkeypatch: pytest.MonkeyPatch, oracles
 ) -> None:
     _set_platform(monkeypatch, oracles, ppu=True)
+    monkeypatch.delenv("VLLM_SAIL_MOE_BACKEND", raising=False)
     monkeypatch.delenv("VLLM_PPU_MOE_BACKEND", raising=False)
     deep_gemm = importlib.import_module("vllm_sail.utils.deep_gemm")
-    acext = importlib.import_module(
-        "vllm_sail.model_executor.layers.fused_moe.experts.acext"
-    )
     monkeypatch.setattr(deep_gemm, "is_deep_gemm_supported", lambda: True)
-    monkeypatch.setattr(acext, "is_acext_supported", lambda: True)
+    monkeypatch.setattr(deep_gemm, "is_ppu_17", lambda: False)
     config = _config(oracles)
 
     assert oracles.unquantized.UnquantizedMoeBackend.PPU_DEEPGEMM in (
@@ -1492,7 +1468,7 @@ def test_priority_lists_include_ppu_members(
     assert oracles.fp8.Fp8MoeBackend.PPU_DEEPGEMM in (
         oracles.fp8._get_priority_backends(config, None, None)
     )
-    assert oracles.int8.Int8MoeBackend.ACEXT in (
+    assert oracles.int8.Int8MoeBackend.PPU_DEEPGEMM in (
         oracles.int8._get_priority_backends(config)
     )
     assert oracles.mxfp4.Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4 in (
@@ -1636,7 +1612,7 @@ def test_select_unquantized_delegates_for_non_ppu_backends(
 @pytest.mark.parametrize(
     "format_name", ["Standard", "BatchedExperts", "PaddedStandard"]
 )
-@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm", "ppu_acext"])
+@pytest.mark.parametrize("backend_name", ["auto", "ppu_deep_gemm"])
 def test_installed_unquantized_lora_preserves_real_selector_layout_guard(
     monkeypatch, oracles, format_name, backend_name
 ):
@@ -1733,12 +1709,12 @@ def test_select_fp8_env_deepgemm_selects_ppu_only_on_ppu(
 
 @pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
 @pytest.mark.requires_runtime
-def test_select_fp8_env_acext_delegates_upstream(
+def test_select_fp8_env_triton_delegates_upstream(
     monkeypatch: pytest.MonkeyPatch, oracles, prefix: str
 ) -> None:
     plugin = oracles.fp8
     monkeypatch.delenv("VLLM_SAIL_MOE_BACKEND", raising=False)
-    monkeypatch.setenv(f"{prefix}_MOE_BACKEND", "acext")
+    monkeypatch.setenv(f"{prefix}_MOE_BACKEND", "triton")
     _set_platform(monkeypatch, oracles, ppu=True)
     sentinel = object()
     monkeypatch.setattr(
@@ -1769,7 +1745,7 @@ def test_select_int8_batched_ppu_deep_gemm(
 
 @pytest.mark.parametrize(
     "backend_name",
-    ["PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM", "ACEXT"],
+    ["PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM"],
 )
 @pytest.mark.requires_runtime
 def test_convert_int8_ppu_weights_preserves_canonical_layout(
@@ -1839,21 +1815,11 @@ def test_convert_int8_upstream_backends_delegate_unchanged(
     }
 
 
-@pytest.mark.parametrize(
-    ("backend", "match"),
-    [
-        ("triton", "Triton MoE backend is disabled"),
-        ("ppu_acext", "ACEXT MoE backend is disabled"),
-    ],
-)
 @pytest.mark.requires_runtime
-def test_select_int8_batched_rejects_standard_only_backends(
-    monkeypatch: pytest.MonkeyPatch, oracles, backend, match
-) -> None:
-    plugin = oracles.int8
-    with pytest.raises(ValueError, match=match):
-        plugin.select_int8_moe_backend(
-            _select_config(oracles, backend=backend, batched=True)
+def test_select_int8_batched_rejects_triton(oracles) -> None:
+    with pytest.raises(ValueError, match="Triton MoE backend is disabled"):
+        oracles.int8.select_int8_moe_backend(
+            _select_config(oracles, backend="triton", batched=True)
         )
 
 
@@ -2028,50 +1994,6 @@ def moe_config_factory():
         )
 
     return _make
-
-
-@pytest.mark.requires_runtime
-def test_acext_experts_is_supported_config_matrix(
-    monkeypatch: pytest.MonkeyPatch, oracles, moe_config_factory
-) -> None:
-    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        kFp8StaticTensorSym,
-        kInt8DynamicTokenSym,
-        kInt8StaticChannelSym,
-    )
-
-    from vllm_sail.model_executor.layers.fused_moe.experts.acext import AcextExperts
-
-    _set_platform(monkeypatch, oracles, ppu=True)
-    standard = mk.FusedMoEActivationFormat.Standard
-    config = moe_config_factory()
-    check = AcextExperts.is_supported_config
-
-    assert check(AcextExperts, config, None, None, standard) == (True, None)
-    assert check(
-        AcextExperts,
-        config,
-        kInt8StaticChannelSym,
-        kInt8DynamicTokenSym,
-        standard,
-    ) == (True, None)
-
-    supported, reason = check(AcextExperts, config, kFp8StaticTensorSym, None, standard)
-    assert supported is False and "quantization scheme" in reason
-    supported, reason = check(
-        AcextExperts, config, None, None, mk.FusedMoEActivationFormat.BatchedExperts
-    )
-    assert supported is False and "activation format" in reason
-    supported, reason = check(
-        AcextExperts, moe_config_factory(MoEActivation.GELU), None, None, standard
-    )
-    assert supported is False and "activation" in reason
-
-    _set_platform(monkeypatch, oracles, ppu=False)
-    supported, reason = check(AcextExperts, config, None, None, standard)
-    assert supported is False and "current device" in reason
 
 
 @pytest.mark.parametrize(

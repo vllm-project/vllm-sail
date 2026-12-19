@@ -8,8 +8,8 @@ valid oracles for the kernels under test.  All references accumulate in
 ``float32`` and return ``float32`` unless documented otherwise; callers decide
 how the comparison is rounded.
 
-The five numeric test modules (``test_deepgemm_numeric``,
-``test_acext_moe_numeric``, ``test_pla_numeric``, ``test_flash_attn_numeric``
+The four numeric test modules (``test_deepgemm_numeric``,
+``test_pla_numeric``, ``test_flash_attn_numeric``
 and ``test_flash_mla_numeric``) import their tolerances from :data:`TOL` so
 that per-dtype and per-chip bands are declared exactly once.
 """
@@ -62,20 +62,7 @@ TOL: dict[str, tuple[float, float]] = {
 # paths that are physically chip-specific need an override: the 810E packed
 # E4M3FN MLA cache reorders the KV accumulation relative to the 890P path and
 # therefore needs roughly twice the bf16 band.
-#
-# ``("bf16", "cap80")`` covers the ACEXT fused MoE on ZW-810E.  Its expert
-# GEMMs accumulate the ``K`` reduction in bf16 rather than fp32, which leaves a
-# reproducible noise floor on top of the ordinary bf16 rounding band.  Measured
-# on a Zhenwu 810E development box over the six ``MOE_CASES`` of ``test_acext_moe_numeric.py`` the
-# worst deviation was 3.268x the shared ``TOL["bf16"]`` band, so 3.5 keeps ~7%
-# head-room over that measurement while still rejecting a structural error (a
-# wrong expert, a wrong reduction axis or a dropped routing weight moves the
-# output by tens of band-widths, not three).  The shared ``TOL["bf16"]`` band
-# is deliberately left untouched: it is keyed without a chip dimension and
-# widening it would silently relax every bf16 path on ZW-890P too, which
-# accumulates in fp32 and passes at factor 1.0.
 CHIP_TOLERANCE_FACTOR: dict[tuple[str, str], float] = {
-    ("bf16", "cap80"): 3.5,
     ("mla", "cap80"): 1.0,
     ("mla_fp8_cache", "cap80"): 2.0,
     ("mxfp4", "cap89"): 1.0,
@@ -193,7 +180,7 @@ def quant_per_channel_int8_3d(
     """Per-output-channel int8 weight quantisation for an ``[E, N, K]`` stack.
 
     ``dim`` selects the output-channel axis (``1`` for the ``[E, N, K]`` layout
-    the ACEXT fused MoE kernels take) and the reduction runs over ``K`` *only*,
+    the fused MoE kernels take) and the reduction runs over ``K`` *only*,
     so the expert axis survives and the returned scale is ``[E, N, 1]`` - one
     independent dequant scale per expert output channel, which is what
     ``int8_w8a8_moe_quant_config`` and the ``[E, N, 1]`` on-disk layout expect.
@@ -304,7 +291,7 @@ def pack_int4_along_last(x: torch.Tensor) -> torch.Tensor:
     """Pack ``int[..., L]`` values in ``[-8, 7]`` into ``int8[..., L // 2]``.
 
     Element ``2 * i`` lands in the low nibble and ``2 * i + 1`` in the high
-    nibble, matching the ACEXT w4a8 weight convention.
+    nibble.
     """
     values = x.to(torch.int32)
     if bool((values < -8).any()) or bool((values > 7).any()):
@@ -312,16 +299,6 @@ def pack_int4_along_last(x: torch.Tensor) -> torch.Tensor:
     low = values[..., 0::2] & 0x0F
     high = values[..., 1::2] & 0x0F
     return (low | (high << 4)).to(torch.int8)
-
-
-def unpack_int4_along_last(packed: torch.Tensor) -> torch.Tensor:
-    """Inverse of :func:`pack_int4_along_last`, returning signed ``int32``."""
-    raw = packed.to(torch.int32)
-    low = raw & 0x0F
-    high = (raw >> 4) & 0x0F
-    low = torch.where(low > 7, low - 16, low)
-    high = torch.where(high > 7, high - 16, high)
-    return torch.stack([low, high], dim=-1).reshape(*packed.shape[:-1], -1)
 
 
 # ---------------------------------------------------------------------------
@@ -426,40 +403,6 @@ def ref_moe(
                 down = down + w2_bias[expert].to(torch.float32)
             out[rows] += weights[rows] * down
     return out
-
-
-def ref_moe_from_packed_w4(
-    hidden: torch.Tensor,
-    w1_packed: torch.Tensor,
-    w2_packed: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-) -> torch.Tensor:
-    """Reference for the ACEXT w4a8 path (N-major, K-packed int4 weights).
-
-    ``w1_packed`` is the raw buffer declared by
-    ``W4AInt8MoEMethod.create_weights``: ``[E, 2I, H // 2]``, where the two
-    int4 weights sharing a byte are adjacent along the *input* (K) axis.
-    ``w2_packed`` is ``[E, H, I // 2]``.  Per-output-channel scales are
-    ``[E, N, 1]`` with ``N == 2 * I`` and ``N == H``.
-
-    ``process_weights_after_loading`` only relabels those buffers (``view`` to
-    ``[E, H, I]`` / ``[E, I, H // 2]``) and never moves data, so the golden is
-    built in the physical order the weight loader produced.
-    """
-    w1 = unpack_int4_along_last(w1_packed)  # [E, 2I, H]
-    w2 = unpack_int4_along_last(w2_packed)  # [E, H, I]
-    return ref_moe(
-        hidden,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-    )
 
 
 # ---------------------------------------------------------------------------

@@ -113,16 +113,13 @@ def kernel(monkeypatch, request):
 
 
 @pytest.mark.parametrize(
-    ("asymmetric", "deepgemm", "acext", "bias", "row_major", "backend"),
+    ("asymmetric", "deepgemm", "bias", "row_major", "backend"),
     [
-        (True, True, True, True, True, "azp"),
-        (False, True, True, False, True, "deepgemm"),
-        (False, True, True, True, True, "acext"),
-        (False, True, False, True, True, "triton"),
-        (False, False, True, True, True, "acext"),
-        (False, False, False, False, False, "triton"),
-        (False, False, False, True, True, "triton"),
-        (False, False, False, True, False, "triton"),
+        (True, False, True, False, "azp"),
+        (False, True, False, True, "deepgemm"),
+        (False, True, True, True, "deepgemm"),
+        (False, False, False, False, "triton"),
+        (False, False, True, False, "triton"),
     ],
 )
 @pytest.mark.parametrize("triton_quant", [False, True])
@@ -132,7 +129,6 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
     kernel,
     asymmetric,
     deepgemm,
-    acext,
     bias,
     row_major,
     backend,
@@ -142,7 +138,7 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
 ):
     instance, environment, triton_module = kernel
     if backend == "deepgemm" and dtype == "fp16":
-        backend = "acext" if acext else "triton"
+        backend = "triton"
     x = Mock(spec=["shape", "dtype", "reshape"], shape=(2, 3, 64), dtype=dtype)
     flat = Mock(spec=["shape", "dtype", "contiguous"], shape=(6, 64), dtype=dtype)
     x.reshape.return_value = flat
@@ -150,7 +146,7 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
     output = Mock(spec=["shape", "view"], shape=(6, 128))
     calls = {
         name: Mock(spec=[], return_value=output)
-        for name in ("azp", "deepgemm", "acext", "triton")
+        for name in ("azp", "deepgemm", "triton")
     }
     triton_module.triton_scaled_mm = calls["triton"]
     weight = Mock(spec=["t"])
@@ -167,7 +163,6 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
             ops=SimpleNamespace(
                 vllm=SimpleNamespace(
                     w8a8_int8_matmul_deepgemm=calls["deepgemm"],
-                    w8a8_int8_matmul_acext=calls["acext"],
                 )
             ),
         ),
@@ -191,7 +186,6 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
         adjustment,
     )
     instance.use_deepgemm_int8_gemm = deepgemm
-    instance.use_acext_int8_gemm = acext
     instance.weight_RowMajor = row_major
 
     assert instance.apply_weights(object(), x, bias_tensor) is output.view.return_value
@@ -207,7 +201,7 @@ def test_dispatch_preserves_bias_priority_layout_and_output_shape(
     )
     assert kwargs["out_dtype"] == dtype
     if backend == "deepgemm":
-        assert "bias" not in kwargs
+        assert kwargs["bias"] is bias_tensor
         assert kwargs["scale_x"] is input_scale
         assert kwargs["scale_w"] is scale
     else:
@@ -340,8 +334,26 @@ def test_int8_initialization_uses_only_int8_registry(
         probe.assert_not_called()
 
 
-@pytest.mark.parametrize("weight_shape", [(128, 64), (1, 64)])
-@pytest.mark.parametrize("backend", [None, "deepgemm", "acext", "triton"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_deepgemm_adds_bias_once_after_gemm(kernel, with_bias):
+    _, environment, _ = kernel
+    result = Mock(spec=["add_"])
+    bias = object() if with_bias else None
+    environment["torch"].empty = Mock(return_value=result)
+    x = SimpleNamespace(shape=(3, 64), device="ppu")
+    w = SimpleNamespace(shape=(128, 64))
+    gemm = environment["int8_gemm_nt"]
+    gemm.side_effect = lambda *args, **kwargs: result.add_.assert_not_called()
+    assert environment["w8a8_int8_matmul_deepgemm"](x, w, 1, 2, "bf16", bias) is result
+    gemm.assert_called_once()
+    if with_bias:
+        result.add_.assert_called_once_with(bias)
+    else:
+        result.add_.assert_not_called()
+
+
+@pytest.mark.parametrize("weight_shape", [(128, 64), (1, 64), (128, 33)])
+@pytest.mark.parametrize("backend", [None, "deepgemm", "triton"])
 def test_weight_preparation_keeps_backend_layout(kernel, backend, weight_shape):
     instance, environment, _ = kernel
     weight = Mock(spec=["data", "t", "shape"], shape=weight_shape)
@@ -359,7 +371,6 @@ def test_weight_preparation_keeps_backend_layout(kernel, backend, weight_shape):
         ),
         ppu_envs=SimpleNamespace(VLLM_SAIL_DENSE_BACKEND=backend),
         current_platform=SimpleNamespace(is_device_capability=lambda cap: True),
-        _get_acext_int8_gemm=lambda: object(),
         is_deep_gemm_supported=lambda: True,
         replace_parameter=replace,
     )
@@ -376,7 +387,6 @@ def test_weight_preparation_keeps_backend_layout(kernel, backend, weight_shape):
 
     instance.process_weights_after_loading(layer)
 
-    # acext and DeepGEMM need both weight dims to be multiples of 16.
     aligned = weight_shape[0] % 16 == 0 and weight_shape[1] % 16 == 0
     row_major = aligned and backend != "triton"
     assert instance.weight_RowMajor is row_major
@@ -385,7 +395,6 @@ def test_weight_preparation_keeps_backend_layout(kernel, backend, weight_shape):
         ("scale", scale.data),
     ]
     assert weight.t.call_count == int(not row_major)
-    assert instance.use_acext_int8_gemm is (aligned and backend in (None, "acext"))
     assert instance.use_deepgemm_int8_gemm is (
         aligned and backend in (None, "deepgemm")
     )

@@ -25,7 +25,6 @@ extend_enum(
     "BATCHED_PPU_DEEPGEMM",
     "BATCHED_PPU_DEEPGEMM",
 )
-extend_enum(UnquantizedMoeBackend, "ACEXT", "ACEXT")
 
 _upstream_get_priority_backends = oracle._get_priority_backends
 _upstream_backend_to_kernel_cls = oracle.backend_to_kernel_cls
@@ -37,8 +36,8 @@ _upstream_select_unquantized_moe_backend = oracle.select_unquantized_moe_backend
     _MODULE,
     "_get_priority_backends",
     reason=(
-        "The unquantized oracle has no registration API for PPU DeepGEMM and "
-        "Acext experts, so PPU needs its own ordered candidate list."
+        "The unquantized oracle has no registration API for PPU DeepGEMM "
+        "experts, so PPU needs its own ordered candidate list."
     ),
     remove_when=_REMOVE_WHEN,
 )
@@ -50,30 +49,18 @@ def _get_priority_backends(
     if not current_platform.is_ppu():
         return _upstream_get_priority_backends(moe_config)
 
-    from vllm_sail.model_executor.layers.fused_moe.experts.acext import (
-        is_acext_supported,
-    )
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
-    activation_format = moe_config.activation_format
     requested = ppu_envs.VLLM_SAIL_MOE_BACKEND
     deep_gemm_enabled = (
         is_deep_gemm_supported()
         and (not requested or requested == "deepgemm")
         and not moe_config.has_bias
     )
-    acext_enabled = (
-        is_acext_supported()
-        and (not requested or requested == "acext")
-        and activation_format == mk.FusedMoEActivationFormat.Standard
-    )
 
     backends = []
     if deep_gemm_enabled:
         backends.append(UnquantizedMoeBackend.PPU_DEEPGEMM)
-    if acext_enabled:
-        backends.append(UnquantizedMoeBackend.ACEXT)
-    if deep_gemm_enabled:
         backends.append(UnquantizedMoeBackend.BATCHED_PPU_DEEPGEMM)
     backends.extend(
         [UnquantizedMoeBackend.TRITON, UnquantizedMoeBackend.BATCHED_TRITON]
@@ -102,10 +89,6 @@ def backend_to_kernel_cls(
         )
 
         return [PPUBatchedDeepGemmExperts]
-    if backend == UnquantizedMoeBackend.ACEXT:
-        from vllm_sail.model_executor.layers.fused_moe.experts.acext import AcextExperts
-
-        return [AcextExperts]
     return _upstream_backend_to_kernel_cls(backend)
 
 
@@ -118,12 +101,8 @@ def backend_to_kernel_cls(
 def map_unquantized_backend(
     runner_backend: MoEBackend,
 ) -> UnquantizedMoeBackend:
-    mapping = {
-        "ppu_deep_gemm": UnquantizedMoeBackend.PPU_DEEPGEMM,
-        "ppu_acext": UnquantizedMoeBackend.ACEXT,
-    }
-    if runner_backend in mapping:
-        return mapping[runner_backend]
+    if runner_backend == "ppu_deep_gemm":
+        return UnquantizedMoeBackend.PPU_DEEPGEMM
     return _upstream_map_unquantized_backend(runner_backend)
 
 

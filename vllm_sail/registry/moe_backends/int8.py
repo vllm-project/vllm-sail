@@ -26,7 +26,6 @@ _REMOVE_WHEN = (
 Int8MoeBackend = oracle.Int8MoeBackend
 extend_enum(Int8MoeBackend, "PPU_DEEPGEMM", "PPU_DEEPGEMM")
 extend_enum(Int8MoeBackend, "BATCHED_PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM")
-extend_enum(Int8MoeBackend, "ACEXT", "ACEXT")
 
 _upstream_get_priority_backends = oracle._get_priority_backends
 _upstream_backend_to_kernel_cls = oracle.backend_to_kernel_cls
@@ -39,7 +38,7 @@ _upstream_select_int8_moe_backend = oracle.select_int8_moe_backend
     _MODULE,
     "_get_priority_backends",
     reason=(
-        "The INT8 oracle has no registration API for PPU DeepGEMM and Acext "
+        "The INT8 oracle has no registration API for PPU DeepGEMM "
         "experts, so PPU needs its own ordered candidate list."
     ),
     remove_when=_REMOVE_WHEN,
@@ -58,13 +57,9 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[Int8MoeBackend]:
         not in (
             Int8MoeBackend.PPU_DEEPGEMM,
             Int8MoeBackend.BATCHED_PPU_DEEPGEMM,
-            Int8MoeBackend.ACEXT,
         )
     ]
 
-    from vllm_sail.model_executor.layers.fused_moe.experts.acext import (
-        is_acext_supported,
-    )
     from vllm_sail.utils.deep_gemm import (
         dg_has_renamed_entries,
         is_deep_gemm_supported,
@@ -80,20 +75,15 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[Int8MoeBackend]:
         # DG_HOST_UNREACHABLE); fail closed on PPU 1.7 + renamed package.
         and not (is_ppu_17() and dg_has_renamed_entries())
     )
-    acext_enabled = is_acext_supported() and (not requested or requested == "acext")
     ppu_backends = []
     if deep_gemm_enabled:
         ppu_backends.append(Int8MoeBackend.PPU_DEEPGEMM)
-    if acext_enabled:
-        ppu_backends.append(Int8MoeBackend.ACEXT)
-    if deep_gemm_enabled:
         ppu_backends.append(Int8MoeBackend.BATCHED_PPU_DEEPGEMM)
     logger.info(
-        "vllm-sail: int8 MoE priority backends: %s (deep_gemm=%s acext=%s "
+        "vllm-sail: int8 MoE priority backends: %s (deep_gemm=%s "
         "has_bias=%s requested=%s)",
         [b.name for b in [*ppu_backends, *backends]],
         deep_gemm_enabled,
-        acext_enabled,
         moe_config.has_bias,
         requested,
     )
@@ -121,10 +111,6 @@ def backend_to_kernel_cls(
         )
 
         return [PPUBatchedDeepGemmExperts]
-    if backend == Int8MoeBackend.ACEXT:
-        from vllm_sail.model_executor.layers.fused_moe.experts.acext import AcextExperts
-
-        return [AcextExperts]
     return _upstream_backend_to_kernel_cls(backend)
 
 
@@ -132,7 +118,7 @@ def backend_to_kernel_cls(
     _MODULE,
     "convert_to_int8_moe_kernel_format",
     reason=(
-        "PPU DeepGEMM and Acext consume canonical INT8 MoE weights directly, "
+        "PPU DeepGEMM experts consume canonical INT8 MoE weights directly, "
         "but upstream rejects their plugin-added backend enum members during "
         "process_weights_after_loading."
     ),
@@ -151,7 +137,6 @@ def convert_to_int8_moe_kernel_format(
     if int8_backend in (
         Int8MoeBackend.PPU_DEEPGEMM,
         Int8MoeBackend.BATCHED_PPU_DEEPGEMM,
-        Int8MoeBackend.ACEXT,
     ):
         return w13, w2
     return _upstream_convert_to_int8_moe_kernel_format(
@@ -170,12 +155,8 @@ def convert_to_int8_moe_kernel_format(
     remove_when=_REMOVE_WHEN,
 )
 def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
-    mapping = {
-        "ppu_deep_gemm": Int8MoeBackend.PPU_DEEPGEMM,
-        "ppu_acext": Int8MoeBackend.ACEXT,
-    }
-    if runner_backend in mapping:
-        return mapping[runner_backend]
+    if runner_backend == "ppu_deep_gemm":
+        return Int8MoeBackend.PPU_DEEPGEMM
     return _upstream_map_int8_backend(runner_backend)
 
 
@@ -184,7 +165,7 @@ def map_int8_backend(runner_backend: MoEBackend) -> Int8MoeBackend:
     "select_int8_moe_backend",
     reason=(
         "Batched INT8 activations require the batched PPU DeepGEMM expert and "
-        "must reject standard-only Triton and Acext selections."
+        "must reject standard-only Triton selections."
     ),
     remove_when=_REMOVE_WHEN,
 )
@@ -205,8 +186,6 @@ def select_int8_moe_backend(
         requested = Int8MoeBackend.BATCHED_PPU_DEEPGEMM
     elif requested == Int8MoeBackend.TRITON:
         raise ValueError("vLLM Triton MoE backend is disabled for this configuration.")
-    elif requested == Int8MoeBackend.ACEXT:
-        raise ValueError("vLLM ACEXT MoE backend is disabled for this configuration.")
     else:
         return _upstream_select_int8_moe_backend(config, weight_key, activation_key)
 

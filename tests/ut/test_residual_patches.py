@@ -332,9 +332,11 @@ def test_kernel_backend_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         kernel.validate_moe_backend(name)
     with pytest.raises(ValueError, match="bogus"):
         kernel.validate_moe_backend("bogus")
-    monkeypatch.setattr(platform, "ppu", False)
     with pytest.raises(ValueError, match="ppu_acext"):
-        kernel.validate_moe_backend("ppu_acext")
+        draft.validate_moe_backend("ppu_acext")
+    monkeypatch.setattr(platform, "ppu", False)
+    with pytest.raises(ValueError, match="ppu_deep_gemm"):
+        kernel.validate_moe_backend("ppu_deep_gemm")
     before = len(PATCH_REGISTRY)
     module.install()
     assert len(PATCH_REGISTRY) == before

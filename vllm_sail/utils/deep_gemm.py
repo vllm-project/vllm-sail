@@ -451,6 +451,10 @@ def _lazy_init() -> None:
                 _dg, "ppu0017_moe_align_block_size", None
             )
     _deep_gemm_apis.update(
+        preprocess_a8w4_weight=getattr(_dg, "preprocess_a8w4_weight", None),
+        m_grouped_int8_int4_gemm_nt_nopad=getattr(
+            _dg, "m_grouped_gemm_int8_int4_bf16_nt_nopad", None
+        ),
         fp8_gemm_nt=_fp8_gemm_nt_impl,
         bf16_gemm_nt=_bf16_gemm_nt_impl,
         int8_gemm_nt=_int8_gemm_nt_impl,
@@ -646,6 +650,14 @@ def int8_einsum(*args, **kwargs):
     if _int8_einsum_impl is None:
         return _missing(*args, **kwargs)
     return _int8_einsum_impl(*args, **kwargs)
+
+
+def preprocess_a8w4_weight(weight: torch.Tensor) -> torch.Tensor:
+    return _require_deep_gemm_api("preprocess_a8w4_weight")(weight)
+
+
+def m_grouped_int8_int4_gemm_nt_nopad(*args, **kwargs):
+    return _require_deep_gemm_api("m_grouped_int8_int4_gemm_nt_nopad")(*args, **kwargs)
 
 
 def m_grouped_int8_gemm_nt_nopad(*args, **kwargs):
@@ -2056,6 +2068,8 @@ __all__ = [
     "int8_gemm_nt",
     "bf16_gemm_nt",
     "bf16_dense_linear",
+    "preprocess_a8w4_weight",
+    "m_grouped_int8_int4_gemm_nt_nopad",
     "m_grouped_int8_gemm_nt_nopad",
     "int8_m_grouped_gemm_nt_masked",
     "m_grouped_bf16_gemm_nt_nopad",

@@ -69,7 +69,7 @@ vLLM API; no application-level registration call is needed.
   model's metadata and the backend constraints in the feature matrix.
 - **Backend selection:** use the defaults first; the
   [configuration guide](../user_guide/configuration.md) describes explicit
-  DeepGEMM, ACEXT and Triton selection.
+  DeepGEMM and Triton selection.
 - **Context length:** adjust `--max-model-len` to the model and available memory.
 
 For correctness tests and performance reporting, follow the

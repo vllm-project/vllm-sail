@@ -11,7 +11,7 @@ model adaptations that require device-specific behavior.
 | --- | --- |
 | vLLM | Model execution, scheduling, batching and serving |
 | vLLM SAIL | Platform hooks, registrations, PPU operators and model integration |
-| Compute libraries | PPU DeepGEMM, ACEXT, FlashAttention, Triton and workload-specific libraries |
+| Compute libraries | PPU DeepGEMM, FlashAttention, Triton and workload-specific libraries |
 | Native build | HGGC kernels compiled with `hgcc` through cmake-hgcc |
 | SDK and device | SAIL PyTorch integration, PPU runtime, driver and accelerator |
 
@@ -54,7 +54,7 @@ already-loaded aliases, including optional modules.
 | [`vllm_sail/models`](../../vllm_sail/models) | PPU model implementations, model-specific ops and registrations |
 | [`vllm_sail/native`](../../vllm_sail/native) | Toolchain detection, source manifests, extension loading, Triton op fallbacks and capability checks |
 | [`vllm_sail/patch`](../../vllm_sail/patch) | Reviewed runtime adaptations to upstream behavior |
-| [`vllm_sail/utils`](../../vllm_sail/utils) | SDK wrappers (`acext`, `deep_gemm`, `deep_select`), MegaMoE helpers and DeepGEMM tuning data |
+| [`vllm_sail/utils`](../../vllm_sail/utils) | SDK wrappers (`deep_gemm`, `deep_select`), MegaMoE helpers and DeepGEMM tuning data |
 | [`vllm_sail/profiling`](../../vllm_sail/profiling) | Optional NVTX instrumentation and config-gated layerwise NVTX hooks |
 | [`vllm_sail/benchmarks`](../../vllm_sail/benchmarks) | Profiling-aware serving benchmark wrapper |
 | [`csrc/plugin`](../../csrc/plugin) | Authored HGGC kernels, headers, host bindings and their build manifest |

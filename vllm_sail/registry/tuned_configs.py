@@ -27,7 +27,7 @@ value always wins -- we only fill in a default.
 **FP8 block-quant configs** have no such hook, so ``get_w8a8_block_fp8_configs``
 is patched to search the plugin directory as well. The patch lives in
 ``vllm_sail/patch/enhancement/tuned_config_lookup.py``. vLLM 0.30 removed its
-unused INT8 block-quant loader; SAIL's ACEXT INT8 path is independent of it.
+unused INT8 block-quant loader; SAIL's INT8 path is independent of it.
 """
 
 from __future__ import annotations

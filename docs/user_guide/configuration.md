@@ -48,10 +48,13 @@ An explicit choice still requires the corresponding library, device support and
 compatible tensor layout. Avoid setting overlapping backend controls while
 diagnosing a selection issue.
 
-INT8 dense `deepgemm` is used for BF16 output without bias. Layers with bias
-use ACEXT when selected and available, otherwise Triton fuses bias in its GEMM.
-Symmetric INT8 dense layers fall back to Triton when neither DeepGEMM nor ACEXT
-is selected; `VLLM_SAIL_DENSE_BACKEND=triton` selects that path directly. Triton
+Remove legacy `acext` values from `VLLM_SAIL_DENSE_BACKEND` and
+`VLLM_SAIL_MOE_BACKEND`, including their `VLLM_PPU_*` aliases. Remove
+`--moe-backend ppu_acext` to restore automatic selection.
+
+Symmetric INT8 dense layers use DeepGEMM for eligible BF16 outputs and add
+bias after the GEMM. Other shapes and FP16 outputs use Triton, which fuses
+bias. Set `VLLM_SAIL_DENSE_BACKEND=triton` to force this path. Triton
 input quantization is controlled separately by `VLLM_SAIL_USE_TRITON_INT8_QUANT`.
 Asymmetric INT8 activation quantization still requires the unsupported CUTLASS
 zero-point path.

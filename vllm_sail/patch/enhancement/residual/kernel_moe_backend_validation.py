@@ -4,7 +4,7 @@
 from vllm_sail.patch.utils import patch
 
 _MODULE = "vllm.config.kernel"
-PPU_MOE_BACKENDS = ("ppu_deep_gemm", "ppu_acext", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8")
+PPU_MOE_BACKENDS = ("ppu_deep_gemm", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8")
 REASON = "PPU selects different expert classes for the same name across quantization and activation formats; the platform registry maps each name to one class."
 REMOVE_WHEN = "The MoE platform registry can select experts per quantization and activation format."
 METADATA = (("vllm.config.kernel.validate_moe_backend", REASON, REMOVE_WHEN),)

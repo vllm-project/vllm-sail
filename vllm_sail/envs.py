@@ -148,7 +148,7 @@ if TYPE_CHECKING:
 _TRUTHY = ("true", "1", "yes", "on")
 
 #: Backend names accepted by both MoE and dense GEMM selection.
-GEMM_BACKENDS = ("deepgemm", "acext", "triton")
+GEMM_BACKENDS = ("deepgemm", "triton")
 GDN_DECODE_KERNELS = ("auto", "cuda", "pla", "triton")
 KPOOL_DECODE_LOGITS_BACKENDS = ("non_paged", "paged")
 #: Qwen4Exp QSA sparse-attention kernels. ``cuda`` is FA3's QSA path, which only

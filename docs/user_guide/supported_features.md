@@ -23,8 +23,8 @@ need workload-specific tuning.
 
 | Area | Implementation | Requirements and limits |
 | --- | --- | --- |
-| Dense linear layers | PPU DeepGEMM, ACEXT and Triton paths | Selection depends on precision, tensor layout, device and installed libraries |
-| Mixture of experts | PPU DeepGEMM (including MegaMoE), ACEXT and Triton backends for unquantized and selected quantized experts | Backend support varies with expert shape and quantization format; MegaMoE (`--moe-backend deep_gemm_mega_moe`) targets MXFP4 experts on Zhenwu M890 |
+| Dense linear layers | PPU DeepGEMM and Triton paths | Selection depends on precision, tensor layout, device and installed libraries |
+| Mixture of experts | PPU DeepGEMM (including MegaMoE) and Triton backends for unquantized and selected quantized experts | Backend support varies with expert shape and quantization format; MegaMoE (`--moe-backend deep_gemm_mega_moe`) targets MXFP4 experts on Zhenwu M890 |
 | FlashAttention | PPU FlashAttention 2 and 3 integration (including FA3 QSA for Qwen4Exp) | Matching SDK libraries; version selection follows availability and model constraints |
 | MLA and sparse attention | PPU FlashMLA integration (dense, FP8 dense decode, sparse, and opt-in DeepSeek V4.1 fused norm-rope sparse attention) and sparse indexers | Matching PPU libraries (`flash_mla`, `deep_gemm`, `deep_select`); opt-in fused V4.1 path requires a compatible `flash_mla` wheel and `VLLM_SAIL_PPU_KV_MXFP8=1` |
 | Model-specific sparse attention | MiniMax M3 / M3.1 SAIL MSA (`msa_for_sail`), Step-5 DSA, GLM-5-Next kpool, and Qwen4Exp QSA | Library, chip-capability and shape gates apply; see [Configuration](configuration.md) |
@@ -42,6 +42,7 @@ need workload-specific tuning.
 | FP8 | Dense, MoE and selected cache paths | Device-specific representation and scaling requirements; not every attention path accepts FP8 |
 | MXFP8 | Dense weight dequantization to BF16 using upstream emulation | FP8 E4M3 values with E8M0 scales for each 32 elements along K; execution uses BF16/FP16 linear operations |
 | MXFP4 | PPU DeepGEMM dense and MoE paths | Requires the matching library and checkpoint layout |
+| INT4 W4A8 | `mixed_precision_w4` routed experts on Zhenwu 810E | Requires SAIL DeepGEMM with `preprocess_a8w4_weight` and `m_grouped_gemm_int8_int4_bf16_nt_nopad`, BF16 inputs, standard SiLU experts without bias or LoRA and local GEMM K dimensions divisible by 32. Keep the original checkpoint quantization method so the loader restores the correct byte order. |
 | INT4 W4A16 | Selected mixed-precision MoE paths | The compressed-tensors path accepts symmetric group-size-32 weights without zero points, expert bias or activation ordering |
 
 Checkpoint format support is specific to the implementation. Weight repacking

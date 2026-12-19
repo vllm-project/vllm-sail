@@ -3343,7 +3343,6 @@ def test_nightly_public_summary_exports_safe_image_digest_and_versions(tmp_path)
                     "vllm_sail": "0.34.0.dev1",
                     "torch": "2.13.0",
                     "pla": "2.2.2+eda543",
-                    "acext": "0.4.1",
                 },
             }
         ),

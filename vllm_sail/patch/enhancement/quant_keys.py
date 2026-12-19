@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Add the int8 ``QuantKey`` constants PPU's Acext MoE experts need.
+"""Add the int8 ``QuantKey`` constants PPU's DeepGEMM MoE experts need.
 
 Upstream ``quantization/utils/quant_utils.py`` defines a family of module-level
 ``QuantKey`` constants (``kFp8StaticTensorSym``, ``kNvfp4Quant``, ...) but not the
-two int8 variants PPU's Acext path matches on. The in-tree fork adds them to that
+two int8 variants PPU's DeepGEMM path matches on. The in-tree fork adds them to that
 module; here we add them from the plugin, additively.
 
 These are data constants rather than behaviour, so they go through
@@ -25,7 +25,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm_sail.patch.utils import patch_value
 
 _REASON = (
-    "PPU's Acext fused-MoE experts declare their supported quantization schemes "
+    "PPU's DeepGEMM fused-MoE experts declare their supported quantization schemes "
     "with these int8 QuantKey constants. Upstream defines the fp8/nvfp4/mxfp4 "
     "constants but not the int8 per-channel-static and per-token-dynamic ones."
 )

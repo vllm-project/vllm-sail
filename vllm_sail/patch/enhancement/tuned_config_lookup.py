@@ -2,7 +2,7 @@
 """Find SAIL's FP8 block-GEMM tuning data after upstream lookup.
 
 vLLM 0.30 removed the unused INT8 block-GEMM implementation and its config
-lookup. SAIL's ACEXT INT8 linear path is independent of that deleted code.
+lookup. SAIL's INT8 linear path is independent of that deleted code.
 """
 
 from __future__ import annotations

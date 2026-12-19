@@ -223,13 +223,7 @@ def test_registration_precedes_general_patches_and_optional_sdk_loading(
                 from vllm_sail.model_executor.kernels.linear.scaled_mm import ppu
                 assert ppu.PPUInt8ScaledMMLinearKernel.is_supported() == (True, None)
                 assert attempted == []
-                try:
-                    ppu._get_acext_int8_gemm()
-                except loader_error as exc:
-                    assert str(exc) == 'test SDK ABI load failure'
-                else:
-                    raise AssertionError('SDK ABI failure was hidden')
-                assert attempted == ['acext']
+                assert not hasattr(ppu, 'w8a8_int8_matmul_acext')
             """),
             loader_error,
         ],

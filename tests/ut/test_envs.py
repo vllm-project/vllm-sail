@@ -392,7 +392,6 @@ def test_backend_aliases_and_precedence(
     for name in (ppu, sail):
         for raw, expected in (
             (" DeepGEMM ", "deepgemm"),
-            ("ACEXT", "acext"),
             ("triton", "triton"),
         ):
             monkeypatch.setenv(name, raw)
@@ -410,8 +409,18 @@ def test_backend_aliases_and_precedence(
     monkeypatch.setenv(ppu, "invalid")
     with pytest.raises(ValueError, match=ppu):
         getattr(envs, sail)
-    monkeypatch.setenv(sail, "acext")
-    assert getattr(envs, sail) == "acext"
+    monkeypatch.setenv(sail, "triton")
+    assert getattr(envs, sail) == "triton"
+
+
+@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
+@pytest.mark.parametrize("suffix", BACKENDS)
+def test_removed_acext_backend(monkeypatch, prefix, suffix):
+    name = f"{prefix}_{suffix}"
+    monkeypatch.delenv(f"VLLM_SAIL_{suffix}", raising=False)
+    monkeypatch.setenv(name, "ACEXT")
+    with pytest.raises(ValueError, match=f"{name}.*deepgemm, triton"):
+        getattr(envs, f"VLLM_SAIL_{suffix}")
 
 
 def test_oldest_nvtx_alias_has_lowest_precedence(

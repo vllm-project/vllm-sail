@@ -43,25 +43,22 @@ class ChipProfile(NamedTuple):
     name: str
     capability: DeviceCapability
     fp8: bool
-    acext: bool
     bf16_dense_deepgemm: bool
 
 
 CHIP_PROFILES: dict[str, ChipProfile] = {
-    # ZW-810E (PPU 1.0): int8/acext path, no fp8.
+    # ZW-810E (PPU 1.0): int8 path, no fp8.
     "810e": ChipProfile(
         name="PPU-ZW810E",
         capability=DeviceCapability(8, 0),
         fp8=False,
-        acext=True,
         bf16_dense_deepgemm=False,
     ),
-    # ZW-890P (PPU 1.5): fp8/DeepGEMM path, no acext.
+    # ZW-890P (PPU 1.5): fp8/DeepGEMM path.
     "890p": ChipProfile(
         name="PPU-ZW890P",
         capability=DeviceCapability(8, 9),
         fp8=True,
-        acext=False,
         bf16_dense_deepgemm=True,
     ),
 }
@@ -501,7 +498,6 @@ def ppu_sdk_stubs(monkeypatch: pytest.MonkeyPatch) -> dict[str, StrictStubModule
     stubs = {
         name: _stub_module(name, package=name in {"flash_attn", "flash_attn_3"})
         for name in (
-            "acext",
             "deep_gemm",
             "tokenspeed_mla",
             "flash_attn",

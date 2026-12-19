@@ -32,7 +32,6 @@ PROTECTED_PACKAGES = (
     "flash-attn-3",
     "pla",
     "deep-gemm",
-    "acext",
     "tokenspeed-mla",
     "tokenspeed-triton",
 )

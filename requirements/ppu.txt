@@ -19,4 +19,4 @@ deep_gemm==1.1.0+v1.1.0.ppu2.2.1
 deep_select==1.0.1+v1.0.1.ppu2.2.1
 
 # PPU SDK dependencies — supplied by the SDK and NOT installable from PyPI.
-# Their availability is checked at runtime: acext, flash_attn, flash_attn_3.
+# Their availability is checked at runtime: flash_attn, flash_attn_3.

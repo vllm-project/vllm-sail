@@ -15,10 +15,7 @@ Covered:
   ``ValueError``; every legal choice is accepted verbatim.
 * ``VLLM_SAIL_MOE_BACKEND`` overrides the unquantized / fp8 MoE candidate lists.
 * ``VLLM_SAIL_DENSE_BACKEND`` overrides the dense fp8 DeepGEMM decision.
-* ``VLLM_SAIL_DENSE_BF16_DEEPGEMM`` gates BF16 dense DeepGEMM auto-enable, and
-  only on ZW-890P (PPU 1.5). ZW-810E hardware supports BF16 DeepGEMM but its
-  default dense backend stays ACEXT, so the env does not flip it there -- the
-  "capability support != default auto-selection" distinction the user called out.
+* ``VLLM_SAIL_DENSE_BF16_DEEPGEMM`` opts into BF16 dense DeepGEMM on both chips.
 * With every env unset, selection falls back exactly to the defaults asserted in
   ``test_backend_selection.py`` (the default path is not polluted by env logic).
 """
@@ -149,7 +146,6 @@ class _ActivationFormat(enum.Enum):
 class _UnquantizedMoeBackend(enum.Enum):
     PPU_DEEPGEMM = "PPU_DEEPGEMM"
     BATCHED_PPU_DEEPGEMM = "BATCHED_PPU_DEEPGEMM"
-    ACEXT = "ACEXT"
     TRITON = "TRITON"
     BATCHED_TRITON = "BATCHED_TRITON"
 
@@ -180,15 +176,8 @@ def _moe_config(*, batched: bool = False, has_bias: bool = False, backend="auto"
 # ---------------------------------------------------------------------------
 # Selector drivers (env values flow in through the real ``ppu_envs`` module).
 # ---------------------------------------------------------------------------
-def _unquantized_backends(
-    monkeypatch: pytest.MonkeyPatch, chip: str, *, acext_available: bool
-) -> list[str]:
+def _unquantized_backends(monkeypatch: pytest.MonkeyPatch, chip: str) -> list[str]:
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
-    _stub_module(
-        monkeypatch,
-        "vllm_sail.model_executor.layers.fused_moe.experts.acext",
-        is_acext_supported=lambda: acext_available,
-    )
     _stub_module(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
@@ -280,9 +269,9 @@ def test_is_set_distinguishes_explicit_from_default(monkeypatch) -> None:
 def test_is_set_honors_legacy_alias(monkeypatch) -> None:
     """The ``VLLM_PPU_*`` alias still counts as an explicit user choice."""
     _clear_env(monkeypatch, "VLLM_SAIL_MOE_BACKEND")
-    monkeypatch.setenv("VLLM_PPU_MOE_BACKEND", "acext")
+    monkeypatch.setenv("VLLM_PPU_MOE_BACKEND", "triton")
     assert ppu_envs.is_set("VLLM_SAIL_MOE_BACKEND") is True
-    assert ppu_envs.VLLM_SAIL_MOE_BACKEND == "acext"
+    assert ppu_envs.VLLM_SAIL_MOE_BACKEND == "triton"
 
 
 @pytest.mark.parametrize("name", ["VLLM_SAIL_MOE_BACKEND", "VLLM_SAIL_DENSE_BACKEND"])
@@ -303,18 +292,9 @@ def test_every_legal_choice_is_accepted(monkeypatch, value) -> None:
 # ===========================================================================
 @pytest.mark.parametrize("chip", CHIPS)
 def test_moe_backend_env_overrides_unquantized(monkeypatch, chip) -> None:
-    """``VLLM_SAIL_MOE_BACKEND`` forces the unquantized candidate list.
-
-    ``deepgemm`` drops ACEXT even on ZW-810E (where it is otherwise present);
-    ``acext`` drops the PPU DeepGEMM entries and keeps ACEXT (only meaningful on
-    ZW-810E, since ACEXT is unavailable on ZW-890P).
-    """
-    acext_available = CHIP_PROFILES[chip].acext
-
     _clear_env(monkeypatch, "VLLM_SAIL_MOE_BACKEND")
     monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "deepgemm")
-    got = _unquantized_backends(monkeypatch, chip, acext_available=acext_available)
-    assert "ACEXT" not in got
+    got = _unquantized_backends(monkeypatch, chip)
     assert got == [
         "PPU_DEEPGEMM",
         "BATCHED_PPU_DEEPGEMM",
@@ -322,21 +302,13 @@ def test_moe_backend_env_overrides_unquantized(monkeypatch, chip) -> None:
         "BATCHED_TRITON",
     ], got
 
-    _clear_env(monkeypatch, "VLLM_SAIL_MOE_BACKEND")
-    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "acext")
-    got = _unquantized_backends(monkeypatch, chip, acext_available=acext_available)
-    assert "PPU_DEEPGEMM" not in got
-    # ACEXT only survives where the hardware supports it.
-    assert ("ACEXT" in got) is (chip == "810e")
-    assert got == (
-        ["ACEXT", "TRITON", "BATCHED_TRITON"]
-        if chip == "810e"
-        else ["TRITON", "BATCHED_TRITON"]
-    ), got
+    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "triton")
+    got = _unquantized_backends(monkeypatch, chip)
+    assert got == ["TRITON", "BATCHED_TRITON"]
 
 
 @pytest.mark.parametrize("chip", CHIPS)
-@pytest.mark.parametrize("value", ["deepgemm", "acext", "triton"])
+@pytest.mark.parametrize("value", ["deepgemm", "triton"])
 def test_moe_backend_env_overrides_fp8(monkeypatch, chip, value) -> None:
     """On fp8, only ``deepgemm`` (or unset) keeps the PPU DeepGEMM candidate."""
     _clear_env(monkeypatch, "VLLM_SAIL_MOE_BACKEND")
@@ -360,9 +332,6 @@ def test_dense_backend_env_overrides_fp8_linear(monkeypatch) -> None:
 
     monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "deepgemm")
     assert _should_use_fp8_linear() is True
-
-    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "acext")
-    assert _should_use_fp8_linear() is False
 
     monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "triton")
     assert _should_use_fp8_linear() is False
@@ -400,21 +369,12 @@ def test_dense_bf16_deepgemm_env_opts_in_on_both_chips(monkeypatch, chip) -> Non
     assert _should_use_bf16_linear(chip, bias=True) is False
 
 
-def test_env_unset_matches_default_selection(monkeypatch) -> None:
+@pytest.mark.parametrize("chip", CHIPS)
+def test_env_unset_matches_default_selection(monkeypatch, chip) -> None:
     """With every override cleared, selection equals the documented default."""
     for name in _ENV_ALIASES:
         _clear_env(monkeypatch, name)
-    # ZW-810E default: ACEXT sits between the two PPU DeepGEMM entries.
-    got = _unquantized_backends(monkeypatch, "810e", acext_available=True)
-    assert got == [
-        "PPU_DEEPGEMM",
-        "ACEXT",
-        "BATCHED_PPU_DEEPGEMM",
-        "TRITON",
-        "BATCHED_TRITON",
-    ], got
-    # ZW-890P default: no ACEXT.
-    got = _unquantized_backends(monkeypatch, "890p", acext_available=False)
+    got = _unquantized_backends(monkeypatch, chip)
     assert got == [
         "PPU_DEEPGEMM",
         "BATCHED_PPU_DEEPGEMM",

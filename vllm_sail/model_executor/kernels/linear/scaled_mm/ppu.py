@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import cache
-
 import torch
 from vllm import _custom_ops as ops
 from vllm.config import get_current_vllm_config
@@ -71,67 +69,6 @@ else:
     )
 
 
-@cache
-def _get_acext_int8_gemm():
-    """Load the optional backend only when selecting or executing it.
-
-    Merely registering these kernel classes must not load SDK binaries. Keep
-    loader/ABI errors visible when the backend is actually requested.
-    """
-    try:
-        from vllm_sail.utils.acext import load_acext
-
-        load_acext()
-        from acext import int8_gemm
-    except ModuleNotFoundError as exc:
-        if exc.name != "acext":
-            raise
-        logger.debug("Fail to import acext int8_gemm")
-        return None
-    return int8_gemm
-
-
-def w8a8_int8_matmul_acext(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    scale_a: torch.Tensor,
-    scale_b: torch.Tensor,
-    out_dtype: torch.dtype,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    assert b.shape[0] % 16 == 0 and b.shape[1] % 16 == 0
-    assert out_dtype is torch.bfloat16 or out_dtype is torch.float16
-    assert (bias is None) or (bias.shape[0] == b.shape[0] and bias.dtype == out_dtype)
-    kernel = _get_acext_int8_gemm()
-    if kernel is None:
-        raise RuntimeError(
-            "acext int8_gemm is unavailable; install a compatible PPU acext wheel"
-        )
-    return kernel(a, b, scale_b, scale_a, bias, out_dtype)
-
-
-def w8a8_int8_matmul_acext_fake(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    scale_a: torch.Tensor,
-    scale_b: torch.Tensor,
-    out_dtype: torch.dtype,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor:
-    m = a.shape[0]
-    n = b.shape[0]
-    return torch.empty((m, n), dtype=out_dtype, device=a.device)
-
-
-if current_platform.is_ppu():
-    direct_register_custom_op(
-        op_name="w8a8_int8_matmul_acext",
-        op_func=w8a8_int8_matmul_acext,
-        mutates_args=[],
-        fake_impl=w8a8_int8_matmul_acext_fake,
-    )
-
-
 def w8a8_int8_matmul_deepgemm(
     x_q: torch.Tensor,
     w_q: torch.Tensor,
@@ -144,6 +81,8 @@ def w8a8_int8_matmul_deepgemm(
     M, N, K = x_q.shape[0], w_q.shape[0], x_q.shape[1]
     best_config = get_deep_gemm_config(M, N, K, num_groups=1)
     int8_gemm_nt((x_q, scale_x), (w_q, scale_w), out, configs=best_config)
+    if bias is not None:
+        out.add_(bias)
     return out
 
 
@@ -239,16 +178,8 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        self.use_acext_int8_gemm = False
-        self.use_deepgemm_int8_gemm = False
-
         w_q_name = self.layer_param_names[0]
-        # Both row-major int8 GEMMs consume the weight as [N, K]; read it
-        # before selecting a backend so the shape can veto a kernel that
-        # would otherwise assert at the first forward.
         weight = getattr(layer, w_q_name)
-        # acext requires N and K to be multiples of 16 (see
-        # w8a8_int8_matmul_acext), so route non-aligned weights to Triton.
         weight_16_aligned = weight.shape[0] % 16 == 0 and weight.shape[1] % 16 == 0
         if not weight_16_aligned:
             logger.debug(
@@ -258,35 +189,11 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
                 tuple(weight.shape),
             )
 
-        # check acext
-        if (
+        self.use_deepgemm_int8_gemm = (
             weight_16_aligned
-            and (
-                not ppu_envs.VLLM_SAIL_DENSE_BACKEND
-                or ppu_envs.VLLM_SAIL_DENSE_BACKEND == "acext"
-            )
-            and current_platform.is_device_capability((8, 0))
-            and (_get_acext_int8_gemm() is not None)
-        ):
-            self.use_acext_int8_gemm = True
-
-        # check deepgemm
-        # PPU DIVERGENCE FROM FORK: the fork compares against "deep_gemm", but
-        # VLLM_SAIL_DENSE_BACKEND only accepts {"deepgemm", "acext", "triton"}
-        # (env_with_choices raises ValueError on anything else). So in the fork
-        # `VLLM_SAIL_DENSE_BACKEND=deepgemm` *disabled* the DeepGEMM dense kernel
-        # instead of selecting it, and the branch below was unreachable whenever
-        # the variable was set. Spelling corrected here; see
-        # docs/user_guide/configuration.md.
-        if (
-            weight_16_aligned
+            and ppu_envs.VLLM_SAIL_DENSE_BACKEND in (None, "deepgemm")
             and is_deep_gemm_supported()
-            and (
-                not ppu_envs.VLLM_SAIL_DENSE_BACKEND
-                or ppu_envs.VLLM_SAIL_DENSE_BACKEND == "deepgemm"
-            )
-        ):
-            self.use_deepgemm_int8_gemm = True
+        )
 
         if not (
             current_platform.is_device_capability((8, 0))
@@ -302,13 +209,12 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
                 and has_deep_gemm_api("int8_gemm_nt")
             )
             if not self.config.input_symmetric:
-                self.use_acext_int8_gemm = False
                 self.use_deepgemm_int8_gemm = False
 
         w_s_name, i_s_name, i_zp_name, azp_adj_name = self.layer_param_names[1:]
         config = self.config
-        # acext and DeepGEMM use [N, K]; the Triton fallback uses [K, N].
-        row_major = self.use_acext_int8_gemm or self.use_deepgemm_int8_gemm
+        # DeepGEMM uses [N, K]; the Triton fallback uses [K, N].
+        row_major = self.use_deepgemm_int8_gemm
         if not row_major:
             weight = weight.t()
         replace_parameter(
@@ -389,7 +295,7 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
     ) -> torch.Tensor:
         w_q, w_s, i_s, i_zp, azp_adj = self._get_layer_params(layer)
 
-        # Flatten leading dimensions to avoid issues with deepgemm/acext
+        # Flatten leading dimensions to avoid issues with DeepGEMM
         # kernels that only accept 2D inputs. The GPU cutlass_scaled_mm
         # wrapper applies the same flatten/reshape pattern internally
         # (see vllm/_custom_ops.py).
@@ -442,13 +348,9 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
                     azp=azp,
                     bias=bias,
                 )
-        elif bias is None and self.use_deepgemm_int8_gemm and x.dtype == torch.bfloat16:
+        elif self.use_deepgemm_int8_gemm and x.dtype == torch.bfloat16:
             out = torch.ops.vllm.w8a8_int8_matmul_deepgemm(
-                x_q, w_q, scale_x=x_s, scale_w=w_s, out_dtype=x.dtype
-            )
-        elif self.use_acext_int8_gemm:
-            out = torch.ops.vllm.w8a8_int8_matmul_acext(
-                x_q, w_q, scale_a=x_s, scale_b=w_s, out_dtype=x.dtype, bias=bias
+                x_q, w_q, scale_x=x_s, scale_w=w_s, out_dtype=x.dtype, bias=bias
             )
         else:
             # CUTLASS is excluded from the PPU build. Call Triton directly,

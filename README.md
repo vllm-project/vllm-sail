@@ -40,7 +40,7 @@ general plugin entry points.
   sparse FlashMLA (including FP8 dense decode and opt-in fused norm-rope
   sparse attention), MiniMax M3 SAIL MSA, Step-5 DSA, plus GDN and KDA linear
   attention paths.
-- **Dense and MoE compute:** DeepGEMM (including MegaMoE), ACEXT and Triton
+- **Dense and MoE compute:** DeepGEMM (including MegaMoE) and Triton
   backends, with BF16/FP16, INT8, FP8, MXFP8 emulation, MXFP4 and selected INT4
   quantization paths, plus loading-time online quantization (`fp8-to-int8`,
   `bf16-to-int8`, `fp8-to-bf16`).

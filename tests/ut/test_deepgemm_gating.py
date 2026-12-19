@@ -1,19 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Category-2: ACEXT / FP8-DeepGEMM / BF16-DeepGEMM availability gating.
+"""Exercise production DeepGEMM gates with per-chip CPU doubles.
 
-CPU-only; imports neither ``torch`` nor ``vllm``. Rather than reimplementing the
-gates, this module executes the *production* gate statements verbatim: the
-module-level ACEXT availability ``if`` in ``.../fused_moe/experts/acext.py`` is
-compiled and run against a per-chip ``current_platform`` double, with the
-``acext`` SDK made importable / missing through ``sys.modules`` (coordinating
-with the ``ppu_sdk_stubs`` fixture). The DeepGEMM gates are the real
-``is_supported`` classmethods and ``should_use_deepgemm_for_bf16_linear``.
-
-Three gating branches, each asserted hard (fail on mismatch):
-
-* **ACEXT** -- available only on ZW-810E ``(8, 0)`` *and* only when ``acext``
-  imports. On ZW-890P the capability gate wins: even an importable ``acext``
-  leaves it unavailable.
 * **w8a8-fp8 / mxfp4 DeepGEMM** -- gated to ZW-890P ``(8, 9)``; never
   constructed on ZW-810E ``(8, 0)``.
 * **bf16 / w8a8-int8 DeepGEMM** -- hardware-supported (constructible) on *both*
@@ -39,7 +26,6 @@ from vllm_sail import envs as ppu_envs
 
 ROOT = Path(__file__).resolve().parents[2]
 CHIPS = sorted(CHIP_PROFILES)
-ACEXT_PATH = "vllm_sail/model_executor/layers/fused_moe/experts/acext.py"
 PPU_KERNEL_PATH = "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py"
 DEEP_GEMM_PATH = "vllm_sail/utils/deep_gemm.py"
 
@@ -107,38 +93,6 @@ def platform_double(chip: str) -> types.SimpleNamespace:
 
 
 _TORCH = types.SimpleNamespace(bfloat16="bf16")
-
-
-# ---------------------------------------------------------------------------
-# ACEXT availability: run the real module-level gate + is_acext_supported().
-# ---------------------------------------------------------------------------
-def _acext_availability(
-    monkeypatch: pytest.MonkeyPatch, chip: str, *, importable: bool
-) -> tuple[bool, bool]:
-    """Execute acext.py's availability gate; return (flag, is_acext_supported())."""
-    if importable:
-        # Declare exactly the two names the gate imports so a strict stub module
-        # (from ppu_sdk_stubs) or a fresh module both satisfy the `from acext`.
-        module = sys.modules.get("acext")
-        if module is None:
-            module = types.ModuleType("acext")
-            monkeypatch.setitem(sys.modules, "acext", module)
-        module.fusedmoe_wrapper = lambda *a, **k: None
-        module.get_enum_from_booleans = lambda *a, **k: None
-    else:
-        # A sys.modules entry of None makes `from acext import ...` raise
-        # ImportError, exercising the gate's except branch.
-        monkeypatch.setitem(sys.modules, "acext", None)
-
-    tree = ast.parse((ROOT / ACEXT_PATH).read_text())
-    gate = copy.deepcopy(next(n for n in tree.body if isinstance(n, ast.If)))
-    predicate = copy.deepcopy(_find_def(tree, "is_acext_supported"))
-    predicate.decorator_list = []
-    namespace: dict = {"current_platform": platform_double(chip)}
-    module_ast = ast.Module(body=[_future_import(), gate, predicate], type_ignores=[])
-    ast.fix_missing_locations(module_ast)
-    exec(compile(module_ast, str(ROOT / ACEXT_PATH), "exec"), namespace)
-    return bool(namespace["_ACEXT_AVAILABLE"]), bool(namespace["is_acext_supported"]())
 
 
 # ---------------------------------------------------------------------------
@@ -291,51 +245,6 @@ def _host_deepgemm_hw_default() -> bool:
         )
     except Exception:
         return False
-
-
-# =====================================================================
-# ACEXT availability gating.
-# =====================================================================
-@pytest.mark.parametrize("importable", [True, False])
-@pytest.mark.parametrize("chip", CHIPS)
-def test_acext_availability_requires_810e_and_importable(
-    monkeypatch, ppu_sdk_stubs, chip, importable
-) -> None:
-    """ACEXT lights up only on ZW-810E with an importable ``acext`` SDK."""
-    flag, predicate = _acext_availability(monkeypatch, chip, importable=importable)
-    expected = chip == "810e" and importable
-    assert flag is expected, (chip, importable, flag)
-    # is_acext_supported() is the public read of the same gate.
-    assert predicate is expected, (chip, importable, predicate)
-
-
-def test_acext_capability_gate_beats_importability(monkeypatch, ppu_sdk_stubs) -> None:
-    """On ZW-890P an importable ``acext`` still yields unavailable.
-
-    The capability gate ``(8, 0)`` short-circuits before the import is even
-    attempted, so ACEXT can never be selected on ZW-890P.
-    """
-    flag, predicate = _acext_availability(monkeypatch, "890p", importable=True)
-    assert flag is False
-    assert predicate is False
-
-
-def test_acext_supports_bf16_and_int8_schemes() -> None:
-    """The ACEXT quant-scheme whitelist is exactly bf16 and w8a8-int8."""
-    int8_w = object()
-    int8_a = object()
-    fn = extract(
-        ACEXT_PATH,
-        "AcextExperts._supports_quant_scheme",
-        {
-            "QuantKey": object,
-            "kInt8StaticChannelSym": int8_w,
-            "kInt8DynamicTokenSym": int8_a,
-        },
-    )
-    assert fn(None, None) is True  # bf16
-    assert fn(int8_w, int8_a) is True  # w8a8-int8
-    assert fn(object(), object()) is False  # anything else
 
 
 # =====================================================================

@@ -13,7 +13,7 @@ Use an SDK environment with the following components installed together:
 | SAIL SDK | Driver, HGGC headers, runtime libraries and `hgcc` compiler |
 | SAIL PyTorch | A PPU build of PyTorch from the SAIL fork |
 | Triton | The [Triton for SAIL](https://github.com/t-head/triton-for-sail) build matching your SDK |
-| Compute libraries | PPU builds of `acext`, `deep_gemm`, `deep_select`, `flash_attn` and `flash_attn_3`, as needed by the selected backend |
+| Compute libraries | PPU builds of `deep_gemm`, `deep_select`, `flash_attn` and `flash_attn_3`, as needed by the selected backend |
 | Model-specific libraries | PPU FlashMLA, `msa_for_sail`, PLA, TileLang, FlashInfer or DeepEP when required by the workload |
 | Python | 3.10–3.13, with matching SDK wheels |
 
