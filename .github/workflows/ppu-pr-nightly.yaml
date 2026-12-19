@@ -51,6 +51,7 @@ jobs:
       - name: Verify head, requester and original PR comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
           INPUTS_JSON: ${{ toJSON(inputs) }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 -m scripts.ci.ppu_pr_nightly validate
@@ -58,6 +59,10 @@ jobs:
   select:
     name: Resolve requested Nightly cases
     needs: validate
+    # A partial rerun can reuse a successful validate job from an earlier attempt.
+    if: &nightly_attempt >-
+      github.run_attempt == '1' ||
+      contains(format(',{0},', vars.CI_TRUSTED_USERS), format(',{0},', github.triggering_actor))
     runs-on: sail-cluster
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -122,6 +127,7 @@ jobs:
   build:
     name: Build the PR head wheels
     needs: select
+    if: *nightly_attempt
     permissions:
       contents: read
       actions: read
@@ -134,6 +140,8 @@ jobs:
     needs: [select, build]
     if: >-
       !cancelled() &&
+      (github.run_attempt == '1' ||
+      contains(format(',{0},', vars.CI_TRUSTED_USERS), format(',{0},', github.triggering_actor))) &&
       needs.select.result == 'success' &&
       needs.build.result == 'success' &&
       needs.select.outputs.recipe_models != '' &&
@@ -154,7 +162,10 @@ jobs:
   report:
     name: Report the Nightly results
     needs: [validate, select, build, recipe]
-    if: always() && needs.validate.result == 'success'
+    if: >-
+      always() && needs.validate.result == 'success' &&
+      (github.run_attempt == '1' ||
+      contains(format(',{0},', vars.CI_TRUSTED_USERS), format(',{0},', github.triggering_actor)))
     runs-on: sail-cluster
     container:
       image: ghcr.io/actions/actions-runner:latest
