@@ -175,6 +175,9 @@ def _mxfp4_activation_key(monkeypatch: pytest.MonkeyPatch, chip: str):
         "oracle": types.SimpleNamespace(
             select_mxfp4_moe_backend=_select, kMxfp4Dynamic="kMxfp4Dynamic"
         ),
+        "_use_native_situ": extract(
+            "vllm_sail/registry/moe_backends/mxfp4.py", "_use_native_situ", {}
+        ),
         "_upstream_select_deepseek_v4": lambda config: (None, None),
     }
     fn = extract(

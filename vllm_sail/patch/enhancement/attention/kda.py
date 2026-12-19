@@ -155,6 +155,15 @@ def _flashkda_prefill(
         raise NotImplementedError(
             "PLA KDA does not expose intermediate checkpoint states"
         )
+    # The V900 packed kernel needs the actual cumulative offsets on the
+    # host. Use the non-speculative batch passed by the caller, including
+    # empty sequences. Prefill runs at the eager graph break.
+    kwargs = {}
+    if cu_seqlens is not None and current_platform.is_device_capability((9, 0)):
+        import inspect
+
+        if "raw_cu_seqlens" in inspect.signature(flashkda_fwd).parameters:
+            kwargs["raw_cu_seqlens"] = tuple(cu_seqlens.tolist())
     B, T, H, D = q.shape
     flashkda_fwd(
         q=q.view(B * T, H, D),
@@ -170,6 +179,7 @@ def _flashkda_prefill(
         initial_state=initial_state,
         final_state=final_state,
         cu_seqlens=cu_seqlens,
+        **kwargs,
     )
     return out, final_state
 

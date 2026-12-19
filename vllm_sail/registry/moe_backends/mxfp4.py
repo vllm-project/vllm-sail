@@ -28,6 +28,7 @@ Mxfp4MoeBackend = oracle.Mxfp4MoeBackend
 _PPU_BACKEND_NAMES = (
     "PPU_DEEPGEMM_MXFP4",
     "BATCHED_PPU_DEEPGEMM_MXFP4",
+    "PPU_DEEPGEMM_MXFP4_MXFP8",
     "PPU_DEEPGEMM_MXFP4_FP8",
     "BATCHED_PPU_DEEPGEMM_MXFP4_FP8",
     "PPU_DEEPGEMM_MXFP4_BF16_MMA",
@@ -42,7 +43,11 @@ for _name in _PPU_BACKEND_NAMES:
 # stays opt-in through moe_backend="ppu_deep_gemm_w4a8" instead of an automatic
 # candidate.
 _PPU_W4A8_NAMES = frozenset(
-    {"PPU_DEEPGEMM_MXFP4_FP8", "BATCHED_PPU_DEEPGEMM_MXFP4_FP8"}
+    {
+        "PPU_DEEPGEMM_MXFP4_MXFP8",
+        "PPU_DEEPGEMM_MXFP4_FP8",
+        "BATCHED_PPU_DEEPGEMM_MXFP4_FP8",
+    }
 )
 _PPU_CANDIDATES = tuple(
     getattr(Mxfp4MoeBackend, name)
@@ -92,6 +97,12 @@ def backend_to_kernel_cls(
         )
 
         return [PPUBatchedDeepGemmExpertsMXFP4]
+    if backend == Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_MXFP8:
+        from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+            PPUDeepGemmExpertsMXFP4MXFP8,
+        )
+
+        return [PPUDeepGemmExpertsMXFP4MXFP8]
     if backend == Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_FP8:
         from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             PPUDeepGemmExpertsMXFP4W4A8,
@@ -151,6 +162,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         ]
     if runner_backend == "ppu_deep_gemm_w4a8":
         return [
+            Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_MXFP8,
             Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_FP8,
             Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4_FP8,
         ]
@@ -198,6 +210,8 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     remove_when=_REMOVE_WHEN,
 )
 def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
+    if backend == Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_MXFP8:
+        return oracle.kMxfp8Dynamic
     if backend in (
         Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4,
         Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4,
@@ -236,6 +250,23 @@ def select_deepseek_v4_mxfp4_moe_backend(config):
 
     if not current_platform.is_ppu():
         return _upstream_select_deepseek_v4(config)
+    if _use_native_situ(config):
+        import copy
+
+        from vllm.logger import init_logger
+
+        if config.moe_backend == "ppu_deep_gemm_w4a16":
+            init_logger(__name__).warning_once(
+                "V900 does not support grouped W4A16 for SiTU. "
+                "Using MXFP4 weights with MXFP8 activations (ppu_deep_gemm_w4a8)."
+            )
+        # The oracle filters the explicit backend list before testing support.
+        # Do not change the shared configuration used by other layers.
+        native = copy.copy(config)
+        native.moe_backend = "ppu_deep_gemm_w4a8"
+        return oracle.select_mxfp4_moe_backend(
+            native, activation_key=oracle.kMxfp8Dynamic
+        )
     activation_key = None
     if not current_platform.is_device_capability((8, 0)):
         if config.moe_backend == "ppu_deep_gemm_w4a8":
@@ -247,3 +278,17 @@ def select_deepseek_v4_mxfp4_moe_backend(config):
         ):
             activation_key = oracle.kMxfp4Dynamic
     return oracle.select_mxfp4_moe_backend(config, activation_key=activation_key)
+
+
+def _use_native_situ(config):
+    if config.moe_backend not in ("auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"):
+        return False
+    if getattr(getattr(config, "activation", None), "value", None) != "situ":
+        return False
+    from vllm_sail.utils.deep_gemm import dg_has_renamed_entries, is_ppu_17
+
+    return (
+        is_ppu_17()
+        and dg_has_renamed_entries()
+        and not config.moe_parallel_config.use_batched_activation_format
+    )
