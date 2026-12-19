@@ -58,7 +58,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         if current_platform.is_ppu():
-            # The PPU 1.7 sparse decoder rejects eight local heads. Use
+            # The V900 sparse decoder rejects eight local heads. Use
             # upstream padding so Q, the attention sink and output agree.
             if current_platform.is_device_capability_family(90):
                 return super().get_padded_num_q_heads(num_heads)
