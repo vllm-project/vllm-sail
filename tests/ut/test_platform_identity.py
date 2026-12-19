@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.source import ROOT, definition, function
+from vllm_sail.native import hgml
 
 
 @pytest.mark.upstream_source
@@ -74,7 +75,7 @@ def test_real_hisparse_admission_rejects_ppu_before_other_config_probes(
 def platform_classes(monkeypatch):
     cuda_enum = object()
 
-    class NvmlCudaPlatform:
+    class CudaPlatformBase:
         @classmethod
         def get_hisparse_backend_cls(cls):
             return "vllm.v1.hisparse.backend.CUDAHiSparseBackend"
@@ -97,9 +98,10 @@ def platform_classes(monkeypatch):
             )
         ),
         "vllm.logger": types.SimpleNamespace(init_logger=logging.getLogger),
-        "vllm.platforms.cuda": types.SimpleNamespace(NvmlCudaPlatform=NvmlCudaPlatform),
+        "vllm.platforms.cuda": types.SimpleNamespace(CudaPlatformBase=CudaPlatformBase),
         "vllm.platforms.interface": types.SimpleNamespace(
-            DeviceCapability=tuple, PlatformEnum=types.SimpleNamespace(CUDA=cuda_enum)
+            DeviceCapability=lambda major, minor: (major, minor),
+            PlatformEnum=types.SimpleNamespace(CUDA=cuda_enum),
         ),
         "vllm.v1.attention.backends.registry": types.SimpleNamespace(
             AttentionBackendEnum=object
@@ -112,7 +114,7 @@ def platform_classes(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    return module.PPUPlatform, NvmlCudaPlatform
+    return module.PPUPlatform, CudaPlatformBase
 
 
 @pytest.mark.parametrize("setting", [None, "0", "1"])
@@ -130,18 +132,76 @@ def test_platform_preserves_flashinfer_sampler_setting(
 
 
 def test_ppu_identity_exists_before_general_patches(platform_classes):
-    PPUPlatform, NvmlCudaPlatform = platform_classes
+    PPUPlatform, CudaPlatformBase = platform_classes
     platform = PPUPlatform()
     assert platform.is_ppu() is True
     assert PPUPlatform.is_ppu() is True
     assert platform.is_cuda() is True
-    assert NvmlCudaPlatform.get_hisparse_backend_cls() is not None
+    assert CudaPlatformBase.get_hisparse_backend_cls() is not None
     assert platform.get_hisparse_backend_cls() is None
     assert PPUPlatform.get_hisparse_backend_cls() is None
-    # Installing a predicate on the upstream base later must not change PPU
-    # identity or become a prerequisite for it.
-    NvmlCudaPlatform.is_ppu = lambda self: False
+    # The upstream predicate may be installed later in the plugin lifecycle.
+    CudaPlatformBase.is_ppu = lambda self: False
     assert platform.is_ppu() is True
+
+
+def test_management_queries_are_lazy(platform_classes, monkeypatch):
+    def unexpected_load(*args):
+        pytest.fail("Platform identity and warnings must not load HGML")
+
+    monkeypatch.setattr(hgml.C, "CDLL", unexpected_load)
+    monkeypatch.setattr(hgml, "_instance", None)
+    platform, _ = platform_classes
+    assert platform().is_ppu()
+    platform.log_warnings()
+    assert platform.is_confidential_compute() is False
+    assert platform.is_fully_connected([0, 1]) is False
+
+
+@pytest.mark.upstream_source
+def test_hgml_queries_use_the_upstream_device_namespaces(
+    platform_classes, upstream_source_root, monkeypatch
+):
+    platform, cuda_base = platform_classes
+    interface = upstream_source_root / "vllm/platforms/interface.py"
+    assigned = [1, 2]
+    for method in (
+        "device_id_to_physical_device_id",
+        "visible_device_id_to_physical_device_id",
+        "logical_device_id_to_visible_device_id",
+    ):
+        implementation = function(
+            interface,
+            f"Platform.{method}",
+            {"os": os, "_assigned_physical_gpu_ids": assigned},
+        )
+        monkeypatch.setattr(
+            cuda_base, method, classmethod(implementation), raising=False
+        )
+
+    class Devices:
+        def count(self):
+            return 3
+
+        def uuid(self, index):
+            return f"GPU-{index}"
+
+        index_by_uuid = hgml.Hgml.index_by_uuid
+
+        def capability(self, index):
+            return 8, index
+
+        def name(self, index):
+            return f"PPU {index}"
+
+    monkeypatch.setattr(hgml, "_instance", Devices())
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-2,1")
+    # DeviceCapability is replaced by a tuple-like stand-in in the fixture.
+    assert platform.device_count() == 2
+    assert platform.logical_device_id_to_visible_device_id(0) == 1
+    assert platform.get_device_capability(0) == (8, 2)
+    assert platform.get_device_name(0) == "PPU 1"
+    assert platform.get_device_uuid(0) == "GPU-1"
 
 
 @pytest.mark.parametrize(

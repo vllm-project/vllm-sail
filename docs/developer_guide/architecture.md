@@ -43,6 +43,26 @@ Provider replacement must also account for consumers that imported a callable
 by value. When a patch changes a provider, test the final consumer path and any
 already-loaded aliases, including optional modules.
 
+## PPU device management
+
+`PPUPlatform` inherits vLLM's CUDA platform base and queries the SAIL SDK's
+`libhgml.so` for device properties, UUIDs and PCI addresses. Make the SDK library
+available on the dynamic loader's search path. SAIL initializes HGML on the
+first device query in each process. The platform retains CUDA dispatch and
+`CUDA_VISIBLE_DEVICES` semantics. Management indices are local to the devices
+exposed to the container, so use UUIDs or PCI addresses to correlate them with
+host devices.
+
+Capability queries use Torch-visible ordinals. Device names, UUIDs, memory and
+per-device NUMA queries use vLLM logical IDs, including its assigned device map.
+When HGML cannot establish a CPU-bearing NUMA node, SAIL leaves automatic NUMA
+binding unavailable. CUDA-specific fast interconnect and confidential-computing
+capabilities are reported as unsupported on this path.
+
+PPU device management does not require `libnvidia-ml.so.1`. Upstream vLLM and
+PyTorch may still attempt their own NVML probes, and upstream features that
+require NVML independently are outside the scope of these platform hooks.
+
 ## Source layout
 
 | Path | Responsibility |
