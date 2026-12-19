@@ -13,6 +13,7 @@ reroute that the attention `forward_ppu` additions rely on).
 """
 
 from vllm_sail.patch.enhancement import platform_predicates  # noqa: F401  (must be first)
+
 from vllm_sail.patch.enhancement import cumem
 from vllm_sail.patch.enhancement import pynccl  # noqa: F401  (before communicators)
 from vllm_sail.patch.enhancement import import_gates  # noqa: F401  (before kernel consumers)
@@ -65,6 +66,10 @@ mxfp4.install()
 step5_kv_transfer_mooncake.install()
 simulated_router_graphs.install()
 sharegpt_input_len.install()
+# Adds the mooncake_ep backend switches the deepep factory branch reads.
+from vllm_sail.patch.enhancement import mooncake_ep  # noqa: F401
+
+mooncake_ep.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401
