@@ -177,3 +177,42 @@ both modes. Changing engine limits or grouping can change the medians.
    must pass with the final engine grouping before promotion. A missing baseline, a
    case mismatch, OOM, timeout, CV over 35% or median more than 5% above
    baseline fails the gate. Ordinary Nightly never drops cases automatically.
+
+### MiniMax-M3.1-Flash on Zhenwu M890
+
+Select `light_perf:minimax-m3.1-flash` for the
+[FP8 recipe](../../recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml).
+TEP8 uses TP8 with EP across the same group and channelwise FP8 MegaMoE.
+Keep EPLB off. DEP8 removes the MegaMoE override and uses DeepEP low
+latency. Both use FP8 KV with 128-token pages.
+
+* TEP compares 2K (16 sparse blocks), 4K, 16K and 32K fresh tokens.
+  Isolate prefill so its large MegaMoE workspace stays out of the other
+  launches. DEP keeps 2,048 new tokens per rank for one, two or four requests.
+* Compare 32 and 33 query tokens after 32K to exercise the MSA planner's
+  short-query boundary. Check the selected backend during qualification.
+  Use 1,024-token chunks on TEP and 512-token chunks per rank on DEP.
+* DSpark verification processes eight target tokens per request.
+  `8@32900:7` starts four slots before the end of a page. Check both
+  topologies for cross-page writes. Sparse selection still requires
+  storage for historical KV and index keys.
+
+After qualification, the two eight-device jobs need three launches on
+TEP (prefill, other non-speculative cases, verify) and two on DEP (ordinary
+forward, verify). Track queue time separately from device time. Include
+environment setup, engine initialization and timed forward passes in the
+resource comparison. Compute device-hours from the allocation duration
+and the job's device count.
+
+## Projected Nightly resources after qualification
+
+| M890 model | Jobs | Devices per job | Engine launches | Cases before capacity cuts |
+| --- | ---: | --- | ---: | ---: |
+| DeepSeek-V4.1-Flash | 2 | TP8, DEP8 | 3 + 2 | 51 |
+| GLM-5.3-Flash | 2 | TP2, DEP8 | 3 + 2 | 55 |
+| MiniMax-M3.1-Flash | 2 | TEP8, DEP8 | 3 + 2 | 55 |
+
+If both new policies qualify with all candidates, `recipe:all` runs
+161 cases in six jobs with 15 engine launches. Concurrent allocations
+would require 42 M890 devices. These are planning figures. Record the
+actual retained counts and timings from the grouped run before promotion.
