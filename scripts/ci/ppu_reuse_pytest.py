@@ -5,12 +5,14 @@ import json
 import os
 import sys
 import sysconfig
+from itertools import groupby
 from pathlib import Path
 
 import pytest
 
 GROUPED_TOPK = "tests/kernels/moe/test_grouped_topk.py"
 MTP = "tests/v1/spec_decode/test_mtp.py"
+PER_TOKEN_GROUP_QUANT = "tests/kernels/quantization/test_per_token_group_quant.py"
 
 
 def check_runtime(cards):
@@ -87,6 +89,35 @@ class GroupedTopK:
             self.moe.reset_workspace_manager()
 
 
+class PerTokenGroupQuant:
+    """Keep global cleanup at the last shape of each FP8 configuration."""
+
+    def pytest_configure(self, config):
+        # The tests-only view omits upstream's pyproject.toml marker declarations.
+        config.addinivalue_line("markers", "skip_global_cleanup: defer kernel cleanup")
+
+    @staticmethod
+    def _group(item):
+        if (
+            getattr(item, "originalname", None) != "test_per_token_group_quant_fp8"
+            or "dist_init" in item.fixturenames
+            or getattr(item.obj, "_uses_single_rank_groups", False)
+        ):
+            return None
+        params = getattr(getattr(item, "callspec", None), "params", {})
+        if "shape" not in params:
+            return None
+        return item.obj, {k: v for k, v in params.items() if k != "shape"}
+
+    def pytest_collection_finish(self, session):
+        # Only adjacent shapes share a cleanup. The kernel fixture still
+        # restores the default torch device after every individual case.
+        for group, items in groupby(session.items, self._group):
+            if group is not None:
+                for item in list(items)[:-1]:
+                    item.add_marker("skip_global_cleanup")
+
+
 class Receipt:
     """Count successful calls independently of collection and JUnit totals."""
 
@@ -132,6 +163,12 @@ def main(base, path):
             plugins.append(MTPInference())
         elif path == GROUPED_TOPK:
             plugins.append(GroupedTopK())
+        elif (
+            path == PER_TOKEN_GROUP_QUANT
+            and cards == 1
+            and "LOCAL_RANK" not in os.environ
+        ):
+            plugins.append(PerTokenGroupQuant())
     plugins.append(Receipt(base, sail_loaded=sail_loaded))
     rank = os.environ.get("RANK", "0")
     return pytest.main(

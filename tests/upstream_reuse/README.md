@@ -81,7 +81,7 @@ existing startup path.
 
 When qualifying a file or updating the pin, check which implementation the
 inputs exercise. A loaded plugin can still select an upstream fallback.
-The runner adapts the execution environment for two PPU files.
+The runner adapts the execution environment for three PPU files.
 
 - `tests/v1/spec_decode/test_mtp.py` runs the test body under
   `torch.inference_mode()` to match model execution. Collection, fixture setup
@@ -91,6 +91,12 @@ The runner adapts the execution environment for two PPU files.
   process. It preserves workspace resets and full cleanup on file entry and
   distributed initialization. Recheck this exception when upstream changes
   the MoE cleanup hook and remove it when upstream drops the entry.
+- On one PPU, `tests/kernels/quantization/test_per_token_group_quant.py` uses
+  upstream's `skip_global_cleanup` marker between consecutive shapes of
+  `test_per_token_group_quant_fp8` with otherwise identical parameters. The
+  last shape keeps full cleanup, including Python garbage collection. Every
+  shape still runs its assertions and resets the default torch device.
+  Distributed tests and other functions keep their original cleanup.
 
 ## Local verification
 

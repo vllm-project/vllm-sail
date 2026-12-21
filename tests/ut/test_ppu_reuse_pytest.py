@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the isolated pytest process and the pinned upstream MoE hooks."""
+"""Check the isolated pytest process and pinned upstream cleanup hooks."""
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -109,3 +110,62 @@ test_group._uses_single_rank_groups = True
     reuse.main(["run", *mini, "--shard", "ppu-0", "--results", "data"])
     reuse.main(["summarize", "--results", "data"])
     assert reuse.read_json(Path("summary.json"))["modules"]["a"]["passed"] == 4
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("mode", ["single", "cpu", "multi", "sibling", "dist", "rank"])
+def test_quantization_cleanup_boundaries(mini, fake_ppu, upstream_source_root, mode):
+    target = "tests/kernels/quantization/test_per_token_group_quant.py"
+    if mode == "sibling":
+        target = "tests/kernels/quantization/test_int8_quant.py"
+    if mode == "cpu":
+        harness.generate(Path.cwd(), "a", [target])
+        shard = "cpu"
+    else:
+        cards = 2 if mode == "multi" else 1
+        harness.generate(Path.cwd(), "a", [], [harness.ppu(target, cards=cards)])
+        shard = "ppu-0"
+    Path(target).parent.mkdir(parents=True)
+    # Exercise both pinned fixtures without importing the full vLLM test suite.
+    root = ast.parse((upstream_source_root / "tests/conftest.py").read_text())
+    policy = next(
+        fn
+        for fn in root.body
+        if isinstance(fn, ast.FunctionDef)
+        and fn.name == "should_do_global_cleanup_after_test"
+    )
+    Path("tests/conftest.py").write_text("import pytest\n" + ast.unparse(policy))
+    kernel = Path("tests/kernels/conftest.py")
+    kernel.write_bytes((upstream_source_root / kernel).read_bytes())
+    Path(target).write_text(
+        f"""import pytest, torch
+from vllm.distributed import events
+torch.set_default_device = events.append
+
+@pytest.fixture
+def dist_init():
+    pass
+
+@pytest.fixture(scope="module", autouse=True)
+def check_final_cleanup():
+    yield
+    assert events.count(None) == 8
+    assert events.count('clean') == {4 if mode == "single" else 8}
+
+@pytest.mark.parametrize("shape", [0, 1, 2])
+@pytest.mark.parametrize("dtype", [0, 1])
+def test_per_token_group_quant_fp8(shape, dtype{", dist_init" if mode == "dist" else ""}):
+    assert events.count(None) == 3 * dtype + shape
+    assert events.count('clean') == {"dtype" if mode == "single" else "3 * dtype + shape"}
+
+test_per_token_group_quant_fp8._uses_single_rank_groups = {mode == "rank"}
+
+@pytest.mark.parametrize("shape", [0, 1])
+def test_other(shape):
+    assert events.count('clean') == {2 if mode == "single" else 6} + shape
+"""
+    )
+    reuse.main(["plan", *mini])
+    reuse.main(["run", *mini, "--shard", shard, "--results", "data"])
+    reuse.main(["summarize", "--results", "data"])
+    assert reuse.read_json(Path("summary.json"))["modules"]["a"]["passed"] == 8
