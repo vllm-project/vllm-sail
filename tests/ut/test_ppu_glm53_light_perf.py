@@ -26,6 +26,11 @@ def test_glm_flash_matrix(monkeypatch):
         method="mtp",
         drafts=2,
         dep_budget=1024,
+        dep_utilization=0.95,
+        excluded_128k={
+            ("TP_mixed", "mixed_bs32_ctx128k"),
+            ("TP_verify", "verify_bs32_ctx128k"),
+        },
         cached=256,
         boundaries=boundaries,
     )

@@ -237,7 +237,6 @@ presets:
       --case, "mixed_bs32_ctx32k=2048,32*1@32769",
       --case, "mixed_bs1_ctx128k=2048,1@131073",
       --case, "mixed_bs8_ctx128k=2048,8*1@131073",
-      --case, "mixed_bs32_ctx128k=2048,32*1@131073",
       --output-json, forward.json
     ]
   TP_cached:
@@ -282,7 +281,6 @@ presets:
       --case, "verify_bs1_ctx32k_plus2=3@32773:2",
       --case, "verify_bs1_ctx128k=3@131075:2",
       --case, "verify_bs8_ctx128k=8*3@131075:2",
-      --case, "verify_bs32_ctx128k=32*3@131075:2",
       --output-json, forward.json
     ]
   # DEP8 shapes are per rank. Case names count requests across all eight ranks.
@@ -369,7 +367,8 @@ presets:
       - --enable-expert-parallel
       - --all2all-backend=deepep_low_latency
       - --kv-cache-dtype=bfloat16
-      - --gpu-memory-utilization=0.95
+      # Leave room for bench forward to snapshot mutable state before graph capture.
+      - --gpu-memory-utilization=0.90
       - --max-model-len=132352
       - --max-num-batched-tokens=256
       - --max-num-seqs=16

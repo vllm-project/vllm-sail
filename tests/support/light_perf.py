@@ -25,6 +25,8 @@ def check_flash_matrix(
     dep_budget,
     cached,
     boundaries,
+    dep_utilization=0.90,
+    excluded_128k=frozenset(),
 ):
     """Check the actual policy, full commands, and reuse across compatible presets."""
     monkeypatch.syspath_prepend(str(ROOT / "scripts/ci"))
@@ -94,7 +96,7 @@ def check_flash_matrix(
                 33024 if not dep and scenario == "prefill_only" else 132352
             )
             assert float(opts["--gpu-memory-utilization"]) == (
-                0.95 if dep and mode == "TP" else 0.9
+                dep_utilization if dep and not verify else 0.90
             )
             cases = {
                 k: v.split("=", 1)[1]
@@ -102,10 +104,13 @@ def check_flash_matrix(
             }
             expected = _shapes(scenario, dp, drafts, cached, dep_budget)
             expected.update(boundaries(dp).get(scenario, {}))
-            # A measured capacity limit may remove an individual 128K case.
+            # Keep every case except explicitly qualified 128K capacity exclusions.
+            for preset, case in excluded_128k:
+                if preset == name:
+                    assert "ctx128k" in case
+                    expected.pop(case)
+            assert cases == expected
             if grouped:
-                required = {k: v for k, v in expected.items() if "ctx128k" not in k}
-                assert required.items() <= cases.items() <= expected.items()
                 suffix = name.lower().replace("_", "-")
                 baseline = (
                     ROOT
@@ -115,8 +120,6 @@ def check_flash_matrix(
                 metrics = json.loads(baseline.read_text())["metrics"]
                 assert metrics.keys() == cases.keys()
                 assert all(runner.positive(m["median_us"]) for m in metrics.values())
-            else:
-                assert cases == expected
             plans[name] = SimpleNamespace(
                 resolved=resolved, argv=argv, server_env=resolved["server_env"]
             )
@@ -133,7 +136,7 @@ def check_flash_matrix(
         assert [e["key"] for e in capture] == [f"{slug}-{mode.lower()}", f"{slug}-dep"]
         assert capture == selector.build_recipe_matrix(slug, "light_perf")["include"]
     else:
-        assert len(capture) == 34
+        assert len(capture) == 34 - len(excluded_128k)
         assert sum(len(e["capture_cases"].split(",")) for e in capture[:12]) == 33
         assert all(
             "ctx128k" in e["capture_cases"] and "," not in e["capture_cases"]
