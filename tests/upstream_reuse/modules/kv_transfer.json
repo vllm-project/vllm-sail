@@ -15,7 +15,10 @@
     },
     "tests/v1/kv_connector/unit/test_tp_slicing.py": {
       "seconds": 54,
-      "min_passed": 112
+      "min_passed": 112,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
     }
   }
 }
