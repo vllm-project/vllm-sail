@@ -98,6 +98,19 @@ The runner adapts the execution environment for three PPU files.
   shape still runs its assertions and resets the default torch device.
   Distributed tests and other functions keep their original cleanup.
 
+## Runtime dependencies
+
+CPU and PPU reuse install only the verified local vLLM and SAIL wheels with
+`--no-index --no-deps`. The runtime image must already provide
+`pytest>=9.1,<10`, `tblib` and a Transformers version satisfying every active
+requirement from the SAIL wheel. This accepts both the existing pytest 9.1
+image and pytest 9.2. Prefer pytest 9.2 for new images to match upstream.
+Missing or incompatible dependencies fail before collection. Update the image
+to fix them. Reuse records the Numba version when installed. A test that needs
+Numba still has to pass on the selected image.
+
+CI still checks out the pinned sources and transfers build and test artifacts.
+
 ## Local verification
 
 Point `UPSTREAM` at a clean checkout of the pinned vLLM commit. Planning and

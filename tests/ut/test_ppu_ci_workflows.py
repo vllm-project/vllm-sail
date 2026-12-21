@@ -4761,7 +4761,10 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'ppu_image_stack.py" capture' in text
     assert 'ppu_image_stack.py" verify' in text
     assert "trap cleanup EXIT" in text
-    assert "ppu_ci_install_wheel_dependency transformers '' --no-cache-dir" in text
+    assert "ppu_ci_wheel_requirements transformers ''" in text
+    assert "ppu_ci_install" not in text
+    assert "PIP_INDEX_URL" not in text
+    assert text.count("python -m pip install") == 1
     assert "requirements/dev.txt" not in text
     assert "current_platform.is_ppu()" in text
     assert "VLLM_TARGET_DEVICE=cpu" in text
@@ -4780,7 +4783,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     "change,reason",
     [
         ({}, None),
-        ({"count": 2, "expected": 2}, None),
+        ({"count": 2, "expected": 2, "numba_version": "0.68.0"}, None),
         ({"count": 0, "expected": 0, "is_ppu": False, "available": False}, None),
         ({"count": 0, "expected": 0}, "namespace"),
         ({"count": 2, "expected": 2, "bad_index": 1}, "non-M890"),
@@ -4798,6 +4801,15 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
 def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
     tmp_path, monkeypatch, change, reason
 ):
+    import importlib.metadata
+
+    def version(name):
+        assert name == "numba"
+        if "numba_version" not in change:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return change["numba_version"]
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
     values = {
         "is_ppu": True,
         "available": True,
@@ -4823,14 +4835,14 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         cuda=types.SimpleNamespace(
             is_available=lambda: values["available"],
             device_count=lambda: values["count"],
-            get_device_name=lambda i: "other"
-            if i == values.get("bad_index")
-            else values["name"],
+            get_device_name=lambda i: (
+                "other" if i == values.get("bad_index") else values["name"]
+            ),
             get_device_capability=lambda _: values["capability"],
         ),
     )
     modules = {
-        "numba": types.SimpleNamespace(__version__="0.65.0"),
+        "numba": None,  # An optional package must not be imported by preflight.
         "tblib": types.SimpleNamespace(__version__="3.1.0"),
         "torchvision": types.SimpleNamespace(__version__="0.28.0"),
         "torch": torch,
@@ -4871,6 +4883,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
             identity["devices"]
             == [{"name": "ZW-M890P", "capability": [8, 9]}] * values["count"]
         )
+        assert identity["numba_version"] == change.get("numba_version")
         assert identity["torchvision_version"] == "0.28.0"
         assert identity["hf_home"] == "/nas_aisw/datasets/hf_cache"
         assert identity["hf_hub_cache"] == "/nas_aisw/datasets/hf_cache/hub"
