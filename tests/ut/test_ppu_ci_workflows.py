@@ -2409,6 +2409,13 @@ def test_accuracy_nightly_routes_selected_models(
     assert values.get("light_perf_models", "") == (
         "deepseek-v4.1-flash" if expect_light_perf else ""
     )
+    keys = []
+    if expect_light_perf:
+        policy = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
+        presets = yaml.safe_load(policy.read_text())["tiers"]["light_perf"]["presets"]
+        modes = dict.fromkeys(name.partition("_")[0].lower() for name in presets)
+        keys = [f"{policy.stem}-{mode}" for mode in modes]
+    assert values.get("light_perf_keys", "") == ",".join(keys)
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
         if recipe_slugs:
@@ -4092,10 +4099,15 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
             "budget_start": 3700,
         }
     summary = jobs["summarize"]["steps"]
-    assert all(step.get("id") != "budget" for step in summary)
+    assert all(step.get("id") != "execution" for step in summary)
+    budget = find_step(summary, id="budget")
+    assert budget == find_step(jobs["cpu"]["steps"], id="budget")
     check = find_step(summary, name="Validate results against the original plan")
+    assert summary.index(budget) < summary.index(check)
     assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
+    assert check["env"]["ATTEMPT_START"] == "${{ steps.budget.outputs.start }}"
     assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
+    assert '--attempt-start "$ATTEMPT_START"' in check["run"]
 
 
 def test_reuse_checks_planned_job_results():
