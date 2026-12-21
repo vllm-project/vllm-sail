@@ -16,7 +16,10 @@
     },
     "tests/v1/kv_connector/unit/test_mooncake_connector_hybrid_mamba.py": {
       "seconds": 62,
-      "min_passed": 55
+      "min_passed": 55,
+      "config_fixtures": [
+        "facebook/opt-125m"
+      ]
     },
     "tests/v1/kv_connector/unit/test_tp_slicing.py": {
       "seconds": 54,
