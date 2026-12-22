@@ -1,10 +1,10 @@
 {
   "metrics": {
     "cached_bs1_ctx128k_q256": {
-      "median_us": 81855.859375
+      "median_us": 81964.328125
     },
     "cached_bs1_ctx32k_q256": {
-      "median_us": 74811.078125
+      "median_us": 74873.703125
     }
   },
   "schema_version": 1
