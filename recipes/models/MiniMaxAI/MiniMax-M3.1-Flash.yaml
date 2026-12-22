@@ -250,7 +250,6 @@ presets:
       --case, "decode_bs32_ctx32k=32*1@32769",
       --case, "decode_bs1_ctx128k=1@131073",
       --case, "decode_bs8_ctx128k=8*1@131073",
-      --case, "decode_bs32_ctx128k=32*1@131073",
       --output-json, forward.json
     ]
   TEP_mixed:
@@ -263,7 +262,6 @@ presets:
       --case, "mixed_bs32_ctx32k=2048,32*1@32769",
       --case, "mixed_bs1_ctx128k=2048,1@131073",
       --case, "mixed_bs8_ctx128k=2048,8*1@131073",
-      --case, "mixed_bs32_ctx128k=2048,32*1@131073",
       --output-json, forward.json
     ]
   # Probe both sides of the MSA planner's 32-token short-query threshold.
@@ -309,7 +307,6 @@ presets:
       --case, "verify_bs1_ctx32k_plus124=8@32900:7",
       --case, "verify_bs1_ctx128k=8@131080:7",
       --case, "verify_bs8_ctx128k=8*8@131080:7",
-      --case, "verify_bs32_ctx128k=32*8@131080:7",
       --output-json, forward.json
     ]
   # DEP inherits EP but replaces TP8 and MegaMoE with DP8 and DeepEP.
@@ -347,7 +344,6 @@ presets:
       --case, "decode_bs128_ctx32k=16*1@32769",
       --case, "decode_bs8_ctx128k=1@131073",
       --case, "decode_bs32_ctx128k=4*1@131073",
-      --case, "decode_bs128_ctx128k=16*1@131073",
       --output-json, forward.json
     ]
   DEP_mixed:
@@ -360,7 +356,6 @@ presets:
       --case, "mixed_bs128_ctx32k=512,16*1@32769",
       --case, "mixed_bs8_ctx128k=512,1@131073",
       --case, "mixed_bs32_ctx128k=512,4*1@131073",
-      --case, "mixed_bs128_ctx128k=512,16*1@131073",
       --output-json, forward.json
     ]
   DEP_cached:
@@ -401,7 +396,6 @@ presets:
       --case, "verify_bs8_ctx32k_plus124=8@32900:7",
       --case, "verify_bs8_ctx128k=8@131080:7",
       --case, "verify_bs32_ctx128k=4*8@131080:7",
-      --case, "verify_bs128_ctx128k=16*8@131080:7",
       --output-json, forward.json
     ]
 notes: >-

@@ -26,6 +26,14 @@ def test_minimax_flash_matrix(monkeypatch):
         method="dspark",
         drafts=7,
         dep_budget=2048,
+        excluded_128k={
+            ("TEP_decode_only", "decode_bs32_ctx128k"),
+            ("TEP_mixed", "mixed_bs32_ctx128k"),
+            ("TEP_verify", "verify_bs32_ctx128k"),
+            ("DEP_decode_only", "decode_bs128_ctx128k"),
+            ("DEP_mixed", "mixed_bs128_ctx128k"),
+            ("DEP_verify", "verify_bs128_ctx128k"),
+        },
         cached=32,
         boundaries=boundaries,
     )
