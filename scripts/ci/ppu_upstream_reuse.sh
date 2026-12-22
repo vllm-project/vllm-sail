@@ -175,4 +175,5 @@ fi
 "${executor[@]}" run --plan "${REUSE_PLAN:?Missing plan}" \
     --shard "${REUSE_SHARD:?Missing shard}" --upstream "${VLLM_SOURCE_ROOT}" \
     --results "${REUSE_RESULTS_DIR}" --deadline "${REUSE_DEADLINE:-0}" \
+    --budget "${REUSE_TEST_BUDGET:-0}" \
     2>&1 | tee "${REUSE_RESULTS_DIR}/pytest.log"
