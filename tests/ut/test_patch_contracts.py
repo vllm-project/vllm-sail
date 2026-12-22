@@ -885,6 +885,9 @@ def test_every_unresolved_installation_has_a_feature_contract():
             )
             for method in ("__init__", "__eq__", "__hash__")
         ),
+        # Qwen consumer bindings before and after plugin installation are
+        # checked by test_qwen_consumers_follow_runtime_device.
+        ("patch/enhancement/attention/indexer_topk.py", "_rebind_qwen", "path", "name"),
         # Step5 kernel/launcher rebinding through one metadata helper; the
         # targets and fallbacks are exercised in test_model_patches.py and
         # test_step5_score_pipeline.py.

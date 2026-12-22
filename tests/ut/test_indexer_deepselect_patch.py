@@ -39,9 +39,12 @@ def test_sail_availability_uses_capability_flag_and_wheel(
 
 
 @pytest.fixture
-def installed(modules):
+def installed(modules, request):
     calls = []
-    platform = NS(is_ppu=lambda: True)
+    capability = getattr(request, "param", None)
+    platform = NS(
+        is_ppu=lambda: True, is_device_capability=lambda cap: cap == capability
+    )
     sail = NS(
         is_deep_select_available=lambda: True,
         can_use_deep_select=function(
@@ -70,7 +73,24 @@ def installed(modules):
         # pinned mainline where it exists.
         _cooperative_constraints = original
 
-    modules("torch", int32="int32", bfloat16="bf16")
+    torch = modules("torch", int32="int32", bfloat16="bf16")
+    qsa = hc = linear = None
+    if capability is not None:
+        from importlib.machinery import ModuleSpec
+
+        name = "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer"
+        qsa = modules(name, _topk=original)
+        qsa.__spec__ = ModuleSpec(name, loader=None)
+        torch.ops = NS(_C=NS(persistent_topk=lambda *args: calls.append(args)))
+        hc = modules(
+            "vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu",
+            hc_down_silu=original,
+            request_hc_down_silu_warmup=original,
+        )
+        linear = modules(
+            "vllm.models.qwen4_exp.nvidia.low_latency_gemm",
+            enable_qwen4_exp_low_latency_gemm=original,
+        )
     modules("vllm.platforms", current_platform=platform)
     provider = modules(
         PROVIDER,
@@ -108,8 +128,27 @@ def installed(modules):
         "vllm.models.step5.common.ops.sparse_indexer", is_deep_select_supported=original
     )
     modules("vllm_sail.utils.deep_select", **vars(sail))
+
+    def consumers():
+        prefix = "vllm.models.qwen4_exp.nvidia."
+        enable = linear.enable_qwen4_exp_low_latency_gemm
+        return (
+            modules(prefix + "hyperconnection", hc_down_silu=hc.hc_down_silu),
+            modules(
+                prefix + "model",
+                request_hc_down_silu_warmup=hc.request_hc_down_silu_warmup,
+                enable_qwen4_exp_low_latency_gemm=enable,
+            ),
+            modules(prefix + "mtp", enable_qwen4_exp_low_latency_gemm=enable),
+        )
+
+    early = consumers() if capability == (8, 9) else None
     patch = load_patch(PATCH)
     return NS(
+        consumers=early or (consumers() if capability else None),
+        qsa=qsa,
+        hc=hc,
+        linear=linear,
         patch=patch,
         provider=provider,
         sparse=sparse,
@@ -123,6 +162,41 @@ def installed(modules):
         original=original,
         calls=calls,
     )
+
+
+@pytest.mark.parametrize("installed", [(9, 0), (8, 9)], indirect=True)
+def test_qsa_topk_only_routes_ppu17_to_persistent(installed):
+    if not installed.platform.is_device_capability((9, 0)):
+        assert installed.qsa._topk(None, None, 1, 1, None, None) == "cuda-result"
+        return
+    logits = NS(shape=(16, 4096))
+    lengths, output, workspace = object(), object(), object()
+    installed.qsa._topk(logits, lengths, 2048, 4, output, workspace)
+    assert installed.calls == [(logits, lengths, output, workspace, 512, 4096)]
+
+
+@pytest.mark.parametrize("installed", [(9, 0), (8, 9)], indirect=True)
+def test_qwen_hc_skips_cuda_jit_and_preserves_injection(installed, modules):
+    enable = installed.linear.enable_qwen4_exp_low_latency_gemm
+    if not installed.platform.is_device_capability((9, 0)):
+        assert enable(None, None) == "cuda-result"
+        assert installed.hc.hc_down_silu(None, None, 0, 0) == "cuda-result"
+        assert installed.hc.request_hc_down_silu_warmup([], 0, 0, 0) == "cuda-result"
+        return
+    assert enable(object(), "bf16") is None
+    import numpy as np
+
+    modules(
+        "vllm.models.qwen4_exp.nvidia.hyperconnection",
+        hc_silu=lambda x, hc: x / (1 + np.exp(-x)),
+    )
+    installed.patch.torch.nn = NS(functional=NS(linear=lambda x, w: x @ w.T))
+    x = np.array([[1.0, -1.0]])
+    weight = np.array([[2.0, 1.0], [1.0, 3.0], [6.0, 2.0], [0.0, 0.0]])
+    assert installed.hc.request_hc_down_silu_warmup([1], 2, 1, 2) is None
+    low, injection = installed.hc.hc_down_silu(x, weight, 2, 1)
+    np.testing.assert_allclose(low, [[0.73105858, -0.23840584]])
+    np.testing.assert_array_equal(injection, [[4.0]])
 
 
 def test_preloaded_consumers_get_all_matching_replacements(
@@ -291,3 +365,21 @@ def test_upstream_entry_preserves_larger_strided_output():
     assert out[:2, :3].tolist() == [[2, 1, 0], [0, -1, -1]]
     assert out[:, 3].tolist() == [-9, -9, -9]
     assert out[2].tolist() == [-9, -9, -9, -9]
+
+
+@pytest.mark.parametrize(
+    "installed", [(8, 9), (9, 0)], indirect=True, ids=["early", "late"]
+)
+def test_qwen_consumers_follow_runtime_device(installed):
+    hyper, model, mtp = installed.consumers
+    assert hyper.hc_down_silu is installed.hc.hc_down_silu
+    assert model.request_hc_down_silu_warmup is installed.hc.request_hc_down_silu_warmup
+    installed.platform.is_device_capability = lambda cap: cap == (9, 0)
+    for consumer in (model, mtp):
+        assert consumer.enable_qwen4_exp_low_latency_gemm(None, None) is None
+    assert model.request_hc_down_silu_warmup([], 1, 1, 1) is None
+    installed.qsa._topk(NS(shape=(1, 64)), None, 8, 2, None, None)
+    assert installed.calls[-1][-2:] == (4, 64)
+    installed.platform.is_ppu = lambda: False
+    assert mtp.enable_qwen4_exp_low_latency_gemm(None, None) == "cuda-result"
+    assert hyper.hc_down_silu(None, None, 1, 1) == "cuda-result"

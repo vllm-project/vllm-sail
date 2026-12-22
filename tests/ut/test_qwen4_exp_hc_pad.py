@@ -8,9 +8,8 @@ Two-tier design like ``test_pynccl_uint16_gather.py``:
 * **Behaviour against stubs.** ``install()`` runs against a throwaway
   stand-in of the upstream hyperconnection module whose merged linear records
   the output sizes it is built with, asserting the padding shard exists only
-  on capability 90 and that the two checkpoint shards stay untouched. No
-  torch needed: the stub module supplies sentinel globals under the same
-  names the copied body resolves.
+  on non-PPU devices with the fused kernel. Both checkpoint shards are
+  preserved. The stub supplies globals without importing torch.
 """
 
 from __future__ import annotations
@@ -101,7 +100,7 @@ class _RecordingLinear:
 
 
 def _stub_hyperconnection(
-    monkeypatch: pytest.MonkeyPatch, *, capability90: bool
+    monkeypatch: pytest.MonkeyPatch, *, capability90: bool, ppu: bool = False
 ) -> types.ModuleType:
     class GatedResidual(_FakeModule):
         def __init__(self, config, use_combine=True, prefix=""):
@@ -122,7 +121,7 @@ def _stub_hyperconnection(
     hc.HyperConnectionConfig = object
     hc.maybe_prefix = lambda prefix, name: f"{prefix}.{name}" if prefix else name
     hc.current_platform = NS(
-        has_device_capability=lambda cap: capability90 and cap == 90
+        is_ppu=lambda: ppu, has_device_capability=lambda cap: capability90 and cap == 90
     )
     hc.hc_up_gate_mix_supported = lambda weight, count: False
     _register_chain(monkeypatch, MODULE, hc)
@@ -253,6 +252,16 @@ def test_non_cap90_drops_the_padding_shard(
     )
     assert mixer._use_hc_down_silu is False
     assert mixer._use_hc_up_gate_mix is False
+
+
+def test_ppu_with_cuda_capability_only_declares_checkpoint_shards(
+    monkeypatch: pytest.MonkeyPatch, leaf_module
+) -> None:
+    hc = _stub_hyperconnection(monkeypatch, capability90=True, ppu=True)
+    leaf_module.install()
+    mixer = hc.GatedResidual(_config())
+    assert mixer.pad_size == 0
+    assert mixer.input_mix_weight_down_block_inject.output_sizes == [320, 4]
 
 
 def test_cap90_keeps_the_padding_shard(

@@ -8,20 +8,10 @@ logical shard (``_input_mix_padding`` in the model's ``packed_modules_mapping``)
 even though no checkpoint tensor backs it: only the fused down+SiLU GEMM
 (``hc_down_silu``, gated on device capability 90) consumes the padded layout.
 
-PPU has no capability-90 fused kernel, so ``_down_and_inject`` always takes the
-split path, which discards the padding rows. The shard is still declared with
-real rows, and the loader's per-shard tracking
-(``StackedColumnParallelLinear.pop_missing_shards`` ->
-``DefaultModelLoader.track_weights_loading``) then rejects the load: every HC
-mixer reports one missing weight (96 across the model) and serving dies with a
-``ValueError`` before the first request.
-
-Gate ``pad_size`` on the same ``has_device_capability(90)`` predicate that
-gates the fused kernel, so the padding shard exists exactly where the fused
-path can consume it. Without the fused path the merged layer declares only the
-two shards the checkpoint actually stores. Numerically equivalent on PPU: the
-split path dropped those rows already. ``is_cuda()`` cannot serve as the gate
-because ``PPUPlatform`` inherits ``CudaPlatform`` and reports True.
+PPU may report the same device capability as the CUDA fused kernel. The
+PPU split path and the linear fallback both consume exactly the down and
+injection rows. An extra logical shard makes the loader reject the model
+because there is no corresponding checkpoint tensor.
 
 Leaf-style module: importable on a bare CPU runner, patches install when
 ``install()`` runs. The body is copied verbatim from upstream except for the
@@ -44,19 +34,12 @@ REASON = (
     "GatedResidual declares the 16-row CuBLAS-alignment padding of the merged "
     "down+inject GEMM as a third logical shard on every platform, but only the "
     "capability-90 fused down+SiLU kernel consumes it and no checkpoint tensor "
-    "backs it. On PPU the split path discards the padding rows, yet the "
-    "loader's per-shard tracking still demands checkpoint data for the shard, "
-    "so track_weights_loading raises ValueError with one missing weight per HC "
-    "mixer (96 model-wide). Gate pad_size on has_device_capability(90), the "
-    "same predicate as the fused kernel; is_cuda() is unusable because "
-    "PPUPlatform inherits CudaPlatform."
+    "backs it. PPU needs only the down and injection rows even when "
+    "its reported capability admits the CUDA path."
 )
 REMOVE_WHEN = (
-    "the release upstream pin advances to a vLLM whose MergedColumnParallelLinear "
-    "takes padding_size and keeps the padding rows out of shard_ids (upstream "
-    "main e83d82a already does), or GatedResidual itself gates pad_size on "
-    "has_device_capability(90); verify by reading GatedResidual.__init__ and "
-    "MergedColumnParallelLinear.__init__ at the pinned upstream_ref."
+    "Upstream tracks physical padding separately from checkpoint shards "
+    "or skips HC padding on PPU."
 )
 
 METADATA = ((f"{_MODULE}.{_TARGET}", REASON, _AFFECTED, REMOVE_WHEN),)
@@ -129,12 +112,13 @@ def install() -> None:
         # The merged skinny-GEMM shape is physically padded to 16 rows to ensure
         # good alignment and performant implementation chosen by CuBLAS heuristics.
         # PPU MODIFICATION: begin
-        # The padding shard only serves the fused down+SiLU GEMM (capability
-        # 90). Elsewhere the split path discards those rows, but the declared
-        # shard still demands a checkpoint tensor that does not exist.
+        # A CUDA capability alone does not imply that the fused HC kernel
+        # is available. Both PPU implementations use the unpadded rows.
         self.pad_size = (
             (-(self.hc_lowrank + self.hc_count)) % 16
-            if use_combine and current_platform.has_device_capability(90)
+            if use_combine
+            and not current_platform.is_ppu()
+            and current_platform.has_device_capability(90)
             else 0
         )
         # PPU MODIFICATION: end

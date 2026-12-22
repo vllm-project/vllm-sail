@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 
 import torch
@@ -239,3 +240,157 @@ def _cooperative_constraints(self, logits, topk_tokens, num_rows):
 
 
 _rebind_consumers()
+
+
+# QSA dispatches directly, bypassing SparseIndexerTopk's capability checks.
+_QWEN = "vllm.models.qwen4_exp.nvidia"
+_QSA = f"{_QWEN}.ops.qsa_indexer"
+_HC = f"{_QWEN}.ops.cute_dsl.hc_down_silu"
+_LINEAR = f"{_QWEN}.low_latency_gemm"
+
+
+def _available(name):
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _use_qwen_fallback():
+    # Plugin registration may precede device discovery in worker processes.
+    return current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+
+
+def _rebind_qwen(consumer, name, original, replacement, reason, remove_when):
+    path = f"{_QWEN}.{consumer}"
+    if getattr(sys.modules.get(path), name, None) is original:
+        patch(
+            path,
+            name,
+            reason=reason,
+            affected_versions=_AFFECTED,
+            remove_when=remove_when,
+        )(replacement)
+
+
+_has_qsa = _available(_QSA)
+if _has_qsa:
+    _original_qsa = importlib.import_module(_QSA)._topk
+
+    @patch(
+        _QSA,
+        "_topk",
+        reason="Use persistent_topk for QSA on V900.",
+        affected_versions=_AFFECTED,
+        remove_when="QSA checks for a registered cooperative_topk implementation.",
+    )
+    def _qsa_topk(
+        logits: torch.Tensor,
+        visible_blocks: torch.Tensor,
+        token_topk: int,
+        compress_ratio: int,
+        block_indices: torch.Tensor,
+        topk_workspace: torch.Tensor,
+    ) -> None:
+        if not _use_qwen_fallback():
+            return _original_qsa(
+                logits,
+                visible_blocks,
+                token_topk,
+                compress_ratio,
+                block_indices,
+                topk_workspace,
+            )
+        torch.ops._C.persistent_topk(
+            logits,
+            visible_blocks,
+            block_indices,
+            topk_workspace,
+            token_topk // compress_ratio,
+            logits.shape[1],
+        )
+
+
+if _has_qsa and _available(_HC):
+    _hc = importlib.import_module(_HC)
+    _original_warmup = _hc.request_hc_down_silu_warmup
+    _original_hc = _hc.hc_down_silu
+    _HC_REASON = (
+        "PPU lacks the NVIDIA CuTe DSL HC kernel. Use the unfused projection and SiLU."
+    )
+    _HC_REMOVE = "The HC fused kernel dispatch checks for native PPU support."
+
+    @patch(
+        _HC,
+        "request_hc_down_silu_warmup",
+        reason=_HC_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_HC_REMOVE,
+    )
+    def _skip_hc_warmup(m_values, rank, hc, k):
+        if not _use_qwen_fallback():
+            return _original_warmup(m_values, rank, hc, k)
+        return None
+
+    @patch(
+        _HC,
+        "hc_down_silu",
+        reason=_HC_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_HC_REMOVE,
+    )
+    def _hc_down_silu(x, weight, rank, hc):
+        if not _use_qwen_fallback():
+            return _original_hc(x, weight, rank, hc)
+        from vllm.models.qwen4_exp.nvidia.hyperconnection import hc_silu
+
+        projected = torch.nn.functional.linear(x, weight)
+        return hc_silu(projected[:, :rank], hc), projected[:, rank : rank + hc]
+
+    _rebind_qwen(
+        "hyperconnection",
+        "hc_down_silu",
+        _original_hc,
+        _hc_down_silu,
+        _HC_REASON,
+        _HC_REMOVE,
+    )
+    _rebind_qwen(
+        "model",
+        "request_hc_down_silu_warmup",
+        _original_warmup,
+        _skip_hc_warmup,
+        _HC_REASON,
+        _HC_REMOVE,
+    )
+
+
+if _has_qsa and _available(_LINEAR):
+    _ENABLE = "enable_qwen4_exp_low_latency_gemm"
+    _original_enable = getattr(importlib.import_module(_LINEAR), _ENABLE)
+    _LINEAR_REASON = "Small-batch skinny GEMM plans require NVIDIA CuTe DSL kernels."
+    _LINEAR_REMOVE = "Skinny GEMM dispatch accounts for PPU support."
+
+    @patch(
+        _LINEAR,
+        _ENABLE,
+        reason=_LINEAR_REASON,
+        affected_versions=_AFFECTED,
+        remove_when=_LINEAR_REMOVE,
+    )
+    def _keep_native_linear(module, dtype):
+        if not _use_qwen_fallback():
+            return _original_enable(module, dtype)
+        return None
+
+    for _consumer in ("model", "mtp"):
+        _rebind_qwen(
+            _consumer,
+            _ENABLE,
+            _original_enable,
+            _keep_native_linear,
+            _LINEAR_REASON,
+            _LINEAR_REMOVE,
+        )
