@@ -20,6 +20,8 @@ SKIP_PPU_FILES = {
 WORKFLOW = "ppu-build-and-test.yaml"
 TITLE = re.compile(r"PPU preview PR #([1-9][0-9]*) @ ([0-9a-f]{40}) \((pr|all)\)")
 LANES = ("pin", "models", "upstream")
+ACTIVE = {"requested", "queued", "in_progress", "waiting", "pending"}
+FULL_REQUIRED = "Preview requires all tests. Use /ci run."
 
 # These files are loaded from the workflow revision, which differs between
 # preview and dispatch. Changes confined to one lane invalidate just that lane.
@@ -109,9 +111,12 @@ class Preview:
         return self.run["status"] == "completed" and self.run["conclusion"] == "success"
 
 
-def latest(control, pr):
-    """Use the newest real preview, including failures and in-flight reruns."""
+def matching_runs(control, pr):
+    """Yield previews newest first. A deleted fork cannot establish identity."""
     head = pr["head"]["sha"]
+    source = (pr["head"].get("repo") or {}).get("full_name")
+    if not source:
+        return
     runs = control.pages(
         f"/actions/workflows/{WORKFLOW}/runs",
         "workflow_runs",
@@ -128,11 +133,22 @@ def latest(control, pr):
             and run["event"] == "pull_request"
             and run["path"] == f".github/workflows/{WORKFLOW}"
             and run["repository"]["full_name"] == control.repo
-            and run["head_repository"]["full_name"] == pr["head"]["repo"]["full_name"]
             and run["head_branch"] == pr["head"]["ref"]
         ):
-            return run
-    return None
+            repository = (run.get("head_repository") or {}).get("full_name")
+            if not repository:
+                # Never fall through to an older success for an unverifiable run.
+                return
+            if repository == source:
+                yield run
+
+
+def latest(control, pr):
+    return next(matching_runs(control, pr), None)
+
+
+def attempt_url(control, run):
+    return f"{control.url}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
 
 
 def gate_passed(control, run):
@@ -227,8 +243,7 @@ def lookup(control, pr, trigger=None):
         return None
     if not same_attempt(run, latest(control, current)):
         return None
-    url = f"{control.url}/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
-    return Preview(run, lanes, url, scope)
+    return Preview(run, lanes, attempt_url(control, run), scope)
 
 
 def current_status(control, head):
@@ -248,9 +263,14 @@ def publish(control, pr, preview):
         return False
     head = pr["head"]["sha"]
     result = preview.run["conclusion"]
-    if preview.run["status"] != "completed":
+    if preview.run["status"] in ACTIVE:
         state, result = "pending", "running"
-    elif result in {"success", "failure", "cancelled", "timed_out"}:
+    elif preview.run["status"] == "completed" and result in {
+        "success",
+        "failure",
+        "cancelled",
+        "timed_out",
+    }:
         state = "success" if preview.passed else "failure"
     else:
         return False
@@ -259,7 +279,11 @@ def publish(control, pr, preview):
     )
     previous = current_status(control, head)
     if previous:
-        if not (previous.get("description") or "").startswith("Preview "):
+        prior = previous.get("description") or ""
+        if prior == FULL_REQUIRED:
+            if preview.scope != "all":
+                return False
+        elif not prior.startswith(("Preview pr ", "Preview all ")):
             return False
         if previous.get("target_url") == preview.url and previous["state"] == state:
             return True
@@ -271,7 +295,7 @@ def before_dispatch(control, pr):
     preview = lookup(control, pr)
     if not preview:
         return None
-    if preview.run["status"] in {"queued", "in_progress", "waiting", "pending"}:
+    if preview.run["status"] in ACTIVE:
         if preview.lanes == LANES:
             return f"PPU preview already running: {preview.url}. Its result will be checked for PPU CI."
         return f"PPU preview running: {preview.url}. Use `/ci run` after it finishes to test only the remaining lanes."
@@ -289,6 +313,60 @@ def partial_lanes(control, pr):
     return ""
 
 
+def retire_unverified(control, number, trigger):
+    """Only the latest completed preview may retire credit on its own head."""
+    if trigger["status"] != "completed":
+        return
+    pr = control.api("GET", f"/pulls/{number}")
+    head = pr["head"]["sha"]
+    if (
+        pr["state"] != "open"
+        or pr["base"]["ref"] != "main"
+        or pr["base"]["repo"]["full_name"] != control.repo
+        or head != trigger["head_sha"]
+    ):
+        return
+    runs = matching_runs(control, pr)
+    current = next(runs, None)
+    if not same_attempt(trigger, current) or current["status"] != "completed":
+        return
+    status = current_status(control, head)
+    if not status or not (status.get("description") or "").startswith(
+        ("Preview pr ", "Preview all ")
+    ):
+        return
+    url = attempt_url(control, current)
+    target = status.get("target_url") or ""
+    if status["state"] == "pending":
+        # A pending status belongs to one exact attempt.
+        if target != url:
+            return
+    elif status["state"] == "success":
+        # A failed rerun or a new preview on the same head must also revoke
+        # older green credit. Verify its owner, including for relabeled PRs.
+        owner = re.fullmatch(
+            re.escape(control.url)
+            + r"/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)",
+            target,
+        )
+        if not owner:
+            return
+        run_id, attempt = map(int, owner.groups())
+        if run_id != current["id"]:
+            current = next((run for run in runs if run["id"] == run_id), None)
+        if not current or attempt > current["run_attempt"]:
+            return
+    else:
+        return
+    scope = TITLE.fullmatch(trigger["display_title"])[3]
+    control.status(
+        head,
+        "error",
+        f"Preview {scope} could not be verified. Use /ci run.",
+        target_url=url,
+    )
+
+
 def report(control):
     # A later full-suite request must invalidate a narrower preview even if
     # no new pull_request run starts for the label change.
@@ -298,9 +376,7 @@ def report(control):
             head = pr["head"]["sha"]
             status = current_status(control, head)
             if status and (status.get("description") or "").startswith("Preview pr "):
-                control.status(
-                    head, "pending", "Preview requires all tests. Use /ci run."
-                )
+                control.status(head, "pending", FULL_REQUIRED)
         return
     trigger = control.event["workflow_run"]
     match = TITLE.fullmatch(trigger.get("display_title") or "")
@@ -311,8 +387,14 @@ def report(control):
     ):
         return
     pr = control.api("GET", f"/pulls/{match[1]}")
-    preview = lookup(control, pr, trigger)
+    try:
+        preview = lookup(control, pr, trigger)
+    except (OSError, ValueError):
+        # A missing merge commit or unavailable gate must not strand a status.
+        retire_unverified(control, match[1], trigger)
+        raise
     if not preview or not publish(control, pr, preview):
+        retire_unverified(control, match[1], trigger)
         print("Preview cannot replace PPU CI. Use /ci run for any remaining checks.")
     else:
         print(f"Reported {preview.url} on {pr['head']['sha']}")

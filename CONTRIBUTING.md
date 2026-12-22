@@ -203,13 +203,26 @@ requesting another run.
   the regular `/ci run`. This also applies when the merge source tree differs
   from the head, the base moved during verification, or the reporter cannot
   verify the changed files or gate. A later `ready-run-all-tests` label
-  invalidates a previously credited narrower preview.
+  invalidates a previously credited narrower preview. Only an all-tests
+  preview or formal CI can satisfy that request.
 
 The reporter reads GitHub metadata and verifies the merge parents, source
 tree, test selection and gate step. It never executes PR code or downloads
-preview artifacts. An existing formal status takes precedence. Use GitHub's
-Re-run controls to retry a failed preview, or request a formal run.
-`/ci retry` and `/ci cancel` manage formal runs only.
+preview artifacts. Status updates from commands, label changes, previews
+and formal CI are serialized by PR number, including for forks. Formal CI
+takes precedence. A missing fork repository prevents preview reuse.
+
+If a completed preview can no longer be verified, the reporter marks its
+own pending status as an error and links the attempt. A newer unverified
+completion also revokes an earlier preview success on the same head.
+Older events cannot clear a newer attempt or a formal result.
+
+`/ci run` defers to a matching preview as soon as it is requested. A preview
+that finishes with `action_required` still allows a formal run. To force
+formal CI after a stalled or passing preview, a maintainer can remove
+`ci-preview`, post `/ci run` and keep the label off until validation finishes.
+Use GitHub's Re-run controls to retry a failed preview. `/ci retry` and
+`/ci cancel` manage formal runs only.
 
 The pull-request workflow definition is PR-controlled. Repository and
 organization fork-run approval plus runner admission policies are the actual

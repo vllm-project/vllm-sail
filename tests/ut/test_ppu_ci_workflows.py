@@ -427,6 +427,14 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
         "queue": "max",
     }
     assert set(config["jobs"]) == {"validate", "cpu", "ppu", "report"}
+    for job_id in ("validate", "report"):
+        assert config["jobs"][job_id]["concurrency"] == {
+            "group": "ppu-ci-command-${{ inputs.pr_number }}",
+            "cancel-in-progress": False,
+            "queue": "max",
+        }
+    for job_id in ("cpu", "ppu"):
+        assert "concurrency" not in config["jobs"][job_id]
 
 
 def test_executor_separates_read_only_pr_execution_and_always_reporting():
@@ -1186,9 +1194,21 @@ def test_preview_report_only_consumes_default_branch_code_and_run_metadata():
     }
     assert config["permissions"] == {}
     assert config["cache-mode"] == "none"
+    resolve = config["jobs"]["resolve-pr"]
+    assert DEFAULT_REF_GUARD in resolve["if"]
+    assert "github.event.workflow_run.event == 'pull_request'" in resolve["if"]
+    assert resolve["permissions"] == {}
+    assert resolve["outputs"] == {"pr_number": "${{ steps.resolve.outputs.pr_number }}"}
+    (step,) = resolve["steps"]
+    assert step["id"] == "resolve" and step["shell"] == "bash"
+    assert step["env"] == {
+        "PREVIEW_TITLE": "${{ github.event.workflow_run.display_title }}"
+    }
+    assert "${{" not in step["run"]
     job = config["jobs"]["preview"]
+    assert job["needs"] == "resolve-pr"
     assert DEFAULT_REF_GUARD in job["if"]
-    assert "github.event.workflow_run.event == 'pull_request'" in job["if"]
+    assert "!cancelled()" in job["if"]
     assert job["permissions"] == {
         "contents": "read",
         "actions": "read",
@@ -1196,8 +1216,70 @@ def test_preview_report_only_consumes_default_branch_code_and_run_metadata():
         "statuses": "write",
     }
     assert len(job["steps"]) == 2
-    assert job["concurrency"]["group"].startswith("ppu-ci-command-")
-    assert job["concurrency"]["queue"] == "max"
+    assert job["concurrency"] == {
+        "group": "ppu-ci-command-${{ github.event.pull_request.number || needs.resolve-pr.outputs.pr_number }}",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        (f"PPU preview PR #73 @ {'a' * 40} (pr)", "73"),
+        (f"PPU preview PR #8 @ {'9' * 40} (all)", "8"),
+        (f"PPU preview PR #01 @ {'a' * 40} (pr)", ""),
+        (f"PPU preview PR #7 @ {'a' * 39} (pr)", ""),
+        (f"PPU preview PR #7 @ {'a' * 40} (other)", ""),
+        (f"PPU preview PR #7 @ {'a' * 40} (all)\npr_number=8", ""),
+        (f"PPU preview PR #$(echo 7) @ {'a' * 40} (pr)", ""),
+    ],
+)
+def test_preview_report_locks_the_pr_named_in_the_run_even_for_forks(
+    tmp_path, title, expected
+):
+    jobs = workflow("ppu-preview-report.yaml")["jobs"]
+    ctx = {
+        "github.ref": "refs/heads/main",
+        "github.event.repository.default_branch": "main",
+        "github.event_name": "workflow_run",
+        "github.event.workflow_run.event": "pull_request",
+        "github.event.workflow_run.path": ".github/workflows/ppu-build-and-test.yaml",
+        "github.event.workflow_run.pull_requests": [],
+        "github.event.workflow_run.display_title": title,
+    }
+    assert expression(jobs["resolve-pr"]["if"], ctx)
+    step = jobs["resolve-pr"]["steps"][0]
+    output = tmp_path / "output"
+    output.touch()
+    env = {k: expression(v, ctx) for k, v in step["env"].items()}
+    run_shell(step["run"], env=env, output=output, strict=True, check=True)
+    assert output.read_text() == (f"pr_number={expected}\n" if expected else "")
+    ctx["needs.resolve-pr.result"] = "success"
+    ctx["needs.resolve-pr.outputs.pr_number"] = read_github_file(output).get(
+        "pr_number", ""
+    )
+    assert bool(expression(jobs["preview"]["if"], ctx)) == bool(expected)
+    key = jobs["preview"]["concurrency"]["group"].removeprefix("ppu-ci-command-")
+    assert expression(key, ctx) == expected
+
+
+def test_preview_report_uses_label_pr_number_without_parsing_a_title():
+    jobs = workflow("ppu-preview-report.yaml")["jobs"]
+    ctx = {
+        "github.ref": "refs/heads/main",
+        "github.event.repository.default_branch": "main",
+        "github.event_name": "pull_request_target",
+        "github.event.pull_request.number": 73,
+        "github.event.label.name": "ready-run-all-tests",
+        "needs.resolve-pr.result": "skipped",
+    }
+    assert not expression(jobs["resolve-pr"]["if"], ctx)
+    assert expression(jobs["preview"]["if"], ctx)
+    key = jobs["preview"]["concurrency"]["group"].removeprefix("ppu-ci-command-")
+    assert expression(key, ctx) == 73
+    ctx["github.event.label.name"] = "ready"
+    assert not expression(jobs["preview"]["if"], ctx)
 
 
 def test_preview_route_listens_for_ci_changes_and_label_transitions():
