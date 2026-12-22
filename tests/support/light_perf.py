@@ -5,8 +5,6 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import yaml
-
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = ("prefill_only", "decode_only", "mixed", "cached", "chunked", "verify")
 
@@ -37,8 +35,6 @@ def check_flash_matrix(
     entries = list(selector._recipe_entries(slug, "light_perf"))
     presets = {e["preset"]: r for e, r in entries}
     assert list(presets) == [f"{m}_{s}" for m in (mode, "DEP") for s in SCENARIOS]
-    policy = yaml.safe_load((ROOT / entries[0][0]["policy_path"]).read_text())
-    grouped = policy["tiers"]["light_perf"].get("group_by_topology", False)
     for topology in (mode, "DEP"):
         dep = topology == "DEP"
         dp = 8 if dep else 1
@@ -110,16 +106,17 @@ def check_flash_matrix(
                     assert "ctx128k" in case
                     expected.pop(case)
             assert cases == expected
-            if grouped:
-                suffix = name.lower().replace("_", "-")
-                baseline = (
-                    ROOT
-                    / "tests/e2e/perf/baselines/890p"
-                    / f"{slug}-{suffix}-light-perf.json"
-                )
-                metrics = json.loads(baseline.read_text())["metrics"]
-                assert metrics.keys() == cases.keys()
-                assert all(runner.positive(m["median_us"]) for m in metrics.values())
+            suffix = name.lower().replace("_", "-")
+            baseline = (
+                ROOT
+                / "tests/e2e/perf/baselines/890p"
+                / f"{slug}-{suffix}-light-perf.json"
+            )
+            data = json.loads(baseline.read_text())
+            assert data["schema_version"] == 1
+            metrics = data["metrics"]
+            assert metrics.keys() == cases.keys()
+            assert all(runner.positive(m["median_us"]) for m in metrics.values())
             plans[name] = SimpleNamespace(
                 resolved=resolved, argv=argv, server_env=resolved["server_env"]
             )
@@ -132,16 +129,8 @@ def check_flash_matrix(
     capture = selector.build_recipe_matrix(slug, "light_perf", capture_baseline=True)[
         "include"
     ]
-    if grouped:
-        assert [e["key"] for e in capture] == [f"{slug}-{mode.lower()}", f"{slug}-dep"]
-        assert capture == selector.build_recipe_matrix(slug, "light_perf")["include"]
-    else:
-        assert len(capture) == 34 - len(excluded_128k)
-        assert sum(len(e["capture_cases"].split(",")) for e in capture[:12]) == 33
-        assert all(
-            "ctx128k" in e["capture_cases"] and "," not in e["capture_cases"]
-            for e in capture[12:]
-        )
+    assert [e["key"] for e in capture] == [f"{slug}-{mode.lower()}", f"{slug}-dep"]
+    assert capture == selector.build_recipe_matrix(slug, "light_perf")["include"]
 
 
 def _shapes(scenario, dp, drafts, cached, dep_budget):

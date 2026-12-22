@@ -1,0 +1,17 @@
+{
+  "metrics": {
+    "prefill_bs1_q16384": {
+      "median_us": 1585944.0
+    },
+    "prefill_bs1_q2048": {
+      "median_us": 216866.03125
+    },
+    "prefill_bs1_q32768": {
+      "median_us": 3188826.5
+    },
+    "prefill_bs1_q4096": {
+      "median_us": 423052.875
+    }
+  },
+  "schema_version": 1
+}

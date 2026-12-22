@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "chunked_bs8_ctx128k_q512": {
+      "median_us": 158704.859375
+    },
+    "chunked_bs8_ctx32k_q512": {
+      "median_us": 144468.0
+    }
+  },
+  "schema_version": 1
+}

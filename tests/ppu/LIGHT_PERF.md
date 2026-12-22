@@ -108,6 +108,10 @@ default MXFP4-FP8 export with BF16 MLA KV and 256-token blocks. Select
 (prefill, other non-speculative cases, MTP2 verification). DP8+EP uses
 eight devices and two launches (ordinary forward, MTP2 verification).
 
+* At 128K, TP2 covers batch sizes 1 and 8 for decode, mixed and verify.
+  BS32 exceeds the KV block budget. DEP8 keeps all three batch sizes.
+  Reserve space for state snapshots by using 0.90 memory utilization for
+  DEP verification and 0.95 for the other DEP scenarios.
 * Compare 2,048 and 4,096 fresh tokens around the sparse indexer's short
   prefill limit. The TP sweep continues to 16K and 32K. DEP redistributes
   1,024 new tokens per rank over one, two and four requests.

@@ -1,0 +1,11 @@
+{
+  "metrics": {
+    "chunked_bs1_ctx128k_q1024": {
+      "median_us": 191749.03125
+    },
+    "chunked_bs1_ctx32k_q1024": {
+      "median_us": 163981.34375
+    }
+  },
+  "schema_version": 1
+}

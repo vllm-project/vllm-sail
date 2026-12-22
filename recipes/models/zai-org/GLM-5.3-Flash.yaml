@@ -224,7 +224,6 @@ presets:
       --case, "decode_bs1_ctx32k_plus3=1@32772",
       --case, "decode_bs1_ctx128k=1@131073",
       --case, "decode_bs8_ctx128k=8*1@131073",
-      --case, "decode_bs32_ctx128k=32*1@131073",
       --output-json, forward.json
     ]
   TP_mixed:

@@ -28,6 +28,7 @@ def test_glm_flash_matrix(monkeypatch):
         dep_budget=1024,
         dep_utilization=0.95,
         excluded_128k={
+            ("TP_decode_only", "decode_bs32_ctx128k"),
             ("TP_mixed", "mixed_bs32_ctx128k"),
             ("TP_verify", "verify_bs32_ctx128k"),
         },
