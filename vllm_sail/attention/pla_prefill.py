@@ -77,6 +77,19 @@ def _resolve_sail_cuda_pla_prefill() -> None:
         try:
             from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
             from pla.prefill.flashqla.ops import SUPPORTED_HEAD_CONFIGS
+        except RuntimeError as exc:
+            # Some PLA builds expose decode on more devices than FlashQLA.
+            # Only treat a missing prefill generation as an optional backend.
+            if not str(exc).startswith(
+                "pla.prefill.flashqla's _C facade does not support "
+            ):
+                raise
+            logger.warning_once(
+                "PLA FlashQLA does not support this device. "
+                "Using Triton/FLA for GDN prefill."
+            )
+            _resolved = True
+            return
         except ImportError:
             logger.warning_once(
                 "VLLM_SAIL_USE_PLA is enabled but the PPU `pla` prefill package "
@@ -87,7 +100,20 @@ def _resolve_sail_cuda_pla_prefill() -> None:
             )
             return
 
-        _chunk_fwd_fn = chunk_gated_delta_rule_fwd
+        import inspect
+        from functools import partial
+
+        # Dense GDN continuation consumes the fifth return value. Newer PLA
+        # defaults to indexed inference and returns an empty placeholder even
+        # with output_final_state=True. Older builds lack this keyword.
+        try:
+            params = inspect.signature(chunk_gated_delta_rule_fwd).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "is_inference" in params:
+            _chunk_fwd_fn = partial(chunk_gated_delta_rule_fwd, is_inference=False)
+        else:
+            _chunk_fwd_fn = chunk_gated_delta_rule_fwd
         _supported_head_configs = SUPPORTED_HEAD_CONFIGS
         _resolved = True
         logger.info_once(

@@ -55,7 +55,6 @@ EXPECTED_MODULES = {
     "llama4",
     "minimax_m3",
     "minimax_m3_msa",
-    "minimax_m3_ops",
     "moe_marlin_gate",
     "qwen3_fused_quant",
     "qwen3_moe",
@@ -96,7 +95,7 @@ def _registration_calls(tree: ast.AST) -> list[ast.Call]:
     """@patch providers plus module-style ``PatchRecord`` registrations.
 
     Most model patches replace a callable via ``@patch``; a module-preload
-    patch (e.g. minimax_m3_ops) instead registers a ``PatchRecord`` directly
+    patch instead registers a ``PatchRecord`` directly
     because its target cannot be imported without a temporary stub. Both must
     carry well-formed metadata, so the audit covers both registration forms.
     """
