@@ -17,6 +17,12 @@ from vllm_sail.patch.enhancement import cumem
 from vllm_sail.patch.enhancement import pynccl  # noqa: F401  (before communicators)
 from vllm_sail.patch.enhancement import import_gates  # noqa: F401  (before kernel consumers)
 from vllm_sail.patch.enhancement import custom_op_dispatch  # noqa: F401
+from vllm_sail.patch.enhancement import minimax_m3_ops
+
+# DSpark imports the MiniMax package during attention registration. Its
+# optional CuTe dependency must already be guarded at that point.
+minimax_m3_ops.install()
+
 from vllm_sail.patch.enhancement import attention  # noqa: F401  (needs custom_op_dispatch)
 from vllm_sail.patch.enhancement import fused_act  # noqa: F401  (needs custom_op_dispatch)
 from vllm_sail.patch.enhancement import compressed_tensors_ppu
