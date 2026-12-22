@@ -165,7 +165,20 @@ gh workflow run ppu-accuracy-nightly.yaml --ref "$BRANCH" \
   -f models=upstream_reuse -f notify=false
 ```
 
-## Qualification at the pinned revision
+## KV Transfer qualification at `6404946911`
+
+The CPU inventory covers TP slicing and hybrid Mooncake transfers.
+[`test_kv_load_failure_recovery.py`](https://github.com/vllm-project/vllm/blob/640494691105186c785f5d8839e9903379a0d2d1/tests/v1/kv_connector/unit/test_kv_load_failure_recovery.py#L1025-L1065)
+is temporarily excluded in full. Its four new recomputation cases start an
+OPT engine. The engine requests 160 MiB of shared memory and the CPU runner
+provides 64 MiB. The other 38 cases passed, but reuse requires the whole file
+to pass.
+
+To restore the file, run all 42 cases offline with sufficient shared memory
+and a complete `facebook/opt-125m` snapshot, including weights and tokenizer.
+Remove the config-only redirect for this file when using the snapshot.
+
+## Earlier qualification at `974bded893`
 
 At [`974bded893`](https://github.com/vllm-project/vllm/tree/974bded893a932e06b62e25f64b61b079d642c52),
 the two qualification rounds covered 72 candidate files with the PR image
@@ -183,7 +196,7 @@ skipped file stays outside the inventories until the entire file qualifies.
 | GDN | 2 | 0 | 2 | 52 | 0 |
 | Quantization | 2 | 0 | 2 | 1138 | 0 |
 
-KV Transfer exercises TP shard reconstruction and failed receive recovery
+KV Transfer covered TP shard reconstruction and failed receive recovery
 on CPU. MoE Routing checks router outputs and per-expert token counts on a
 single M890. Cross-host transport and expert communication require separate
 integration tests. The GDN files compare packed decode and gating updates
