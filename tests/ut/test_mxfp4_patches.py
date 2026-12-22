@@ -743,6 +743,56 @@ def test_oracle_round_up_sizes_32_on_ppu_backends(
     assert state.upstream_round_up == [("DEEPGEMM_MXFP4", 2881, 2881)]
 
 
+@pytest.mark.parametrize(
+    "k,columns,expected",
+    [(256, 8, 8), (288, 10, 9), (384, 12, 12), (288, 12, 12)],
+)
+def test_ppu17_strips_only_the_unpaired_scale_byte(k, columns, expected):
+    class Raw:
+        dtype = "uint16"
+
+        def __init__(self, size):
+            self.shape = (4, 5120, size)
+
+        def contiguous(self):
+            return self
+
+        def view(self, dtype):
+            assert dtype == "uint8"
+            return self
+
+        def __getitem__(self, key):
+            assert key[0] is Ellipsis
+            return Raw(key[1].stop)
+
+    def transform(sf, n, logical_k, recipe, *, num_groups):
+        assert (n, logical_k, recipe, num_groups) == (5120, k, (1, 32), 4)
+        return sf.shape[-1]
+
+    dg = SimpleNamespace(transform_sf_into_required_layout=transform)
+    source = "vllm_sail/utils/deep_gemm.py"
+    namespace = {
+        "_lazy_init": lambda: None,
+        "importlib": SimpleNamespace(import_module=lambda _: dg),
+        "torch": SimpleNamespace(uint8="uint8", uint16="uint16"),
+        "_mxfp4_e8m0_scales_to_fp32": lambda raw: raw,
+    }
+    namespace["_decode_mxfp4_scale_pairs"] = function(
+        source, "_decode_mxfp4_scale_pairs", namespace
+    )
+    pack = function(source, "mxfp4_scales_to_ppu17_packed", namespace)
+    direct = function(source, "_ppu17_unified_fp4_operands", namespace)
+    weight = SimpleNamespace(dtype="int8", shape=(4, 5120, k // 2))
+    activation = SimpleNamespace(dtype="int8", shape=(7, k // 2))
+    assert pack(Raw(columns), weight) == expected
+    (_, a_sf), (_, b_sf) = direct((activation, Raw(columns)), (weight, Raw(columns)))
+    assert a_sf.shape[-1] == b_sf.shape[-1] == expected
+    raw = SimpleNamespace(dtype="uint8")
+    packed = SimpleNamespace(dtype="int32")
+    (_, a_sf), (_, b_sf) = direct((activation, raw), (weight, packed))
+    assert a_sf is raw and b_sf is packed
+
+
 @pytest.mark.parametrize("separated", [False, True])
 def test_weight_conversion_preserves_upstream_layout_choice(separated):
     """Non-PPU backends must receive the caller's AITER layout selection."""
