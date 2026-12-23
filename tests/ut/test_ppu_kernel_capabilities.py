@@ -1220,6 +1220,9 @@ def test_sm90_fa4_fp8_kv_requires_equal_d512(modules, head_size, head_size_v, ex
     )
     load_patch("vllm_sail/patch/enhancement/attention/fa_utils.py")
     provider.get_flash_attn_version = lambda **kw: 4
-    assert provider.flash_attn_supports_kv_cache_dtype(
-        "fp8_e4m3", head_size=head_size, head_size_v=head_size_v
-    ) is expected
+    assert (
+        provider.flash_attn_supports_kv_cache_dtype(
+            "fp8_e4m3", head_size=head_size, head_size_v=head_size_v
+        )
+        is expected
+    )

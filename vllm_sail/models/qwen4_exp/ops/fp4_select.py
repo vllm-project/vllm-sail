@@ -243,7 +243,10 @@ def warmup_qsa_mqa_paged_decode(
     """
     del page_table, max_num_reqs, max_num_batched_tokens
     require_fp4_mqa_avg_logits()
-    if num_heads not in FP4_AVG_NUM_HEADS_SUPPORTED or head_dim != MXFP4_LOGICAL_HEAD_DIM:
+    if (
+        num_heads not in FP4_AVG_NUM_HEADS_SUPPORTED
+        or head_dim != MXFP4_LOGICAL_HEAD_DIM
+    ):
         raise NotImplementedError(
             "DeepGEMM's FP4 average MQA logits kernels score "
             f"{FP4_AVG_NUM_HEADS_SUPPORTED} heads of {MXFP4_LOGICAL_HEAD_DIM} "
@@ -264,18 +267,14 @@ def warmup_qsa_mqa_paged_decode(
         dtype=torch.int8,
         device=device,
     )
-    q_sf = torch.zeros(
-        (_MAX_PAGED_NEXT_N, num_heads), dtype=torch.int32, device=device
-    )
+    q_sf = torch.zeros((_MAX_PAGED_NEXT_N, num_heads), dtype=torch.int32, device=device)
 
     profiles: list[tuple[int, int]] = []
     for next_n in range(1, min(max_decode_query_len, _MAX_PAGED_NEXT_N) + 1):
         context_lens = torch.ones((1, next_n), dtype=torch.int32, device=device)
         fp4_paged_mqa_avg_logits(
             (
-                q_values[:next_n].view(
-                    1, next_n, num_heads, MXFP4_PACKED_HEAD_DIM
-                ),
+                q_values[:next_n].view(1, next_n, num_heads, MXFP4_PACKED_HEAD_DIM),
                 q_sf[:next_n].view(1, next_n, num_heads),
             ),
             page,
