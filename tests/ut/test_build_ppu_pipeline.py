@@ -1274,13 +1274,12 @@ def test_runtime_lanes_upgrade_transformers_before_verifying_image_stack(
     assert "5.17.0" not in transformers[0].specifier
     assert "5.15.0" not in transformers[0].specifier
     assert "5.20.0" not in transformers[0].specifier
-    for filename in ("dev.txt", "ppu.txt"):
-        expected = next(
-            req
-            for req in requirements(ROOT / "requirements" / filename)
-            if req.name == "transformers"
-        )
-        assert transformers[0].specifier == expected.specifier
+    dev = next(
+        req
+        for req in requirements(ROOT / "requirements/dev.txt")
+        if req.name == "transformers"
+    )
+    assert transformers[0].specifier == dev.specifier
 
 
 @pytest.mark.parametrize(

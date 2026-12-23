@@ -14,6 +14,8 @@ from email.parser import Parser
 from pathlib import Path, PurePosixPath
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from vllm_sail.native import resources
 
@@ -192,6 +194,20 @@ def test_built_wheel_and_sdist_are_self_contained(tmp_path: Path) -> None:
         )
         assert metadata["Name"] == "vllm-sail"
         assert metadata["Version"] == "0.0.0"
+        runtime = {
+            canonicalize_name(req.name): req.specifier
+            for req in map(Requirement, metadata.get_all("Requires-Dist"))
+            if req.marker is None
+        }
+        for name in (
+            "apache-tvm-ffi",
+            "fastsafetensors",
+            "tokenspeed-mla",
+            "transformers",
+            "deep-gemm",
+            "deep-select",
+        ):
+            assert not runtime[name], name
         _assert_wheel_licenses(archive, root)
         config_paths = {
             path.relative_to(root).as_posix()

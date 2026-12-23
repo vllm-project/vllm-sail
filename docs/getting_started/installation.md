@@ -19,7 +19,10 @@ Use an SDK environment with the following components installed together:
 
 Obtain the SDK and its Python packages through your PPU software distribution.
 Use a matched set of libraries for the active SAIL PyTorch build. The plugin's
-Python requirements do not install the SDK.
+Python requirements do not install the SDK. This branch leaves runtime package
+versions to the environment. Use the package index and constraints supplied
+with your SDK, including matching PPU builds of DeepGEMM and DeepSelect.
+Plugin registration requires a Transformers build with `Glm5NextTextConfig`.
 
 Activate that environment, then set paths for your installation:
 
