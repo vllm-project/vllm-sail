@@ -43,7 +43,7 @@ build with the `ppu_sdk_version` argument. The supported release baseline is
 The generator uses SDK 2.2 spellings for reproducible output across build
 hosts. For SDK 2.3, CMake detects `sail/cub/util_namespace.cuh` in the selected
 toolkit and adds its `sail/` include root to HG compilation. The forced
-`ppu_kernel_compat.h` header adapts the CUB and cooperative groups namespaces,
+`ppu_kernel_compat.h` header adapts the CUB, Thrust and cooperative groups namespaces,
 CUB version check and pipeline primitives. BF16 conversions use the SDK's
 backward-compatible names.
 

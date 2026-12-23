@@ -5,10 +5,13 @@
 #ifdef VLLM_SAIL_SDK_NAMESPACED_HEADERS
 #include <sail/cub/util_namespace.cuh>
 #include <sail/cooperative_groups.h>
+#include <sail/thrust/complex.h>
 #include <hggc_pipeline_primitives.h>
 
 namespace cub = SAIL_CUB_NS_QUALIFIER;
 namespace cooperative_groups = ::sail::cooperative_groups;
+// Torch 2.14's headeronly/util/complex.h still uses thrust::complex.
+namespace thrust = SAIL_THRUST_NS_QUALIFIER;
 
 // cub_helpers.h checks the version after including cub/cub.cuh.
 #define CUB_VERSION SAIL_CUB_VERSION

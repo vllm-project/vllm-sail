@@ -838,6 +838,12 @@ def test_extension_options_survive_torch_config(
     )
     (root / "cub/cub.cuh").write_text(f"#define {prefix}CUB_VERSION 200800\n")
     (root / "cub/block/block_scan.cuh").touch()
+    (root / "thrust").mkdir()
+    (root / "thrust/complex.h").write_text(
+        "#pragma once\n"
+        f"#define {prefix}THRUST_NS_QUALIFIER ::{namespace}thrust\n"
+        f"namespace {namespace}thrust {{ template<class T> struct complex {{}}; }}\n"
+    )
     (root / "cooperative_groups").mkdir()
     (root / "cooperative_groups.h").write_text(
         f"#pragma once\nnamespace {namespace}cooperative_groups {{ struct Group {{}}; }}\n"
@@ -878,6 +884,7 @@ def test_extension_options_survive_torch_config(
         '#include "owned_header.h"\n'
         "static_assert(PLUGIN_HEADER == 1);\n"
         "#include <cub/cub.cuh>\n#include <cub/block/block_scan.cuh>\n"
+        "#include <thrust/complex.h>\nusing Complex = thrust::complex<float>;\n"
         "#include <cooperative_groups.h>\n#include <cooperative_groups/reduce.h>\n"
         "#include <hggc_pipeline_primitives.h>\n"
         "static_assert(CUB_VERSION == 200800);\n"
