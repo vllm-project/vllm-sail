@@ -397,6 +397,26 @@ def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
     assert "--enable-prefix-caching" not in resolved_dpep["flags"]
 
 
+@pytest.mark.parametrize(
+    ("variant", "tp_size", "kv_dtype"),
+    [("bf16_810e", 16, "auto"), ("w8a8_int8", 8, "bfloat16")],
+)
+def test_resolve_minimax_m3_810e_prefill(
+    variant: str, tp_size: int, kv_dtype: str
+) -> None:
+    recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.yaml"
+    resolved = ppu_recipe.resolve_recipe(recipe, variant=variant, preset="prefill")
+    assert resolved["hardware"] == "zhenwu_810e"
+    assert resolved["ppu_count"] == tp_size
+    flags = resolved["flags"]
+    assert flags[flags.index("--tensor-parallel-size") + 1] == str(tp_size)
+    assert flags.count("--kv-cache-dtype") == 1
+    assert flags[flags.index("--kv-cache-dtype") + 1] == kv_dtype
+    assert flags[flags.index("--max-model-len") + 1] == "auto"
+    if variant == "w8a8_int8":
+        assert resolved["server_env"]["VLLM_SAIL_MINIMAX_M3_MSA"] == "0"
+
+
 def test_resolve_minimax_reproduces_the_retired_catalog_case() -> None:
     recipe = RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.yaml"
     policy = POLICY_DIR / "models" / "minimax-m3.yaml"
@@ -426,6 +446,7 @@ def test_resolve_minimax_reproduces_the_retired_catalog_case() -> None:
     # band of the Nightly model_sanity run.
     flags = resolved_ms["flags"]
     assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
+    assert flags[flags.index("--kv-cache-dtype") + 1] == "fp8"
     assert flags[flags.index("--distributed-timeout-seconds") + 1] == "3600"
     assert flags[flags.index("--cpu-distributed-timeout-seconds") + 1] == "3600"
     assert "--enable-prefix-caching" in flags
