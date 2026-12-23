@@ -107,6 +107,14 @@ function(ppu_add_extension target)
   target_include_directories(${target} PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/csrc/upstream"
       "${CMAKE_CURRENT_SOURCE_DIR}/csrc")
+  # SDK 2.3 moved CUB and cooperative groups under sail/. Keep the original
+  # include spellings in the ported kernels. HG cannot reliably use __has_include.
+  if(EXISTS "${HGGCToolkit_INCLUDE_DIR}/sail/cub/util_namespace.cuh")
+    target_include_directories(${target} BEFORE PRIVATE
+      "$<$<COMPILE_LANGUAGE:HG>:${HGGCToolkit_INCLUDE_DIR}/sail>")
+    target_compile_definitions(${target} PRIVATE
+      "$<$<COMPILE_LANGUAGE:HG>:VLLM_SAIL_SDK_NAMESPACED_HEADERS=1>")
+  endif()
   target_compile_definitions(${target} PRIVATE ${PPU_DEFINES})
   # Supply sailify compatibility gates; SHELL: keeps the -include operand paired.
   target_compile_options(${target} PRIVATE

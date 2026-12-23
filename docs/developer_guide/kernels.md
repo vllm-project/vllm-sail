@@ -36,8 +36,16 @@ the compiled set also requires device validation.
 ## Regenerate upstream kernels
 
 Use a vLLM checkout at the manifest's exact `upstream_ref`, matching
-[the verified pin](../../.github/vllm-main-verified.commit), and make sailify
-available. The supported release baseline is `v0.34.0`.
+[the verified pin](../../.github/vllm-main-verified.commit), and a sailify
+build with the `ppu_sdk_version` argument. The supported release baseline is
+`v0.34.0`.
+
+The generator uses SDK 2.2 spellings for reproducible output across build
+hosts. For SDK 2.3, CMake detects `sail/cub/util_namespace.cuh` in the selected
+toolkit and adds its `sail/` include root to HG compilation. The forced
+`ppu_kernel_compat.h` header adapts the CUB and cooperative groups namespaces,
+CUB version check and pipeline primitives. BF16 conversions use the SDK's
+backward-compatible names.
 
 ```bash
 export PYTHONPATH=/path/to/sailify${PYTHONPATH:+:$PYTHONPATH}

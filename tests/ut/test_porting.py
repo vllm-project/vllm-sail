@@ -44,7 +44,14 @@ def test_sailify_completes_fp8_intrinsics(tmp_path, monkeypatch, suffix):
     # Sailify 1.0.0 leaves these intrinsics unchanged. Exercise the production
     # adapter with that behaviour, without importing sailify in the merge gate.
     module = ModuleType("sailify.sailify_python")
-    module.sailify_extra_files_recursive = lambda *args, **kwargs: None
+
+    def translate(root, *, includes, install_ppu_compat, ppu_sdk_version):
+        assert root == str(tmp_path)
+        assert includes == ["fp8.cuh"]
+        assert not install_ppu_compat
+        assert ppu_sdk_version == (2, 2)
+
+    module.sailify = translate
     monkeypatch.setitem(sys.modules, "sailify", ModuleType("sailify"))
     monkeypatch.setitem(sys.modules, "sailify.sailify_python", module)
     old, new = f"__nv_cvt_{suffix}", f"__hg_cvt_{suffix}"

@@ -134,17 +134,21 @@ class TranslatedCorpus:
 def sailify_translator(dest_root: Path, files: Sequence[Path]) -> None:
     """Translate CUDA to HGGC with ``t-head/sailify``, in place."""
     try:
-        from sailify.sailify_python import sailify_extra_files_recursive
+        from sailify.sailify_python import sailify
     except ImportError as exc:  # pragma: no cover - needs the real tool
         raise PortError(
             "porting a kernel corpus requires the sailify translator; clone "
             "https://github.com/t-head/sailify and put it on PYTHONPATH (or "
             "install it) before running this tool"
         ) from exc
-    sailify_extra_files_recursive(
+    # The manifest already selected the include closure. Keep a single corpus
+    # in 2.2 spelling even when the generator host has SDK 2.3 installed.
+    # CMake and ppu_kernel_compat.h select the installed SDK at compile time.
+    sailify(
         str(dest_root),
-        [str(path) for path in files],
-        header_include_dirs=[str(dest_root)],
+        includes=[path.relative_to(dest_root).as_posix() for path in files],
+        install_ppu_compat=False,
+        ppu_sdk_version=(2, 2),
     )
     for path in files:
         source = path.read_text(encoding="utf-8")

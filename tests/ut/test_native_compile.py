@@ -806,8 +806,9 @@ def test_ppu_compat_keeps_the_sdk_umbrella_when_the_sdk_is_visible(
 
 @pytest.mark.parametrize("torch_force_include", [False, True])
 @pytest.mark.parametrize("hg_standard", [17, 20])
+@pytest.mark.parametrize("sail_layout", [False, True], ids=["sdk22", "sdk23"])
 def test_extension_options_survive_torch_config(
-    tmp_path: Path, torch_force_include: bool, hg_standard: int
+    tmp_path: Path, torch_force_include: bool, hg_standard: int, sail_layout: bool
 ) -> None:
     cmake = _tool("cmake")
     compiler = _tool("c++")
@@ -818,16 +819,37 @@ def test_extension_options_survive_torch_config(
     )
     # Model the SDK namespace contract. Compile
     # our real compatibility headers, with no SDK or torch dependency in the gate.
-    csrc = tmp_path / "csrc"
-    (csrc / "cub").mkdir(parents=True)
-    (csrc / "cub/util_namespace.cuh").write_text(
+    sdk = tmp_path / "sdk include"
+    root = sdk / "sail" if sail_layout else sdk
+    prefix = "SAIL_" if sail_layout else ""
+    namespace = "sail::" if sail_layout else ""
+    pipeline = "__hggc_pipeline" if sail_layout else "__pipeline"
+    (root / "cub/block").mkdir(parents=True)
+    (root / "cub/util_namespace.cuh").write_text(
         "#pragma once\n"
-        "#ifdef CUB_WRAPPED_NAMESPACE\n"
-        "namespace CUB_WRAPPED_NAMESPACE { namespace cub { struct Scan {}; } }\n"
-        "#define CUB_NS_QUALIFIER ::CUB_WRAPPED_NAMESPACE::cub\n"
-        "#else\nnamespace cub { struct Scan {}; }\n#endif\n",
+        f"#ifdef {prefix}CUB_WRAPPED_NAMESPACE\n"
+        f"#define {prefix}CUB_NS_QUALIFIER ::{prefix}CUB_WRAPPED_NAMESPACE::{namespace}cub\n"
+        f"namespace {prefix}CUB_WRAPPED_NAMESPACE::{namespace}cub {{ struct Scan {{}}; }}\n"
+        "#else\n"
+        f"#define {prefix}CUB_NS_QUALIFIER ::{namespace}cub\n"
+        f"namespace {namespace}cub {{ struct Scan {{}}; }}\n"
+        "#endif\n",
         encoding="utf-8",
     )
+    (root / "cub/cub.cuh").write_text(f"#define {prefix}CUB_VERSION 200800\n")
+    (root / "cub/block/block_scan.cuh").touch()
+    (root / "cooperative_groups").mkdir()
+    (root / "cooperative_groups.h").write_text(
+        f"#pragma once\nnamespace {namespace}cooperative_groups {{ struct Group {{}}; }}\n"
+    )
+    (root / "cooperative_groups/reduce.h").touch()
+    (sdk / "hggc_pipeline_primitives.h").write_text(
+        "#pragma once\n"
+        f"void {pipeline}_memcpy_async(void*, const void*, int) {{}}\n"
+        f"void {pipeline}_commit() {{}}\nvoid {pipeline}_wait_prior(int) {{}}\n"
+    )
+    csrc = tmp_path / "csrc"
+    csrc.mkdir()
     for header in ("ppu_kernel_compat.h", "ppu_compat.h"):
         shutil.copyfile(ROOT / "csrc" / header, csrc / header)
     # Plugin headers must win over same-named upstream headers.
@@ -848,14 +870,22 @@ def test_extension_options_survive_torch_config(
     (tmp_path / "binding.cpp").write_text(
         torch_gate + "static_assert(COMPATIBLE_VERSION == 13000);\n"
         "static_assert(__cplusplus == 202002L);\n"
-        "#ifdef CUB_NS_QUALIFIER\n#error HG headers leaked into CXX\n#endif\n",
+        "#if defined(CUB_NS_QUALIFIER) || defined(SAIL_CUB_NS_QUALIFIER)\n"
+        "#error HG headers leaked into CXX\n#endif\n",
         encoding="utf-8",
     )
     (tmp_path / "kernel.hg").write_text(
         '#include "owned_header.h"\n'
         "static_assert(PLUGIN_HEADER == 1);\n"
-        "#include <cub/util_namespace.cuh>\n"
+        "#include <cub/cub.cuh>\n#include <cub/block/block_scan.cuh>\n"
+        "#include <cooperative_groups.h>\n#include <cooperative_groups/reduce.h>\n"
+        "#include <hggc_pipeline_primitives.h>\n"
+        "static_assert(CUB_VERSION == 200800);\n"
         "using Scan = cub::Scan;\n"
+        "namespace cg = cooperative_groups;\nusing Group = cg::Group;\n"
+        "void copy(void *dst, const void *src) {\n"
+        "  __pipeline_memcpy_async(dst, src, 16);\n"
+        "  __pipeline_commit(); __pipeline_wait_prior(0);\n}\n"
         "#ifndef ENABLE_FP8\n#error FP8 conversions are disabled\n#endif\n"
         "#if defined(__HGGC_NO_HALF_OPERATORS__) || defined(__HGGC_NO_HALF_CONVERSIONS__)"
         " || defined(__HGGC_NO_HALF2_OPERATORS__)"
@@ -908,7 +938,7 @@ set(CMAKE_HG_INFORMATION_LOADED TRUE)
     torch_options = (
         "target_compile_options(torch INTERFACE -include "
         f'"{torch_include.as_posix()}/torch_force_include.h")\n'
-        "target_compile_definitions(torch INTERFACE CUB_WRAPPED_NAMESPACE=at_cuda_detail)"
+        f"target_compile_definitions(torch INTERFACE {prefix}CUB_WRAPPED_NAMESPACE=at_cuda_detail)"
         if torch_force_include
         else ""
     )
@@ -925,6 +955,8 @@ set(CMAKE_HG_FLAGS "-std=c++${{CMAKE_HG_STANDARD}} -std=c++17 -D__HGGC_NO_HALF_O
 set(PPU_EXT_OUTPUT_DIR "${{CMAKE_BINARY_DIR}}/extensions")
 add_library(torch INTERFACE)
 add_library(HGGC::toolkit INTERFACE IMPORTED)
+set(HGGCToolkit_INCLUDE_DIR "{sdk.as_posix()}")
+target_include_directories(HGGC::toolkit INTERFACE "${{HGGCToolkit_INCLUDE_DIR}}")
 {torch_options}
 function(Python_add_library target kind soabi)
   add_library(${{target}} ${{kind}} ${{ARGN}})
