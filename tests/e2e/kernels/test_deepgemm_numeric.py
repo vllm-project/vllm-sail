@@ -10,6 +10,7 @@ operator                   chips       marker
 bf16 dense / grouped       810E, 890P  ``ppu``
 w8a8-int8 DeepGEMM         810E, 890P  ``ppu``
 w8a8-int8 ACEXT            810E only   ``cap80``
+w4a8-int8 SiTU             810E only   ``cap80``
 w8a8-fp8 (channel/block)   890P only   ``cap89``
 mxfp4 grouped              890P only   ``cap89``
 =========================  ==========  =======================
@@ -372,6 +373,79 @@ def test_m_grouped_int8_gemm_nt_nopad(tokens, experts, n, k):
         ref.dequant_int8(x_q, x_s), ref.dequant_int8(w_q, w_s), expert_ids
     )
     ref.assert_close(out, expected, "int8")
+
+
+@pytest.mark.cap80
+def test_mixed_precision_w4_situ(monkeypatch):
+    """Check the Kimi-K3 local TP4 shape, checkpoint ordering and both GEMMs."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    from vllm_sail.model_executor.layers.quantization.mixed_precision_w4 import (
+        MixedPrecisionW4Config,
+        SituW4AInt8MoEMethod,
+    )
+
+    monkeypatch.delenv("VLLM_SAIL_MOE_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_PPU_MOE_BACKEND", raising=False)
+    experts, hidden, inter = 4, 3584, 768
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        init_workspace_manager(torch.device("cuda", torch.cuda.current_device()))
+        moe = FusedMoEConfig(
+            num_experts=experts,
+            experts_per_token=2,
+            hidden_dim=hidden,
+            intermediate_size=inter,
+            num_local_experts=experts,
+            num_logical_experts=experts,
+            activation=MoEActivation.SITU,
+            activation_situ_beta=4.0,
+            activation_situ_linear_beta=25.0,
+            device="cuda",
+            routing_method=RoutingMethodType.Default,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=torch.bfloat16,
+        )
+        method = SituW4AInt8MoEMethod(MixedPrecisionW4Config(), moe)
+        layer = torch.nn.Module()
+        layer.activation = moe.activation
+        layer.global_num_experts = experts
+        layer.expert_map = None
+        layer.apply_router_weight_on_input = False
+        layer._expert_routing_tables = lambda: None
+        method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
+        generator = _generator(301)
+        order = torch.tensor([0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15])
+        weights = []
+        for name in ("w13", "w2"):
+            packed = getattr(layer, name + "_weight")
+            scale = getattr(layer, name + "_weight_scale")
+            e, n, k_half = packed.shape
+            values = torch.randint(-8, 8, (e, n, 2 * k_half), generator=generator)
+            plain = ref.pack_int4_along_last(values)
+            packed.copy_(plain.view(-1, 16).index_select(1, order).view_as(packed))
+            scale.uniform_(0.002, 0.006, generator=generator)
+            weights.append(values.float() * scale)
+
+        x = _randn(4, hidden, seed=302)
+        ids = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3]], dtype=torch.int32)
+        routing = torch.tensor([[0.25, 0.75]] * 4, dtype=torch.float32)
+        expected = torch.zeros_like(x, dtype=torch.float32)
+        for i in range(experts):
+            gate, up = (x.float() @ weights[0][i].T).chunk(2, dim=-1)
+            activated = 4 * (gate / 4).tanh() * gate.sigmoid() * 25 * (up / 25).tanh()
+            row_weights = ((ids == i) * routing).sum(-1, keepdim=True)
+            expected += (activated @ weights[1][i].T) * row_weights
+        method.process_weights_after_loading(layer)
+        actual = method.apply(layer, x, routing, ids, None, None)
+        assert actual.shape == expected.shape and actual.dtype == torch.bfloat16
+        assert ((actual.float() - expected).norm() / expected.norm()).item() < 0.05
 
 
 # ---------------------------------------------------------------------------

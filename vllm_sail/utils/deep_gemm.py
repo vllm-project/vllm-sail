@@ -201,6 +201,8 @@ _grouped_masked_impl: Callable[..., Any] | None = None
 _int8_gemm_nt_impl: Callable[..., Any] | None = None
 _int8_einsum_impl: Callable[..., Any] | None = None
 _int8_grouped_nopad_impl: Callable[..., Any] | None = None
+_int8_int4_grouped_nopad_impl: Callable[..., Any] | None = None
+_preprocess_a8w4_weight_impl: Callable[..., Any] | None = None
 _int8_grouped_masked_impl: Callable[..., Any] | None = None
 _bf16_gemm_nt_impl: Callable[..., Any] | None = None
 _bf16_grouped_nopad_impl: Callable[..., Any] | None = None
@@ -257,6 +259,7 @@ def _lazy_init() -> None:
     global _grouped_masked_impl, _fp8_grouped_nopad_impl
     global _int8_gemm_nt_impl, _int8_einsum_impl
     global _int8_grouped_nopad_impl, _int8_grouped_masked_impl
+    global _int8_int4_grouped_nopad_impl, _preprocess_a8w4_weight_impl
     global _bf16_gemm_nt_impl
     global _bf16_grouped_nopad_impl, _bf16_grouped_masked_impl
     global _fp4_grouped_nopad_impl, _fp4_grouped_fused_impl, _fp4_grouped_masked_impl
@@ -296,6 +299,7 @@ def _lazy_init() -> None:
         or _int8_gemm_nt_impl is not None
         or _int8_einsum_impl is not None
         or _int8_grouped_nopad_impl is not None
+        or _int8_int4_grouped_nopad_impl is not None
         or _int8_grouped_masked_impl is not None
         or _bf16_gemm_nt_impl is not None
         or _bf16_grouped_nopad_impl is not None
@@ -371,6 +375,10 @@ def _lazy_init() -> None:
     _int8_grouped_nopad_impl = getattr(
         _dg, "m_grouped_gemm_int8_int8_bf16_nt_nopad", None
     )
+    _int8_int4_grouped_nopad_impl = getattr(
+        _dg, "m_grouped_gemm_int8_int4_bf16_nt_nopad", None
+    )
+    _preprocess_a8w4_weight_impl = getattr(_dg, "preprocess_a8w4_weight", None)
     _int8_grouped_masked_impl = getattr(
         _dg, "m_grouped_gemm_int8_int8_bf16_nt_masked", None
     )
@@ -496,6 +504,29 @@ def m_grouped_int8_gemm_nt_nopad(*args, **kwargs):
     if _int8_grouped_nopad_impl is None:
         return _missing(*args, **kwargs)
     return _int8_grouped_nopad_impl(*args, **kwargs)
+
+
+def has_int8_int4_grouped_gemm() -> bool:
+    if not is_deep_gemm_supported():
+        return False
+    _lazy_init()
+    return _preprocess_a8w4_weight_impl is not None and (
+        _int8_int4_grouped_nopad_impl is not None
+    )
+
+
+def preprocess_a8w4_weight(weight: torch.Tensor) -> torch.Tensor:
+    _lazy_init()
+    if _preprocess_a8w4_weight_impl is None:
+        return _missing()
+    return _preprocess_a8w4_weight_impl(weight)
+
+
+def m_grouped_int8_int4_gemm_nt_nopad(*args, **kwargs):
+    _lazy_init()
+    if _int8_int4_grouped_nopad_impl is None:
+        return _missing()
+    return _int8_int4_grouped_nopad_impl(*args, **kwargs)
 
 
 def int8_m_grouped_gemm_nt_masked(*args, **kwargs):
@@ -1561,6 +1592,9 @@ __all__ = [
     "bf16_gemm_nt",
     "bf16_dense_linear",
     "m_grouped_int8_gemm_nt_nopad",
+    "has_int8_int4_grouped_gemm",
+    "preprocess_a8w4_weight",
+    "m_grouped_int8_int4_gemm_nt_nopad",
     "int8_m_grouped_gemm_nt_masked",
     "m_grouped_bf16_gemm_nt_nopad",
     "bf16_m_grouped_gemm_nt_masked",

@@ -30,7 +30,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
@@ -173,6 +173,8 @@ class MixedPrecisionW4Config(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return self.get_int8_channelwise_quant_method(layer, prefix)
+            if layer.moe_config.activation == MoEActivation.SITU:
+                return SituW4AInt8MoEMethod(self, layer.moe_config)
             logger.info_once("Using PPU W4AInt8MoEMethod")
             return W4AInt8MoEMethod(self, layer.moe_config)
         return None
@@ -328,3 +330,117 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         )
 
         return output
+
+
+def _prepare_situ_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Restore K order before DeepGEMM packs each expert for INT8 x INT4."""
+    from vllm_sail.utils.deep_gemm import preprocess_a8w4_weight
+
+    if weight.ndim != 3 or weight.dtype != torch.int8 or weight.size(-1) % 16:
+        raise ValueError("mixed_precision_w4 needs packed INT4 with K divisible by 32")
+    packed = weight.view(torch.uint8)
+    # A full Kimi-K3 expert bank can exceed 2 GiB. Reuse its storage and
+    # bound temporary memory by transforming independent experts in chunks.
+    for chunk in packed.split(32):
+        # The checkpoint transposes pairs of bytes within each 32-value
+        # group. Undo that permutation while preserving the signed nibbles.
+        groups = chunk.unflatten(-1, (-1, 4, 2, 2))
+        plain = groups.transpose(-3, -2).reshape(chunk.shape).contiguous()
+        prepared = preprocess_a8w4_weight(plain)
+        if prepared.shape != chunk.shape or prepared.dtype != packed.dtype:
+            raise ValueError("Unexpected DeepGEMM INT4 weight layout")
+        chunk.copy_(prepared)
+    return packed
+
+
+class SituW4AInt8MoEMethod(W4AInt8MoEMethod):
+    """Use the modular SiTU activation between 810E packed W4A8 GEMMs."""
+
+    def __init__(self, quant_config: MixedPrecisionW4Config, moe: FusedMoEConfig):
+        from vllm.platforms import current_platform
+
+        from vllm_sail import envs
+        from vllm_sail.utils.deep_gemm import has_int8_int4_grouped_gemm
+
+        super().__init__(quant_config, moe)
+        if (
+            not current_platform.is_ppu()
+            or not current_platform.is_device_capability((8, 0))
+            or moe.in_dtype != torch.bfloat16
+            or moe.activation != MoEActivation.SITU
+            or moe.activation_situ_beta is None
+            or moe.use_ep
+            or moe.use_batched_activation_format
+            or moe.has_bias
+            or moe.is_lora_enabled
+            or quant_config.weight_block_size is not None
+            or moe.hidden_dim % 32
+            or moe.intermediate_size_per_partition % 32
+            or moe.moe_backend not in ("auto", "ppu_deep_gemm")
+            or envs.VLLM_SAIL_MOE_BACKEND not in (None, "deepgemm")
+        ):
+            raise ValueError(
+                "mixed_precision_w4 SiTU requires 810E BF16, a SiTU beta, "
+                "per-channel weights with dimensions divisible by 32, standard "
+                "layout without EP, bias or LoRA, and --moe-backend "
+                "ppu_deep_gemm or auto"
+            )
+        if not has_int8_int4_grouped_gemm():
+            raise RuntimeError(
+                "mixed_precision_w4 SiTU requires DeepGEMM preprocess_a8w4_weight "
+                "and m_grouped_gemm_int8_int4_bf16_nt_nopad"
+            )
+        logger.info_once("Using PPU DeepGEMM W4A8 INT8 with SiTU")
+
+    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+
+        from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+            PPUDeepGemmExperts,
+        )
+
+        if layer.apply_router_weight_on_input:
+            raise ValueError("mixed_precision_w4 SiTU requires output routing weights")
+        for name in ("w13_weight", "w2_weight"):
+            replace_parameter(layer, name, _prepare_situ_weight(getattr(layer, name)))
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.moe_kernel = make_moe_kernel(
+            self.moe_quant_config,
+            self.moe,
+            PPUDeepGemmExperts,
+            routing_tables=layer._expert_routing_tables(),
+        )
+
+    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+        return FusedMoEQuantConfig.make(
+            quant_dtype=torch.int8,
+            weight_dtype="int4",
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
+
+    def apply(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: "SharedExperts | None",
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
