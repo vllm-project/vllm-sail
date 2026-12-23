@@ -80,11 +80,29 @@ variants:
     golden_model_key: kimi_k3_w4a8_int8
     served_name: kimi-k3-w4a8-int8
     extra_args:
+      - --enforce-eager
       - --tensor-parallel-size
-      - "16"
+      - "4"
+      - --pipeline-parallel-size
+      - "4"
+      - --moe-backend
+      - ppu_deep_gemm
+      - --gpu-memory-utilization
+      - "0.98"
+      - --max-model-len
+      - "2048"
+      - --max-num-seqs
+      - "1"
+      - --max-num-batched-tokens
+      - "512"
+      - --language-model-only
     extra_env:
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
       VLLM_PPU_DENSE_BACKEND: triton
+      # The first stage includes a dense layer. Each stage holds 23 MoE layers.
+      VLLM_PP_LAYER_PARTITION: "24,23,23,23"
+      VLLM_USE_DEEP_GEMM: "1"
+      VLLM_KIMI_K3_GEMM_AR: "0"
 hardware_overrides:
   zhenwu_m890:
     extra_args: []
@@ -121,4 +139,6 @@ presets:
 notes: >-
   Static catalog recipe for moonshotai/Kimi-K3 covering Zhenwu M890 MXFP4
   (single-node TP8 prefill and 4-node DP4+TP8+EP decode_ep) and Zhenwu 810E
-  W4A8 INT8 (TP16 prefill) without disaggregated PD presets.
+  W4A8 INT8 (single-node TP4 + PP4 for text-only sanity checks).
+  The 810E checks cover short text generation only. Performance and multimodal
+  inference are unverified. No disaggregated PD presets are provided.

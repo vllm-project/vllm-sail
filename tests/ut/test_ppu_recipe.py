@@ -157,6 +157,47 @@ def test_checked_in_recipes_and_policies_validate_cleanly() -> None:
     assert report["checked_flag_sets"] >= 20
 
 
+@pytest.mark.parametrize("preset", [None, "prefill"])
+def test_kimi_k3_w4a8_single_node_text_sanity(preset: str | None) -> None:
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "moonshotai" / "Kimi-K3.yaml",
+        variant="w4a8_int8",
+        preset=preset,
+    )
+    assert resolved["hardware"] == "zhenwu_810e"
+    assert resolved["topology"]["kind"] == "single_node"
+    assert resolved["ppu_count"] == 16
+    assert {
+        flag: value
+        for flag, value, _ in ppu_recipe._parse_flag_entries(resolved["flags"])
+    } == {
+        "--trust-remote-code": None,
+        "--disable-custom-all-reduce": None,
+        "--distributed-timeout-seconds": "3600",
+        "--cpu-distributed-timeout-seconds": "3600",
+        "--enable-auto-tool-choice": None,
+        "--tool-call-parser": "kimi_k3",
+        "--reasoning-parser": "kimi_k3",
+        "--enforce-eager": None,
+        "--tensor-parallel-size": "4",
+        "--pipeline-parallel-size": "4",
+        "--moe-backend": "ppu_deep_gemm",
+        "--gpu-memory-utilization": "0.98",
+        "--max-model-len": "2048",
+        "--max-num-seqs": "1",
+        "--max-num-batched-tokens": "512",
+        "--language-model-only": None,
+    }
+    assert resolved["server_env"] == {
+        "VLLM_PROCESS_GROUP_TIMEOUT_M": "60",
+        "VLLM_ENGINE_READY_TIMEOUT_S": "6000",
+        "VLLM_PPU_DENSE_BACKEND": "triton",
+        "VLLM_PP_LAYER_PARTITION": "24,23,23,23",
+        "VLLM_USE_DEEP_GEMM": "1",
+        "VLLM_KIMI_K3_GEMM_AR": "0",
+    }
+
+
 def test_glm53_flash_matches_legacy_tp2_and_default_fast_sanity() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml"
     policy = POLICY_DIR / "models" / "glm-5.3-flash.yaml"
