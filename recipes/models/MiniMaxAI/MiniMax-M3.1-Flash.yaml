@@ -220,8 +220,10 @@ presets:
     args:
       - --language-model-only
       - --no-enable-eplb
-      - --max-model-len=33024
-      - --max-num-batched-tokens=32768
+      # Leave space for the FP32 output comparisons in bench forward.
+      - --gpu-memory-utilization=0.70
+      - --max-model-len=102656
+      - --max-num-batched-tokens=102400
       - --max-num-seqs=1
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
@@ -230,6 +232,8 @@ presets:
       --case, "prefill_bs1_q4096=4096",
       --case, "prefill_bs1_q16384=16384",
       --case, "prefill_bs1_q32768=32768",
+      --case, "prefill_bs1_q65536=65536",
+      --case, "prefill_bs1_q102400=102400",
       --output-json, forward.json
     ]
   TEP_decode_only: &tep_decode_only
@@ -272,7 +276,9 @@ presets:
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
       --case, "cached_bs1_ctx32k_q32=32@32800",
       --case, "cached_bs1_ctx32k_q33=33@32801",
+      --case, "cached_bs1_ctx32k_q256=256@33024",
       --case, "cached_bs1_ctx128k_q32=32@131104",
+      --case, "cached_bs1_ctx128k_q256=256@131328",
       --output-json, forward.json
     ]
   TEP_chunked:
@@ -329,6 +335,9 @@ presets:
     command: [
       vllm, bench, forward, --seed, "0", --kv-len-jitter, "0",
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
+      --case, "prefill_bs8_q1024=1024",
+      --case, "prefill_bs16_q512=2*512",
+      --case, "prefill_bs32_q256=4*256",
       --case, "prefill_bs8_q2048=2048",
       --case, "prefill_bs16_q1024=2*1024",
       --case, "prefill_bs32_q512=4*512",
@@ -365,7 +374,9 @@ presets:
       --routing, zipf, --exclude-sampler, --iters, "20", --samples, "5",
       --case, "cached_bs8_ctx32k_q32=32@32800",
       --case, "cached_bs8_ctx32k_q33=33@32801",
+      --case, "cached_bs8_ctx32k_q256=256@33024",
       --case, "cached_bs8_ctx128k_q32=32@131104",
+      --case, "cached_bs8_ctx128k_q256=256@131328",
       --output-json, forward.json
     ]
   DEP_chunked:

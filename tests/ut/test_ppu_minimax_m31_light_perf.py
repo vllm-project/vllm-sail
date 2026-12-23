@@ -10,10 +10,21 @@ from tests.support.light_perf import check_flash_matrix
 
 def test_minimax_flash_matrix(monkeypatch):
     def boundaries(bs):
-        return {
-            "cached": {f"cached_bs{bs}_ctx32k_q33": "33@32801"},
+        extra = {
+            "cached": {
+                f"cached_bs{bs}_ctx32k_q32": "32@32800",
+                f"cached_bs{bs}_ctx32k_q33": "33@32801",
+                f"cached_bs{bs}_ctx128k_q32": "32@131104",
+            },
             "verify": {f"verify_bs{bs}_ctx32k_plus124": "8@32900:7"},
         }
+        if bs == 8:
+            extra["prefill_only"] = {
+                "prefill_bs8_q1024": "1024",
+                "prefill_bs16_q512": "2*512",
+                "prefill_bs32_q256": "4*256",
+            }
+        return extra
 
     check_flash_matrix(
         monkeypatch,
@@ -34,7 +45,9 @@ def test_minimax_flash_matrix(monkeypatch):
             ("DEP_mixed", "mixed_bs128_ctx128k"),
             ("DEP_verify", "verify_bs128_ctx128k"),
         },
-        cached=32,
+        cached=256,
+        tp_prefill_utilization=0.70,
+        tp_prefill=(2048, 4096, 16384, 32768, 65536, 102400),
         boundaries=boundaries,
     )
 
