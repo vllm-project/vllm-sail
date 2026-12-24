@@ -230,16 +230,28 @@ def test_dummy_prefix_plus_padded_query_fits_selected_graph(runtime, prefix, til
         lambda *a: (None, 8),
     )
 
-    def original(owner, scheduler, _, dummy, skip, profile, context, valid, random):
-        assert dummy and context == prefix
-        assert gather(owner, scheduler, dummy) == (None, 8)
+    def original(
+        owner,
+        scheduler_output,
+        intermediate_tensors=None,
+        dummy_run=False,
+        skip_attn_for_dummy_run=False,
+        is_profile=False,
+        context_len=0,
+        num_dummy_reqs=None,
+        valid_dummy_state_slots=False,
+        randomize_inputs=False,
+    ):
+        assert dummy_run and context_len == prefix
+        assert num_dummy_reqs == 3
+        assert gather(owner, scheduler_output, dummy_run) == (None, 8)
         assert runtime.capacity.get() == tiles
         assert prefix + 8 <= tiles * 128
 
     execute = runtime.bind(
         "execute_model", RUNNER_MODULE + ".GPUModelRunner.execute_model", original
     )
-    execute(owner, NS(), None, True, False, True, prefix)
+    execute(owner, NS(), None, True, False, True, prefix, num_dummy_reqs=3)
     assert runtime.capacity.get() is None
 
 

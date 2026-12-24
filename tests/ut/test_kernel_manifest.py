@@ -188,9 +188,29 @@ def test_rename_extension_retargets_upstreams_own_module_names(
     """
     assert shipped.rename_extension
     for upstream, ours in shipped.rename_extension.items():
-        assert upstream.endswith("_stable_libtorch"), upstream
+        assert not upstream.startswith("_upstream"), upstream
         assert ours.startswith("_upstream"), ours
         assert upstream != ours
+
+
+def test_ensure_extension_restores_pyinit_for_consolidated_binding_tus(
+    shipped: m.Manifest,
+) -> None:
+    """Upstream #77128 folded MoE into ``_C`` and dropped the MoE TU's own
+    ``REGISTER_EXTENSION``. SAIL still builds ``_upstream_moe_C`` separately, so
+    the overlay must name that TU and target our extension. Each entry has to be
+    a pruned binding TU (the only files the port tool rewrites) and target a valid
+    ``_upstream*`` module name, or the extension builds without a ``PyInit_``.
+    """
+    by_path = {e.path: e for e in shipped}
+    assert shipped.ensure_extension
+    for path, ours in shipped.ensure_extension.items():
+        assert path in set(shipped.prune_bindings), path
+        assert path in by_path and by_path[path].is_bindings, path
+        assert ours.startswith("_upstream") and ours.isidentifier(), ours
+    assert (
+        shipped.ensure_extension.get("csrc/moe/torch_bindings.cpp") == "_upstream_moe_C"
+    )
 
 
 def test_rename_extension_targets_match_the_cmake_and_python_module_names(
@@ -210,6 +230,7 @@ def test_rename_extension_targets_match_the_cmake_and_python_module_names(
     loader = Path(m.__file__).with_name("extensions.py").read_text(encoding="utf-8")
 
     targets = set(shipped.rename_extension.values())
+    targets |= set(shipped.ensure_extension.values())
     cmake_targets = set(re.findall(r"^ppu_add_extension\((_\w+)", cmake, re.MULTILINE))
 
     # A subset, not equal: CMake also builds the plugin-original `_C` / `_moe_C`,
@@ -328,7 +349,9 @@ def test_topk_real_instance_types_and_shared_header_closure(
     assert actual == expected and len(actual) == len(set(actual))
     assert '#include "topk_softplus_sqrt_kernels.cuh"' in source
     cmake = (upstream_source_root / "CMakeLists.txt").read_text()
-    cmake_instances = cmake.split("set(VLLM_TOPK_SOFTPLUS_SQRT_SRC", 1)[1].split(
+    # Upstream merged the split instantiations into list(APPEND VLLM_STABLE_EXT_SRC
+    # ...), listed right after the dispatch TU; extract the nine instance entries.
+    cmake_instances = cmake.split('"csrc/moe/topk_softplus_sqrt.cu"', 1)[1].split(
         ")", 1
     )[0]
     assert re.findall(r'"([^"]+\.cu)"', cmake_instances) == list(_TOPK_INSTANCES)

@@ -2083,7 +2083,11 @@ def _marlin_boundary(modules, root, preloaded):
         function(utils_path / "marlin_utils.py", name, utils.__dict__)
     layout = utils.check_moe_marlin_supports_config
     dense_config_check = utils._check_marlin_supported
-    linear = modules("vllm.model_executor.kernels.linear", current_platform=platform)
+    linear = modules(
+        "vllm.model_executor.kernels.linear",
+        current_platform=platform,
+        kNvfp4Dynamic=object(),
+    )
     upstream_init_nvfp4 = function(
         root / "vllm/model_executor/kernels/linear/__init__.py",
         "init_nvfp4_linear_kernel",
@@ -2423,8 +2427,8 @@ def _linear_selection_boundary(state, root, backend):
     linear.prioritize_humming = lambda kernels, compute_capability=None: kernels
     path = root / "vllm/model_executor/kernels/linear/__init__.py"
     for name in (
-        "_filter_kernels_by_backend",
         "_resolve_backend_kernels",
+        "_first_usable_kernel",
         "choose_mp_linear_kernel",
     ):
         function(path, name, linear.__dict__)
@@ -2496,6 +2500,32 @@ def test_real_mp_constructor_and_weight_creation_preserve_non_marlin_selection(
                 {"current_platform": state.platform},
             )
         )
+    # Target mixed-precision selection admits kernels via the real base
+    # is_supported_config and filters --linear-backend by kernel.backend; expose
+    # both on the boundary kernels (scheme/activation policy stay boundaries).
+    linear.check_activation_quant_fallback = lambda *a: None
+    mp_admission = {
+        "is_supported_config": classmethod(
+            function(
+                upstream_source_root / "vllm/model_executor/kernels/linear/base.py",
+                "LinearKernel.is_supported_config",
+                linear.__dict__,
+            )
+        ),
+        "_supports_quant_scheme": classmethod(lambda cls, *a: True),
+        "executed_activation_key": classmethod(
+            function(
+                upstream_source_root / "vllm/model_executor/kernels/linear/base.py",
+                "LinearKernel.executed_activation_key",
+                linear.__dict__,
+            )
+        ),
+    }
+    state.dense.backend = "marlin"
+    triton.backend = "triton"
+    for cls in (state.dense, triton):
+        for attr, value in mp_admission.items():
+            setattr(cls, attr, value)
     linear._POSSIBLE_KERNELS = {state.platform._enum: [state.dense, triton]}
     linear._LINEAR_BACKEND_KERNEL_MAP = {"marlin": {state.dense}, "triton": {triton}}
     awq = method_name == "AutoAWQMarlinLinearMethod"
@@ -2614,6 +2644,31 @@ def _nvfp4_selection_boundary(state, modules, root, backend, has_humming):
     def initialize(self, config):
         self.config = config
 
+    # Upstream #77128-era selection routes admission through the real base
+    # ``is_supported_config`` (is_supported + _supports_quant_scheme +
+    # can_implement), so every boundary kernel must expose it. Hardware admission
+    # (is_supported/can_implement) stays real; quant-scheme key matching and the
+    # activation-fallback policy are boundaries here (the keys are opaque
+    # sentinels, mirroring the _check_activation_fallback stub below).
+    linear.check_activation_quant_fallback = lambda *a: None
+    admission = {
+        "is_supported_config": classmethod(
+            function(
+                root / "vllm/model_executor/kernels/linear/base.py",
+                "LinearKernel.is_supported_config",
+                linear.__dict__,
+            )
+        ),
+        "_supports_quant_scheme": classmethod(lambda cls, *a: True),
+        "executed_activation_key": classmethod(
+            function(
+                root / "vllm/model_executor/kernels/linear/base.py",
+                "LinearKernel.executed_activation_key",
+                linear.__dict__,
+            )
+        ),
+    }
+
     for name, provider, prefix in (
         (
             "MarlinNvFp4LinearKernel",
@@ -2636,20 +2691,22 @@ def _nvfp4_selection_boundary(state, modules, root, backend, has_humming):
             (),
             {
                 "__init__": initialize,
+                "backend": prefix,
                 **{
                     method: classmethod(
                         function(path, f"{name}.{method}", provider.__dict__)
                     )
                     for method in ("is_supported", "can_implement")
                 },
+                **admission,
             },
         )
         setattr(linear, name, cls)
-    for name in (
-        "B12xNvFp4W4A16LinearKernel",
-        "FlashInferCuteDslNvFp4W4A16LinearKernel",
-        "CutlassNvFp4LinearKernel",
-        "EmulationNvFp4LinearKernel",
+    for name, backend in (
+        ("B12xNvFp4W4A16LinearKernel", "b12x"),
+        ("FlashInferCuteDslNvFp4W4A16LinearKernel", "flashinfer_cutedsl"),
+        ("CutlassNvFp4LinearKernel", "cutlass"),
+        ("EmulationNvFp4LinearKernel", "emulation"),
     ):
         setattr(
             linear,
@@ -2659,9 +2716,11 @@ def _nvfp4_selection_boundary(state, modules, root, backend, has_humming):
                 (),
                 {
                     "__init__": initialize,
+                    "backend": backend,
                     "is_supported": classmethod(
                         lambda cls, *a: (False, "test boundary: backend unavailable")
                     ),
+                    **admission,
                 },
             ),
         )
@@ -2675,6 +2734,11 @@ def _nvfp4_selection_boundary(state, modules, root, backend, has_humming):
         lambda cls, key: None
     )  # Activation policy is outside the hardware-admission test.
     linear.kNvfp4Dynamic = object()
+    linear.kNvfp4Static = object()
+    linear.FakeNvFp4LinearKernel = type("FakeNvFp4LinearKernel", (), {})
+    # Activation-override policy is outside the hardware-admission boundary;
+    # identity preserves the checkpoint key (None => weight-only W4A16).
+    linear._resolve_linear_activation_key = lambda key: key
     linear.NvFp4LinearLayerConfig = NS
     linear.prefers_humming = lambda *a: False
     linear._POSSIBLE_NVFP4_KERNELS = {
@@ -2723,13 +2787,15 @@ def test_real_nvfp4_auto_fallback_and_explicit_marlin_rejection(
         with pytest.raises(
             ValueError, match="Marlin FP4 not available|Humming is not installed"
         ):
-            linear.init_nvfp4_linear_kernel(use_a16=True)
+            linear.init_nvfp4_linear_kernel(activation_quant_key=None)
     else:
-        result = linear.init_nvfp4_linear_kernel(use_a16=True)
+        result = linear.init_nvfp4_linear_kernel(activation_quant_key=None)
         assert isinstance(result, linear.HummingNvFp4LinearKernel)
         # Simulate preloaded and late-loaded consumer aliases sharing the same selector and live registry.
         for consumer in state.nvfp4_consumers:
-            result = sys.modules[consumer].init_nvfp4_linear_kernel(use_a16=True)
+            result = sys.modules[consumer].init_nvfp4_linear_kernel(
+                activation_quant_key=None,
+            )
             assert isinstance(result, linear.HummingNvFp4LinearKernel)
 
 
@@ -2743,7 +2809,8 @@ def test_nvfp4_non_ppu_selector_delegates_and_preserves_exception_identity(
     )
     state.platform.ppu = False
     assert isinstance(
-        linear.init_nvfp4_linear_kernel(use_a16=True), linear.MarlinNvFp4LinearKernel
+        linear.init_nvfp4_linear_kernel(activation_quant_key=None),
+        linear.MarlinNvFp4LinearKernel,
     )
     error = RuntimeError("upstream NVFP4 selection failed")
 
@@ -2752,7 +2819,7 @@ def test_nvfp4_non_ppu_selector_delegates_and_preserves_exception_identity(
 
     linear._get_linear_backend = fail
     with pytest.raises(RuntimeError) as raised:
-        linear.init_nvfp4_linear_kernel(use_a16=True)
+        linear.init_nvfp4_linear_kernel(activation_quant_key=None)
     assert raised.value is error
 
 
@@ -2999,7 +3066,7 @@ def test_real_nvfp4_selector_observes_optional_provider_gate_before_compute(
         with pytest.raises(
             ValueError, match="Marlin FP4 not available|Humming is not installed"
         ):
-            select(use_a16=True)
+            select(activation_quant_key=None)
     assert package_reads and set(package_reads) == {"humming"}
     state.platform.ppu = False
     assert humming.has_humming() is installed
@@ -3045,8 +3112,9 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
         provider.expose_input_quant_key = lambda layer, kernel: exposed.append(kernel)
         scheme_calls = []
         scheme = NS(create_weights=lambda *args: scheme_calls.append(args))
+        activation = None if use_a16 else object()
         method = NS(
-            spec=NS(weight=key, activation=None if use_a16 else object()),
+            spec=NS(weight=key, activation=activation),
             ctx=object(),
             wkey=scheme,
             akey=None if use_a16 else scheme,
@@ -3064,14 +3132,18 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
         def invoke():
             return create(method, layer, 128, [128], 128, 128, object())
 
-        expected_call = ((), {"use_a16": use_a16})
+        expected_call = ((), {"activation_quant_key": activation})
     else:
         if consumer.endswith("compressed_tensors_w4a4_nvfp4"):
             path = base / "compressed_tensors/schemes/compressed_tensors_w4a4_nvfp4.py"
             class_name = "CompressedTensorsW4A4Fp4"
             provider.CompressedTensorsScheme = object
+            provider.kNvfp4Dynamic = object()
             invoke_args = {"use_a16": use_a16}
-            expected_call = ((), invoke_args)
+            expected_call = (
+                (),
+                {"activation_quant_key": None if use_a16 else provider.kNvfp4Dynamic},
+            )
         elif consumer.endswith("quark_nvfp4"):
             path = base / "quark/schemes/quark_nvfp4.py"
             class_name = "QuarkNVFP4"
@@ -3082,7 +3154,7 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
             provider.kNvfp4Static, provider.kNvfp4Dynamic = object(), object()
             provider.EmulationNvFp4LinearKernel = linear.EmulationNvFp4LinearKernel
             invoke_args = {"activation_quant_key": provider.kNvfp4Dynamic}
-            expected_call = ((), {})
+            expected_call = ((provider.kNvfp4Dynamic,), {})
         else:
             path = base / "online/nvfp4.py"
             class_name = "Nvfp4WeightOnlyOnlineLinearMethod"
@@ -3091,7 +3163,10 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
             )
             provider.NVFP4_BLOCK_SIZE = 16
             params_dtype = object()
-            expected_call = ((), {"use_a16": True, "act_dtype": params_dtype})
+            expected_call = (
+                (),
+                {"activation_quant_key": None, "act_dtype": params_dtype},
+            )
         tree = ast.Module(
             body=[
                 ast.ImportFrom(
@@ -3195,7 +3270,7 @@ def test_real_nvfp4_w4a4_preserves_emulation_fallback_but_never_uses_it_for_a16(
         linear.init_nvfp4_linear_kernel(), linear.EmulationNvFp4LinearKernel
     )
     with pytest.raises(ValueError, match="Humming is not installed"):
-        linear.init_nvfp4_linear_kernel(use_a16=True)
+        linear.init_nvfp4_linear_kernel(activation_quant_key=None)
 
 
 def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):

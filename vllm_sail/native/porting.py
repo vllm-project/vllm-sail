@@ -401,9 +401,11 @@ def _apply_bindings(
                 "copy; it must be an entry in a compiled tier"
             )
         text = pruner.prune(path.read_text(encoding="utf-8"))
-        path.write_text(
-            _rename_extension(text, manifest.rename_extension), encoding="utf-8"
-        )
+        text = _rename_extension(text, manifest.rename_extension)
+        ensure = manifest.ensure_extension.get(rel)
+        if ensure is not None:
+            text = _ensure_extension(text, ensure)
+        path.write_text(text, encoding="utf-8")
         pruned[_vendored(rel)] = pruner.dropped_in_last_file
     return pruned, pruner.excluded(), pruner.unclaimed()
 
@@ -425,6 +427,26 @@ def _rename_extension(text: str, renames: Mapping[str, str]) -> str:
         return f"{match.group(1)}{new}{match.group(3)}"
 
     return _REGISTER_RE.sub(replace, text)
+
+
+def _ensure_extension(text: str, name: str) -> str:
+    """Give a binding TU its own ``PyInit_`` symbol when upstream dropped it.
+
+    Upstream may consolidate a namespace's ops into another extension (e.g. MoE
+    into ``_C``), removing the TU's ``REGISTER_EXTENSION``. SAIL still builds that
+    namespace as a separate extension, so the ported TU must export its own
+    ``PyInit_<name>``. Inject the registration header and macro only when no
+    ``REGISTER_EXTENSION`` survives; a TU that keeps its own is left to
+    :func:`_rename_extension`. The include resolves through the ``csrc/upstream``
+    directory CMake adds to every extension.
+    """
+    if _REGISTER_RE.search(text):
+        return text
+    return (
+        '#include "core/registration.h"\n'
+        + text.rstrip("\n")
+        + f"\n\nREGISTER_EXTENSION({name})\n"
+    )
 
 
 # ---------------------------------------------------------------------------

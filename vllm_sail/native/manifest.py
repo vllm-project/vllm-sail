@@ -96,6 +96,7 @@ class Manifest:
     drop_includes: tuple[str, ...] = ()
     prune_bindings: tuple[str, ...] = ()
     rename_extension: dict[str, str] = field(default_factory=dict)
+    ensure_extension: dict[str, str] = field(default_factory=dict)
     replace_text: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def of_tier(self, *tiers: str) -> tuple[Entry, ...]:
@@ -206,6 +207,7 @@ def load(path: str | Path | None = None) -> Manifest:
         drop_includes=tuple(overlay.get("drop_includes") or ()),
         prune_bindings=tuple(overlay.get("prune_bindings") or ()),
         rename_extension=dict(overlay.get("rename_extension") or {}),
+        ensure_extension=dict(overlay.get("ensure_extension") or {}),
         replace_text=dict(overlay.get("replace_text") or {}),
     )
     for name, replacements in manifest.replace_text.items():
@@ -220,6 +222,18 @@ def load(path: str | Path | None = None) -> Manifest:
     for name in manifest.prune_bindings:
         if name not in {e.path for e in entries}:
             raise ManifestError(f"{src}: overlay.prune_bindings names unknown {name!r}")
+    binding_paths = set(manifest.prune_bindings)
+    for name, ext in manifest.ensure_extension.items():
+        if name not in binding_paths:
+            raise ManifestError(
+                f"{src}: overlay.ensure_extension.{name} must also be listed in "
+                "overlay.prune_bindings, the binding TUs the port tool rewrites"
+            )
+        if not ext.startswith("_upstream") or not ext.isidentifier():
+            raise ManifestError(
+                f"{src}: overlay.ensure_extension.{name} target {ext!r} must be a "
+                "valid '_upstream*' extension name"
+            )
     return manifest
 
 

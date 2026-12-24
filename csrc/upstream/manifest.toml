@@ -18,7 +18,7 @@ schema = 1
 
 # The exact upstream vLLM ref the corpus is translated from. Bumping this means
 # re-running tools/port_upstream_kernels.py and reviewing the diff.
-upstream_ref = "640494691105186c785f5d8839e9903379a0d2d1"
+upstream_ref = "d37c76fd5a26204da5f548b0aef0864d617c374d"
 
 # Compiled tiers, in the order CMake receives them. `x` must never appear here.
 # Must stay above [tiers]: a bare key after a table header belongs to that table.
@@ -62,9 +62,19 @@ prune_bindings = [
 # REGISTER_EXTENSION(NAME) (csrc/core/registration.h) defines PyInit_<NAME>, so a
 # verbatim copy would export upstream's module init symbol and fail to import as
 # vllm_sail._upstream_C. The tool rewrites the name to match our CMake target.
+# Upstream #77128 consolidated the CUDA/ROCm MoE operators into vllm._C: the main
+# binding TU now registers _C (renamed here), while the MoE binding TU lost its
+# own REGISTER_EXTENSION entirely. SAIL still builds _upstream_moe_C as a separate
+# extension, so ensure_extension below restores that TU's PyInit symbol.
 [overlay.rename_extension]
-_C_stable_libtorch = "_upstream_C"
-_moe_C_stable_libtorch = "_upstream_moe_C"
+_C = "_upstream_C"
+
+# Binding TUs whose REGISTER_EXTENSION upstream removed by folding the namespace
+# into another extension. The port tool injects core/registration.h and
+# REGISTER_EXTENSION(<name>) when the TU has none, so the separate SAIL extension
+# still exports its own PyInit_<name>. Keys must also appear in prune_bindings.
+[overlay.ensure_extension]
+"csrc/moe/torch_bindings.cpp" = "_upstream_moe_C"
 
 # HGGC's math library lacks unambiguous half/BF16 isfinite overloads. Reuse the
 # float conversion already used by this helper's older-toolkit branch. FP16,

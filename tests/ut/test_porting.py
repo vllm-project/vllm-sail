@@ -569,6 +569,56 @@ def test_rename_extension_without_a_rename_map_is_the_identity() -> None:
     assert porting._rename_extension(text, {}) == text
 
 
+def test_ensure_extension_injects_header_and_pyinit_when_absent() -> None:
+    text = '#include "moe_ops.h"\n\nSTABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {\n}\n'
+    out = porting._ensure_extension(text, "_upstream_moe_C")
+
+    assert out.startswith('#include "core/registration.h"\n')
+    assert out.rstrip("\n").endswith("REGISTER_EXTENSION(_upstream_moe_C)")
+    assert "STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m)" in out
+    assert out.count("REGISTER_EXTENSION(") == 1
+
+
+def test_ensure_extension_leaves_a_tu_that_keeps_its_own_symbol() -> None:
+    text = (
+        '#include "core/registration.h"\nREGISTER_EXTENSION(_moe_C_stable_libtorch)\n'
+    )
+    assert porting._ensure_extension(text, "_upstream_moe_C") == text
+    spaced = "REGISTER_EXTENSION( _C )\n"
+    assert porting._ensure_extension(spaced, "_upstream_C") == spaced
+
+
+def test_ensure_extension_injects_pyinit_into_a_consolidated_binding_tu(
+    upstream: Path, dest: Path, tmp_path: Path
+) -> None:
+    """Upstream #77128 folded MoE into ``_C``: the MoE TU keeps its op fragments
+    but loses both ``core/registration.h`` and ``REGISTER_EXTENSION``. SAIL still
+    builds ``_upstream_moe_C`` separately, so the port must restore its symbol.
+    """
+    moe_rel = "csrc/libtorch_stable/moe/torch_bindings.cpp"
+    stripped = _MOE_BINDINGS.replace('#include "core/registration.h"\n', "")
+    stripped = stripped.replace("REGISTER_EXTENSION(_moe_C_stable_libtorch)\n", "")
+    (upstream / moe_rel).write_text(stripped, encoding="utf-8")
+
+    manifest_text = _MANIFEST.replace(
+        '[overlay.rename_extension]\n_C_stable_libtorch = "_upstream_C"\n'
+        '_moe_C_stable_libtorch = "_upstream_moe_C"\n',
+        '[overlay.rename_extension]\n_C_stable_libtorch = "_upstream_C"\n\n'
+        "[overlay.ensure_extension]\n"
+        '"csrc/libtorch_stable/moe/torch_bindings.cpp" = "_upstream_moe_C"\n',
+    )
+    path = tmp_path / "ensure_manifest.toml"
+    path.write_text(manifest_text, encoding="utf-8")
+    porting.port(upstream, dest, m.load(path), porting.recording_translator([]))
+
+    out = (dest / "libtorch_stable/moe/torch_bindings.cpp").read_text(encoding="utf-8")
+    assert "REGISTER_EXTENSION(_upstream_moe_C)" in out
+    assert '#include "core/registration.h"' in out
+    assert out.count("REGISTER_EXTENSION(") == 1
+    main = (dest / "libtorch_stable/torch_bindings.cpp").read_text(encoding="utf-8")
+    assert "REGISTER_EXTENSION(_upstream_C)" in main
+
+
 # ---------------------------------------------------------------------------
 # binding pruning
 # ---------------------------------------------------------------------------
