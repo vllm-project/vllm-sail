@@ -48,6 +48,7 @@ AFFECTED_VERSIONS = ">=0.33.0,<0.34.0"
 # used to fall into the "w4a4" group because it carries neither "_BF16" nor
 # "W4A8".
 _PPU_BACKEND_GROUPS = {
+    "mx": ("PPU_DEEPGEMM_MXFP4_MXFP8",),
     "w4a4": ("PPU_DEEPGEMM_MXFP4", "BATCHED_PPU_DEEPGEMM_MXFP4"),
     "w4a16": ("PPU_DEEPGEMM_MXFP4_BF16", "BATCHED_PPU_DEEPGEMM_MXFP4_BF16"),
     "w4a16mma": (
@@ -397,6 +398,14 @@ def install() -> None:
     ):
         if mxfp4_backend in _ppu_backends("w4a16") + _ppu_backends("w4a16mma"):
             mxfp4_backend = oracle.Mxfp4MoeBackend.MARLIN
+        if mxfp4_backend in _ppu_backends("mx"):
+            from vllm.model_executor.layers.fused_moe.config import (
+                mxfp4_mxfp8_moe_quant_config,
+            )
+
+            return mxfp4_mxfp8_moe_quant_config(
+                w1_scale=w1_scale, w2_scale=w2_scale, is_scale_swizzled=False
+            )
         if mxfp4_backend in _ppu_backends("w4a8"):
             from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
             from vllm.platforms import current_platform
@@ -480,9 +489,7 @@ def install() -> None:
 
         if is_ppu_17() and dg_has_renamed_entries():
             w13_weight_scale = torch.nn.Parameter(
-                mxfp4_scales_to_ppu17_packed(
-                    w13_weight_scale.data, w13_weight
-                ),
+                mxfp4_scales_to_ppu17_packed(w13_weight_scale.data, w13_weight),
                 requires_grad=False,
             )
             w2_weight_scale = torch.nn.Parameter(
@@ -597,7 +604,7 @@ def install() -> None:
                 w13_bias,
                 w2_bias,
             )
-        if mxfp4_backend in _ppu_backends("w4a4"):
+        if mxfp4_backend in _ppu_backends("w4a4") + _ppu_backends("mx"):
             return _convert_ppu_weights(
                 w13_weight,
                 w2_weight,
@@ -676,7 +683,7 @@ def install() -> None:
                 w13_bias,
                 w2_bias,
             )
-        if mxfp4_backend in _ppu_backends("w4a4"):
+        if mxfp4_backend in _ppu_backends("w4a4") + _ppu_backends("mx"):
             return _convert_ppu_weights(
                 w13_weight,
                 w2_weight,

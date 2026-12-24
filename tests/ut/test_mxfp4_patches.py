@@ -781,6 +781,9 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
             kMxfp4Dynamic="mxfp4",
             select_mxfp4_moe_backend=lambda config, activation_key: activation_key,
         ),
+        "_use_native_situ": function(
+            "vllm_sail/registry/moe_backends/mxfp4.py", "_use_native_situ", {}
+        ),
         "_upstream_select_deepseek_v4": lambda config: "upstream",
     }
     fn = function(
@@ -789,6 +792,54 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
         namespace,
     )
     assert fn(SimpleNamespace(moe_backend=backend)) == expected
+
+
+@pytest.mark.parametrize(
+    "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
+)
+def test_native_situ_selection(monkeypatch, backend):
+    path = "vllm_sail/registry/moe_backends/mxfp4.py"
+    dg = SimpleNamespace(is_ppu_17=lambda: True, dg_has_renamed_entries=lambda: True)
+    monkeypatch.setitem(sys.modules, "vllm_sail.utils.deep_gemm", dg)
+    platform = SimpleNamespace(is_ppu=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "vllm.platforms", SimpleNamespace(current_platform=platform)
+    )
+    warnings = []
+    logger = SimpleNamespace(warning_once=warnings.append)
+    monkeypatch.setitem(
+        sys.modules, "vllm.logger", SimpleNamespace(init_logger=lambda _: logger)
+    )
+    oracle = SimpleNamespace(
+        kMxfp8Dynamic="mx8",
+        select_mxfp4_moe_backend=lambda config, activation_key: (
+            config.moe_backend,
+            activation_key,
+        ),
+    )
+    enabled = function(path, "_use_native_situ", {})
+    select = function(
+        path,
+        "select_deepseek_v4_mxfp4_moe_backend",
+        {"oracle": oracle, "_use_native_situ": enabled},
+    )
+    parallel = SimpleNamespace(use_batched_activation_format=False)
+    config = SimpleNamespace(
+        moe_backend=backend,
+        activation=SimpleNamespace(value="situ"),
+        moe_parallel_config=parallel,
+    )
+    assert select(config) == ("ppu_deep_gemm_w4a8", "mx8")
+    assert config.moe_backend == backend
+    assert bool(warnings) == (backend == "ppu_deep_gemm_w4a16")
+    parallel.use_batched_activation_format = True
+    assert not enabled(config)
+    parallel.use_batched_activation_format = False
+    dg.dg_has_renamed_entries = lambda: False
+    assert not enabled(config)
+    dg.dg_has_renamed_entries = lambda: True
+    dg.is_ppu_17 = lambda: False
+    assert not enabled(config)
 
 
 @pytest.mark.upstream_source

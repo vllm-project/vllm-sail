@@ -17,11 +17,17 @@ from tests.ut.test_kda_workspace_reservation import kda_constructor as _kda_cons
 
 kda_constructor = _kda_constructor
 
+
 @pytest.mark.parametrize("num_heads", [12, 24])
-def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
+@pytest.mark.parametrize("native", [False, True])
+def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads, native):
     calls = []
     pla = ModuleType("pla.prefill.flashkdapro")
-    pla.flashkda_fwd = lambda **kw: calls.append(kw)
+
+    def forward(*, raw_cu_seqlens=None, **kw):
+        calls.append(dict(kw, raw_cu_seqlens=raw_cu_seqlens))
+
+    pla.flashkda_fwd = forward
     monkeypatch.setitem(sys.modules, pla.__name__, pla)
     monkeypatch.setenv("VLLM_SAIL_USE_PLA", "1")
 
@@ -38,7 +44,10 @@ def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
             return SimpleNamespace(shape=shape)
 
     namespace = {
-        "current_platform": SimpleNamespace(is_ppu=lambda: True),
+        "current_platform": SimpleNamespace(
+            is_ppu=lambda: True,
+            is_device_capability=lambda cap: native and cap == (9, 0),
+        ),
         "ppu_envs": SimpleNamespace(VLLM_SAIL_USE_PLA=True),
         "logger": SimpleNamespace(info_once=lambda *args: None),
     }
@@ -47,8 +56,11 @@ def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
     )
     tensors = [Tensor() for _ in range(12)]
     q, k, v, g, beta, a, initial, seq, out, final, workspace, checkpoint = tensors
+    seq.tolist = lambda: [0, 2, 2, 5]
     bias = Bias()
     result = fn(q, k, v, g, beta, a, bias, -5.0, initial, seq, out, final, workspace)
+    assert calls[0]["cu_seqlens"] is seq
+    assert calls[0]["raw_cu_seqlens"] == ((0, 2, 2, 5) if native else None)
     assert result == (out, final)
     assert calls[0]["out"] is out and calls[0]["final_state"] is final
     assert calls[0]["dt_bias"].shape == (num_heads, 128)
