@@ -1885,6 +1885,23 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         if row["key"] == "deepseek-v4-flash-810e":
             assert row["preset"] == "prefill"
             assert row["ppu_count"] == golden["serving"]["ppu_count"] == 8
+        elif row["key"] == "minimax-m3-810e":
+            # The golden was measured with Triton. Allow only removal of the
+            # MSA override and keep checking every other digest input.
+            msa = "VLLM_SAIL_MINIMAX_M3_MSA"
+            assert msa not in resolved["server_env"]
+            recipe_path = ROOT / row["recipe_path"]
+            recipe = yaml.safe_load(recipe_path.read_text())
+            overrides = recipe["presets"]["prefill"]["variant_overrides"]
+            overrides["w8a8_int8"]["env"][msa] = "0"
+            measured = ppu_recipe._resolve_recipe_from_doc(
+                recipe,
+                recipe_label=str(recipe_path),
+                policy=yaml.safe_load(policy.read_text()),
+                policy_label=str(policy),
+                tier="model_sanity",
+            )
+            assert measured["config_digest"] == golden["serving"]["config_digest"]
         else:
             assert golden["serving"]["config_digest"] == row["config_digest"]
         if row["key"] == "step-5-preview-810e":
