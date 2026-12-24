@@ -794,26 +794,6 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
     assert fn(SimpleNamespace(moe_backend=backend)) == expected
 
 
-@pytest.mark.upstream_source
-@pytest.mark.parametrize(
-    "local,local_name,upstream,upstream_name",
-    [
-        (
-            "mxfp4",
-            "install._convert_weight",
-            "model_executor/layers/fused_moe/oracle/mxfp4",
-            "convert_weight_to_mxfp4_moe_kernel_format",
-        )
-    ],
-)
-def test_replacements_accept_upstream_keywords(
-    upstream_source_root, local, local_name, upstream, upstream_name
-):
-    assert_accepts_upstream_keywords(
-        local, local_name, upstream_source_root, upstream, upstream_name
-    )
-
-
 @pytest.mark.parametrize(
     "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
 )
@@ -860,3 +840,23 @@ def test_native_situ_selection(monkeypatch, backend):
     dg.dg_has_renamed_entries = lambda: True
     dg.is_ppu_17 = lambda: False
     assert not enabled(config)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "local,local_name,upstream,upstream_name",
+    [
+        (
+            "mxfp4",
+            "install._convert_weight",
+            "model_executor/layers/fused_moe/oracle/mxfp4",
+            "convert_weight_to_mxfp4_moe_kernel_format",
+        )
+    ],
+)
+def test_replacements_accept_upstream_keywords(
+    upstream_source_root, local, local_name, upstream, upstream_name
+):
+    assert_accepts_upstream_keywords(
+        local, local_name, upstream_source_root, upstream, upstream_name
+    )
