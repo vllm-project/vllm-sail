@@ -1980,9 +1980,19 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             # workspace tail on replay without calling get_simultaneous().
             if not in_piecewise_cudagraph():
                 # Metadata and paged-cache addresses can repeat across steps.
-                forward_key = get_forward_context().additional_kwargs.setdefault(
-                    "vllm_sail.dsv41.prefill_kv", object()
-                )
+                state = get_forward_context().additional_kwargs
+                forward_key = state.setdefault("vllm_sail.dsv41.prefill_kv", object())
+                if len(chunk_plan) > 1 and self._wide_prefill(swa_metadata):
+                    # Start a consumer at the previous layer's last chunk. The
+                    # manager still checks the full key, workspace lane and writes.
+                    tail_key = "vllm_sail.dsv41.prefill_tail"
+                    prefix = self.compressed_cache_prefix
+                    if not self.is_kv_source and state.get(tail_key) == (
+                        prefix,
+                        chunk_plan[-1],
+                    ):
+                        chunk_plan = chunk_plan[::-1]
+                    state[tail_key] = (prefix, chunk_plan[-1])
         for chunk in chunk_plan:
             chunk_start, chunk_end, chunk_n, chunk_m = chunk
             chunk_size = chunk_end - chunk_start
