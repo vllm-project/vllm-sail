@@ -333,12 +333,18 @@ def _call_fused(
 
             from .fused_decode_metadata import decode_with_cached_metadata
 
-            layer, flashmla_metadata, swa_metadata = metadata_inputs
+            layer, flashmla_metadata, swa_metadata, source = metadata_inputs
+            # Static verification can share both length tensors across layers.
+            # Key the schedule by their producer, including its validity mask.
+            if source is None:
+                source = layer._decode_metadata_source_key(
+                    flashmla_metadata, swa_metadata
+                )
             return decode_with_cached_metadata(
                 api,
                 get_forward_context(),
                 id(layer),
-                layer._decode_metadata_source_key(flashmla_metadata, swa_metadata),
+                source,
                 **kwargs,
             )
         if prefill_out is not None:
@@ -990,6 +996,34 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         finally:
             _upstream_mega.permute_on_load = original_permute
         self._uses_channelwise_o_proj = False
+        self._sail_static_verify = False
+        self._sail_decode_width = 1
+        if getattr(ppu_envs, "VLLM_SAIL_DSV41_REUSE_POSITIONS", False) or getattr(
+            ppu_envs, "VLLM_SAIL_DSV41_REUSE_TOPK", False
+        ):
+            config = args[0] if args else kwargs["vllm_config"]
+            spec = config.speculative_config
+            parallel = config.parallel_config
+            self._sail_static_verify = (
+                not self._direct_int_kv
+                and current_platform.is_ppu()
+                and current_platform.is_device_capability(89)
+                and self.layer_id < config.model_config.hf_config.num_hidden_layers
+                and spec is not None
+                and spec.use_dspark()
+                and spec.num_speculative_tokens > 0
+                and not spec.enable_adaptive_verification
+                and parallel.prefill_context_parallel_size == 1
+                and parallel.decode_context_parallel_size == 1
+                and parallel.pipeline_parallel_size == 1
+                and not parallel.enable_dbo
+                and (
+                    config.model_config.multimodal_config is None
+                    or config.model_config.multimodal_config.language_model_only
+                )
+            )
+            if self._sail_static_verify:
+                self._sail_decode_width = spec.num_speculative_tokens + 1
         # v1.1: the inherited __init__ computed the recipe from the device
         # capability, which on PPU (major 8 <= 9) yields (1, 128, 128) — the
         # wrong convention for the fused kernel's fixed per-32 packed UE8M0
@@ -1594,6 +1628,100 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         )
         self._store_attn_output(out, out_data, out_sf)
 
+    def _verify_graph(self, q, swa):
+        if (
+            swa.num_prefills
+            or not swa.num_decodes
+            or swa.num_decode_tokens != self._sail_decode_width * swa.num_decodes
+            or swa.num_decode_tokens != q.shape[0]
+            or swa.seq_lens is None
+            or swa.query_start_loc is None
+            or swa.prefill_left_visible is not None
+            or swa.prefill_right_visible is not None
+        ):
+            return None
+        api = _fused_api()
+        if getattr(api, "DECODE_METADATA_ABI", None) == 1:
+            context = tuple(api.metadata_context(q))
+            return context if context[2] and context[3] else None
+
+        # Input reuse needs a capture identity, independent of the Split-KV
+        # schedule. This query also accepts BF16 Q and returns zero in eager.
+        capture_id = getattr(api, "native_fp8_capture_id", None)
+        if not callable(capture_id):
+            return None
+        try:
+            uid = capture_id(q)
+        except AttributeError:
+            # A newer Python wrapper may wrap an older native extension.
+            return None
+        if not uid:
+            return None
+        return (q.device, torch.cuda.current_stream(q.device).cuda_stream, uid)
+
+    def _verify_inputs(self, q, pos, mla, swa, state, graph):
+        """Reuse only consecutive layers in one static text-only verification graph.
+
+        With CP=1 the V2 slot builder pads every active SWA group on the
+        same request boundaries. SWA indices themselves are group-specific.
+        Never cache them or contents of the per-layer KV buffers.
+        """
+        from .fused_decode_metadata import tensor_key
+
+        key = (
+            graph,
+            tensor_key(pos),
+            tensor_key(swa.seq_lens),
+            tensor_key(swa.query_start_loc),
+            swa.num_decodes,
+            swa.num_decode_tokens,
+        )
+        previous = state.get("vllm_sail.dsv41.verify")
+        match = (
+            previous is not None
+            and previous[0] == self.layer_id - 1
+            and previous[1] == key
+        )
+        converted = (
+            previous[2]
+            if match and ppu_envs.VLLM_SAIL_DSV41_REUSE_POSITIONS
+            else pos.to(torch.int32)
+        )
+        table_key = None
+        if self.compress_ratio and ppu_envs.VLLM_SAIL_DSV41_REUSE_TOPK:
+            table_key = (
+                self.index_source_layer_id,
+                self.kv_source_layer_id,
+                tensor_key(self.topk_indices_buffer),
+                tensor_key(mla.block_table),
+                mla.block_size,
+                self.compress_ratio,
+                self.window_size,
+                swa.decode_swa_width,
+                tensor_key(swa.replay_start),
+            )
+        if (
+            match
+            and table_key is not None
+            and not self.is_index_source
+            and not self.is_kv_source
+            and previous[3] == table_key
+        ):
+            idx, lens, main, source = previous[4]
+            cache = self._compressed_kv_cache().unsqueeze(-2)
+        else:
+            cache, idx, lens = self._decode_compressed_kv_and_topk(mla, swa)
+            main = swa.decode_swa_lens
+            source = self._decode_metadata_source_key(mla, swa)
+        state["vllm_sail.dsv41.verify"] = (
+            self.layer_id,
+            key,
+            converted,
+            table_key,
+            (idx, lens, main, source),
+        )
+        return converted, cache, idx, lens, main, source
+
     def _forward_decode_mega(
         self,
         q: torch.Tensor,
@@ -1614,10 +1742,45 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # here — a no-op when the inherited contract already supplies int32.
         if q.shape[0] == 0:
             return
-        positions_int32 = positions_int32.to(torch.int32)
-        extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
-            flashmla_metadata, swa_metadata
+        graph = (
+            self._verify_graph(q, swa_metadata)
+            if getattr(self, "_sail_static_verify", False)
+            else None
         )
+        if graph is not None:
+            from vllm.forward_context import get_forward_context
+
+            positions_int32, extra_cache, extra_idx, extra_len, lengths, source = (
+                self._verify_inputs(
+                    q,
+                    positions_int32,
+                    flashmla_metadata,
+                    swa_metadata,
+                    get_forward_context().additional_kwargs,
+                    graph,
+                )
+            )
+        else:
+            source = None
+            if (
+                ppu_envs.VLLM_SAIL_DSV41_VERIFY_POS
+                and positions_int32.ndim == 1
+                and positions_int32.shape[0] > 0
+                and positions_int32.is_cuda
+                and positions_int32.dtype == torch.int64
+                and positions_int32.is_contiguous()
+                and getattr(self, "_sail_flash_target", False)
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                from .verify_inputs import cast_rows
+
+                positions_int32 = cast_rows(self, positions_int32, "attention")
+            else:
+                positions_int32 = positions_int32.to(torch.int32)
+            extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
+                flashmla_metadata, swa_metadata
+            )
+            lengths = swa_metadata.decode_swa_lens
         assert swa_metadata.decode_swa_indices is not None
         indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
         if getattr(self, "_direct_int_kv", False):
@@ -1636,12 +1799,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             q,
             positions_int32,
             indices,
-            swa_metadata.decode_swa_lens,
+            lengths,
             extra_cache,
             extra_idx,
             extra_len,
             out,
-            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+            metadata_inputs=(self, flashmla_metadata, swa_metadata, source),
         )
 
     def _forward_paged_float(
