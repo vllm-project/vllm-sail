@@ -20,6 +20,7 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``deepseek_v41_mega_mhc`` — routes the V4.1 Mega mHC kernel to the PPU
   DeepGEMM build, which supports Zhenwu 810E and Zhenwu M890 instead of the
   upstream SM 10.x family.
+* ``glm_moe_dsa`` — channelwise PPU MegaMoE for GLM MoE DSA and its MTP draft.
 * ``glm5_next_mtp`` — quantization support for the GLM-5.3-Flash MTP draft:
   ``SupportsQuant`` in ``Glm5NextMTP``'s bases, a ``hf_to_vllm_mapper`` that
   strips the checkpoint's tower prefix (``model.language_model.layers.N.`` ->
@@ -35,6 +36,12 @@ Modules, and why each is import-on-install like the rest of the framework:
   (``msa_for_sail``) kernels on PPU, with 890P fp8 / 810E bf16 defaults.
 * ``qwen3_moe`` — per-layer mix_layer quant overrides (+36).
 * ``qwen3_next`` — NVTX profiling scaffold (+19).
+* ``qwen4_exp_mega_moe`` — uses SAIL experts with the upstream checkpoint loader.
+* ``qwen4_exp_mega_moe_block`` — replaces the native Qwen4Exp MegaMoE block
+  introduced by upstream #64315. The decoder, MTP and expert-loader contracts
+  were checked in v0.35.0, ``974bded893`` and the v0.36.0 branch point
+  (``86057816a9``). Installation uses the upstream symbol,
+  independent of the version string. Deploy SAIL with its pinned vLLM build.
 * ``qwen4_exp_pcp_worker`` — Qwen4Exp prefill context parallel worker infra:
   manager selection, rank-local dummy-run budget and dual metadata builders
   (upstream PR #70326). Installs before the QSA patches so their captures see
@@ -88,9 +95,11 @@ from vllm_sail.patch.enhancement.models import (
     deepseek_v41_engram,  # noqa: F401
     deepseek_v41_indexer,  # noqa: F401
     deepseek_v41_mega_mhc,  # noqa: F401
+    glm_moe_dsa,  # noqa: F401
     glm5_next,  # noqa: F401
     glm5_next_indexer,  # noqa: F401
     glm5_next_mtp,  # noqa: F401
+    hy_v4_flash,  # noqa: F401
     kimi_k25_processor,  # noqa: F401
     kimi_k3,  # noqa: F401
     kimi_k3_dsa_indexer,  # noqa: F401
@@ -102,6 +111,7 @@ from vllm_sail.patch.enhancement.models import (
     qwen3_next,  # noqa: F401
     qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
+    qwen4_exp_mega_moe_block,  # noqa: F401
     qwen4_exp_pcp_worker,  # noqa: F401
     qwen4_exp_pcp,  # noqa: F401
     qwen4_exp_pcp_qsa,  # noqa: F401 (before the FA3/fp4 module-level captures)

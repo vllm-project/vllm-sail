@@ -53,7 +53,9 @@ def _paged_namespace(modules, *, ppu, builder=None):
     namespace = {
         "_current_builder": [builder] if builder is not None else [],
         "_upstream_paged_metadata": upstream,
-        "_ppu_deep_gemm": NS(get_paged_mqa_logits_metadata=paged),
+        "_ppu_deep_gemm": NS(
+            get_paged_mqa_logits_metadata=paged, get_num_sms=lambda: 7
+        ),
         "torch": NS(int8="int8", int32="int32"),
     }
     modules(
@@ -366,11 +368,16 @@ def test_draft_refresh_wrapper_keeps_the_builder_visible():
     assert namespace["_current_builder"] == []
 
 
-def test_paged_metadata_derives_legacy_fp8_geometry_from_the_builder(modules):
+@pytest.mark.parametrize("schedule_slots", [7, 56])
+def test_paged_metadata_derives_legacy_fp8_geometry_from_the_builder(
+    modules, schedule_slots
+):
     builder = NS(indexer_n_head=64, indexer_q_head_dim=128)
     namespace, calls, fallback = _paged_namespace(modules, ppu=True, builder=builder)
 
-    result = function(PATCH, "_ppu_paged_metadata", namespace)(Span(), 64, 7)
+    result = function(PATCH, "_ppu_paged_metadata", namespace)(
+        Span(), 64, schedule_slots
+    )
 
     assert result == "ppu-metadata"
     assert calls == [(ANY, 64, 7, (1, 64, 128, "fp8"), None)]
@@ -438,6 +445,7 @@ def test_selected_upstream_producer_preserves_the_same_table(
 
     block_table = object()
     common = NS(
+        pcp_partitioned=False,
         num_reqs=1,
         num_actual_tokens=1,
         query_start_loc=object(),

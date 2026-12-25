@@ -60,9 +60,11 @@ EXPECTED_MODULES = {
     "deepseek_v41_indexer",
     "deepseek_v41_int8",
     "deepseek_v41_mega_mhc",
+    "glm_moe_dsa",
     "glm5_next",
     "glm5_next_indexer",
     "glm5_next_mtp",
+    "hy_v4_flash",
     "kimi_k25_processor",
     "kimi_k3",
     "kimi_k3_dsa_indexer",
@@ -71,11 +73,13 @@ EXPECTED_MODULES = {
     "minimax_m3_msa",
     "minimax_m3_ops",
     "moe_marlin_gate",
+    "prefill_eplb",
     "qwen3_fused_quant",
     "qwen3_moe",
     "qwen3_next",
-    "qwen4_exp_mega_moe",
     "qwen4_exp_cutedsl",
+    "qwen4_exp_mega_moe",
+    "qwen4_exp_mega_moe_block",
     "qwen4_exp_pcp",
     "qwen4_exp_pcp_qsa",
     "qwen4_exp_pcp_qsa_prepare",
@@ -510,6 +514,26 @@ def test_all_model_patches_land(installed_model_patches) -> None:
             getattr(installed, "__wrapped__", None), PATCH_MARKER, None
         )
         assert marker_source is not None or record.was_missing, record.target
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.ppu
+def test_qwen4_exp_mega_moe_block_installation(installed_model_patches) -> None:
+    from vllm.models.qwen4_exp.nvidia import mega_moe, model
+    from vllm.platforms import current_platform
+
+    from vllm_sail.patch.utils import PATCH_REGISTRY, original_of
+
+    if not current_platform.is_ppu():
+        pytest.skip("requires the PPU platform")
+    block = mega_moe.Qwen4ExpMegaMoeBlock
+    assert block is model.Qwen4ExpMegaMoeBlock
+    assert block is sys.modules[block.__module__].PPUQwen4ExpMegaMoeBlock
+    targets = [record.target for record in PATCH_REGISTRY]
+    for module in (mega_moe, model):
+        target = f"{module.__name__}.Qwen4ExpMegaMoeBlock"
+        assert targets.count(target) == 1
+        assert original_of(block, target) is not block
 
 
 @pytest.mark.requires_runtime
@@ -2012,6 +2036,7 @@ def _marlin_boundary(modules, root, preloaded):
         capability=80,
         device_name="ppu",
         is_cuda=lambda: True,
+        is_cuda_alike=lambda: True,
         is_cpu=lambda: False,
         is_xpu=lambda: False,
         is_rocm=lambda: False,
@@ -2502,6 +2527,8 @@ def test_real_mp_constructor_and_weight_creation_preserve_non_marlin_selection(
             )
         },
     }
+    if awq:
+        function(path, "_partition_group_size", namespace)
     function(
         upstream_source_root
         / "vllm/model_executor/layers/quantization/utils/marlin_utils.py",
@@ -3012,6 +3039,7 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
         key = key_type()
         key.dtype = object()
         provider.kInt8Static = object()
+        provider.kFp8StaticTensorSym = object()
         provider.QuantKey, provider.FP4_DTYPE = key_type, key.dtype
         function(path, "select_linear_kernel", provider.__dict__)
         provider.Shapes = lambda *args: args
@@ -3248,6 +3276,7 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
         DeepseekV2MixtureOfExperts=deepseek,
         NATIVE_MEGA_MOE_BACKENDS={"deep_gemm_mega_moe"},
         Glm5NextMultiTokenPredictor=Predictor,
+        is_modelopt_mixed=lambda config: False,
         Glm5NextMoE=type("Glm5NextMoE", (torch.nn.Module,), {}),
         maybe_prefix=lambda prefix, name: f"{prefix}.{name}" if prefix else name,
         get_fused_shared_expert_layers=lambda *a, **kw: set(),
@@ -3434,6 +3463,7 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
             "torch": torch,
             "_is_moe": lambda config: False,
             "_is_kda_layer": is_kda,
+            "current_platform": NS(is_rocm=lambda: False),
             "_mla_dequantized_at_load": function(
                 upstream_source_root / "vllm/models/glm5next/common/model.py",
                 "_mla_dequantized_at_load",
@@ -3490,6 +3520,105 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
     expected = hidden * (2 if is_mtp else 3) + 3
     assert torch.equal(result, expected) and residual is hidden
     assert post is None and comb is None
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize(
+    "first,last", [(True, False), (False, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize("tokens", [7, 8, 65536])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_step5_pipeline_forward_preserves_sp_rows(
+    sequence_parallel, first, last, tokens, deferred
+):
+    """PP stages keep local shards; attention and final output recover all tokens."""
+    tp = 4
+    local_rows = (tokens + tp - 1) // tp if sequence_parallel else tokens
+    shard_calls, gather_calls, padding_sources, layer_calls = [], [], [], []
+    shared, padding = object(), object()
+
+    class Rows:
+        def __init__(self, count):
+            self.shape = (count, 4096)
+
+        def __getitem__(self, index):
+            return Rows(len(range(*index.indices(self.shape[0]))))
+
+    def shard(rows):
+        shard_calls.append(rows.shape[0])
+        return Rows((rows.shape[0] + tp - 1) // tp)
+
+    def gather(rows):
+        gather_calls.append(rows.shape[0])
+        return Rows(rows.shape[0] * tp)
+
+    def sp_padding(positions):
+        padding_sources.append(positions)
+        return padding
+
+    class Norm:
+        pass
+
+    class Layer:
+        use_moe = deferred
+        moe = NS(fuse_all_reduce=False)
+        input_layernorm = Norm()
+
+        def __call__(self, positions, hidden, residual, *, padding, **kwargs):
+            layer_calls.append((hidden.shape[0], kwargs.get("_shared_input")))
+            assert padding is (globals_padding if sequence_parallel else None)
+            attention_input = (
+                gather(hidden)[: positions.shape[0]] if sequence_parallel else hidden
+            )
+            assert attention_input.shape[0] == positions.shape[0], "RoPE token mismatch"
+            if kwargs.get("_defer_shared"):
+                return hidden, hidden, shared
+            return hidden, hidden
+
+        @staticmethod
+        def _add_for_residual(hidden, residual):
+            return hidden
+
+    globals_padding = padding
+    forward = function(
+        "vllm_sail/patch/_upstream/step5_small_kernels.py",
+        "Step5Model.forward",
+        {
+            "get_pp_group": lambda: NS(is_first_rank=first, is_last_rank=last),
+            "_step5_sp_padding": sp_padding,
+            "sp_shard": shard,
+            "sp_all_gather": gather,
+            "Step5RMSNorm": Norm,
+            "current_platform": NS(is_ppu=lambda: True),
+            "IntermediateTensors": dict,
+        },
+    )
+    positions = Rows(tokens)
+    model = NS(
+        use_sequence_parallel=sequence_parallel,
+        embed_input_ids=lambda _: Rows(tokens),
+        _cast_for_residual=lambda rows: rows,
+        start_layer=0,
+        end_layer=2,
+        layers=[Layer(), Layer()],
+    )
+    result = forward(
+        model,
+        None,
+        positions,
+        intermediate_tensors={"hidden_states": Rows(local_rows)},
+    )
+    assert layer_calls == [
+        (local_rows, None),
+        (local_rows, shared if deferred else None),
+    ]
+    assert padding_sources == ([positions] if sequence_parallel else [])
+    assert shard_calls == ([tokens] if sequence_parallel and first else [])
+    assert gather_calls == ([local_rows] * (2 + last) if sequence_parallel else [])
+    if last:
+        assert result.shape[0] == tokens
+    else:
+        assert result["hidden_states"].shape[0] == local_rows
 
 
 @pytest.mark.parametrize("has_extra", [False, True])

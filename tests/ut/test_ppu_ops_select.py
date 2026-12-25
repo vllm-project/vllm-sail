@@ -460,7 +460,7 @@ def test_resource_exclusions_survive_selection_protocol(
         (
             ["vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py"],
             "subset",
-            ["fp8-linear"],
+            ["fp8-linear", "per-token-fp8"],
         ),
         (["vllm_sail/registry/linear_kernels/__init__.py"], "full", None),
         (["vllm_sail/utils/deep_gemm.py"], "full", None),
@@ -477,7 +477,13 @@ def test_resource_exclusions_survive_selection_protocol(
             ["deepseek-v41-dsa", "deepseek-v41-fp8", "deepseek-v41-indexer-int8"],
         ),
         (["tests/e2e/test_deepseek_v41_dsa.py"], "subset", ["deepseek-v41-dsa"]),
-        (["vllm_sail/patch/enhancement/fp8_quant.py"], "full", None),
+        (["vllm_sail/patch/enhancement/fp8_quant.py"], "subset", ["per-token-fp8"]),
+        (["vllm_sail/_custom_ops.py"], "subset", ["per-token-fp8"]),
+        (
+            ["vllm_sail/patch/enhancement/models/deepseek_v4.py"],
+            "subset",
+            ["deepseek-indexer-int8", "per-token-fp8"],
+        ),
         (
             ["vllm_sail/models/deepseek_v4/ops/indexer.py"],
             "subset",
@@ -601,6 +607,17 @@ def test_catalog_preflights_required_sdk_submodules(config):
     assert {"pla.decode.kda", "pla.prefill.flashkdapro"} <= requirements["kda"]
 
 
+def test_per_token_fp8_routes_only_to_m890(selector, config):
+    path = "tests/e2e/tier_b/test_per_token_fp8_port.py"
+    result = selector.select_tests(config, [path], **OPTIONS)
+    assert result["test_ids"] == ["per-token-fp8"]
+    (group,) = selector.route_tests(config, result["test_ids"])["groups"]
+    assert group["board"] == "ppu15"
+    assert group["files"] == [path]
+    entry = next(t for t in config["test_catalog"] if t["test"] == path)
+    assert {"compressed_tensors", "deep_gemm"} <= set(entry["requires"])
+
+
 def test_fp8_linear_requires_deepgemm_on_ppu15(selector, config):
     item = next(t for t in config["test_catalog"] if t["id"] == "fp8-linear")
     assert item["boards"] == ["ppu15"]
@@ -610,6 +627,56 @@ def test_fp8_linear_requires_deepgemm_on_ppu15(selector, config):
     assert len(routes["groups"]) == 1
     assert routes["groups"][0]["board"] == "ppu15"
     assert routes["groups"][0]["files"] == ["tests/e2e/test_fp8_linear_dispatch.py"]
+
+
+@pytest.mark.parametrize(
+    "changed_paths",
+    [
+        ["vllm_sail/patch/enhancement/models/hy_v4_flash.py"],
+        ["tests/e2e/test_hy_v4_flash.py"],
+        [
+            "vllm_sail/patch/enhancement/models/hy_v4_flash.py",
+            "tests/e2e/test_hy_v4_flash.py",
+        ],
+    ],
+)
+def test_hy4_flash_explicit_catalog_routes_only_to_m890(
+    selector, config, changed_paths
+):
+    test_file = "tests/e2e/test_hy_v4_flash.py"
+    assert [t for t in config["test_catalog"] if t["test"] == test_file] == [
+        {
+            "id": "hy4-flash",
+            "test": test_file,
+            "boards": ["ppu15"],
+            "requires": [
+                "deep_gemm",
+                "flash_mla",
+                "torch",
+                "triton",
+                "vllm",
+                "vllm_sail",
+            ],
+            "board_overrides": {},
+        }
+    ]
+    result = selector.select_tests(config, changed_paths, **OPTIONS)
+    assert result["mode"] == "subset"
+    assert result["test_ids"] == ["hy4-flash"]
+    assert result["files"] == [test_file]
+    assert selector.route_tests(config, result["test_ids"]) == {
+        "groups": [
+            {
+                "group_id": "ppu15-0",
+                "board": "ppu15",
+                "test_ids": ["hy4-flash"],
+                "files": [test_file],
+            }
+        ],
+        "matrix": {
+            "include": [{"group_id": "ppu15-0", "board": "ppu15", "nproc_per_node": 1}]
+        },
+    }
 
 
 @pytest.mark.parametrize(

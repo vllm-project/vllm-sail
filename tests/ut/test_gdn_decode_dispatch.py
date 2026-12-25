@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
     )
     modules("vllm.logger", init_logger=lambda _: logger)
     torch = NS(
+        float16="fp16",
         float32="fp32",
         bfloat16="bf16",
         int32="int32",
@@ -90,11 +92,20 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
         upstream_source_root
         / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
     )
+    max_mtp_tokens = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == "MAX_FUSED_GDN_MTP_TOKENS"
+            for target in node.targets
+        )
+    )
     namespace = dict(
         torch=torch,
         current_platform=platform,
         FUSED_GDN_STATE_DTYPES=("fp32", "bf16"),
-        MAX_FUSED_GDN_MTP_TOKENS=8,
+        MAX_FUSED_GDN_MTP_TOKENS=max_mtp_tokens,
     )
 
     supports = function(path, "supports_fused_mtp_decode", namespace)
@@ -109,7 +120,9 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
             self._ba_stream = None
             self._fused_gdn_gated_rms_norm = None
             self.norm = NS(activation="silu")
+            self.model_config = vllm_config.model_config
             self.state_dtype = vllm_config.state_dtype
+            self.cache_config = NS(use_replayssm=False)
             self.speculative_config = vllm_config.speculative_config
             self.gdn_decode_kernel = env_module.VLLM_GDN_DECODE_KERNEL
             if self.gdn_decode_kernel == "cuda":
@@ -243,6 +256,35 @@ def test_extended_choices_reach_layer_initialization(
 
 
 @pytest.mark.upstream_source
+@pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp32"])
+@pytest.mark.parametrize("state_dtype", ["fp32", "bf16"])
+def test_pla_checks_activation_dtype_independently_of_state(
+    gdn_provider, dtype, state_dtype
+):
+    f = gdn_provider
+    f.config.model_config.dtype = dtype
+    f.config.state_dtype = state_dtype
+    # Even with a native kernel registered, its BF16-only path rejects FP32.
+    f.torch._C._dispatch_has_kernel_for_dispatch_key = lambda *a: True
+    layer = f.layer(None, f.config)
+    assert layer.gdn_decode_kernel == ("triton" if dtype == "fp32" else "pla")
+    assert bool(f.calls) is (dtype != "fp32")
+    assert layer.get_state_dtype()[1] == state_dtype
+
+
+@pytest.mark.upstream_source
+def test_explicit_pla_rejects_fp32_activations_before_probing(
+    gdn_provider, monkeypatch
+):
+    f = gdn_provider
+    f.config.model_config.dtype = "fp32"
+    monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "pla")
+    with pytest.raises(ValueError, match="VLLM_GDN_DECODE_KERNEL=pla.*QKV.*fp32"):
+        f.layer(None, f.config)
+    assert not f.calls
+
+
+@pytest.mark.upstream_source
 def test_explicit_cuda_requires_real_dispatch_kernel(gdn_provider, monkeypatch):
     f = gdn_provider
     monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "cuda")
@@ -256,16 +298,18 @@ def test_explicit_cuda_requires_real_dispatch_kernel(gdn_provider, monkeypatch):
 
 
 @pytest.mark.upstream_source
-def test_explicit_pla_rejects_bf16_state_without_changing_cache_dtype(
+def test_explicit_pla_accepts_bf16_state_without_changing_cache_dtype(
     gdn_provider, monkeypatch
 ):
     f = gdn_provider
     f.config.state_dtype = "bf16"
     monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", "pla")
-    with pytest.raises(ValueError, match="float32.*mamba-ssm-cache-dtype"):
-        f.layer(None, f.config)
+    # The pla k_last kernels accept a bf16 state pool (pla >= 1.1.0), so the
+    # explicit request must no longer be rejected.
+    layer = f.layer(None, f.config)
+    assert layer.gdn_decode_kernel == "pla"
     assert f.config.state_dtype == "bf16"
-    assert not f.calls
+    assert f.calls == ["pla probe"]
 
 
 @pytest.mark.upstream_source
@@ -367,6 +411,52 @@ def test_auto_native_selection_updates_the_spec_decode_flag(
     layer = f.layer(None, f.config)
     assert layer.gdn_decode_kernel == "cuda"
     assert layer.enable_fused_gdn_spec_decode is speculative
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "width,beta_scale,expected",
+    [
+        (9, 1.0, "native"),
+        (10, 1.0, "native"),
+        (16, 1.0, "native"),
+        (17, 1.0, "triton"),
+        (16, 2.0, "triton"),
+    ],
+)
+def test_verification_window_selects_the_model_layer_route(
+    gdn_provider, monkeypatch, width, beta_scale, expected
+):
+    f = gdn_provider
+    monkeypatch.setenv("VLLM_SAIL_USE_PLA", "0")
+    f.torch._C._dispatch_has_kernel_for_dispatch_key = lambda *a: True
+    layer = f.layer(None, f.config)
+    layer.beta_scale = beta_scale
+    layer.kv_cache = (None, NS(dtype="fp32"))
+    layer.prefix = "gdn"
+    metadata = NS(
+        spec_state_indices_tensor=NS(size=lambda dim: width),
+        spec_sequence_masks=object(),
+        num_prefills=0,
+        num_decodes=0,
+        num_spec_decodes=1,
+        num_actual_tokens=width,
+    )
+    calls = []
+    layer._forward_core_decode_spec_fused_norm = lambda **kw: calls.append("native")
+    layer._forward_core = lambda **kw: calls.append("triton")
+    layer._rms_norm_gated_cuda = lambda *a: calls.append("norm")
+    forward = function(
+        f.path,
+        "QwenGatedDeltaNetAttention._forward_core_fused_norm",
+        dict(
+            GDNAttentionMetadata=NS,
+            get_forward_context=lambda: NS(attn_metadata={layer.prefix: metadata}),
+        ),
+    )
+    buffer = [None] * width
+    forward(layer, None, None, None, buffer, buffer)
+    assert calls == (["native"] if expected == "native" else ["triton", "norm"])
 
 
 def _real_compile_cache_helpers(f, upstream_source_root, mega):

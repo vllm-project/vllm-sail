@@ -13,7 +13,7 @@ support for a specific deployment.
 | Native targets | Zhenwu 810E (`ppu_10`, compute capability 8.0) and Zhenwu M890 (`ppu_15`, compute capability 8.9) |
 | Bundled tuning data | Configurations include `PPU-ZW810` and `PPU-ZW810E` (Zhenwu 810E) and `ZW-M890P` (Zhenwu M890); coverage varies by shape and backend |
 | vLLM | Verified upstream ref in [verified pin](../../.github/vllm-main-verified.commit) and [kernel manifest](../../csrc/upstream/manifest.toml), built with `VLLM_TARGET_DEVICE=empty` |
-| Python | 3.10–3.13 for the plugin and CPU test matrix; SDK wheel availability determines runtime combinations |
+| Python | 3.10–3.13 for the plugin, with CPU CI on 3.12; SDK wheel availability determines runtime combinations |
 
 A tuned configuration describes a measured kernel shape. It does not establish
 full-model compatibility. A missing configuration may use backend defaults and
@@ -120,17 +120,17 @@ FA3 QSA kernels run under PCP (FA3 is gated by the same PCP policy), and the
 GDN/PLE recurrent layers run once per global request.
 
 The first milestone is fail-closed: it requires `TP=1`, `DP=1`, `DCP=1`, eager
-execution (`cudagraph_mode=NONE`) and native BF16 weights and caches. Any other
-combination is rejected with a diagnostic rather than running untested:
+execution (`cudagraph_mode=NONE`) and BF16 compute and caches. Both native BF16
+weights and offline FP8 checkpoints are supported. PLE tables can use CPU or
+disk offload. The following combinations are rejected at startup.
 
 | Unsupported under PCP | Why |
 | --- | --- |
 | FP8 / FP4 / NVFP4 main KV cache, non-BF16 indexer cache | quantized gather/writer paths are not adapted |
-| Online quantization | the first milestone is native BF16 |
+| Quantization other than offline FP8 | only BF16 compute with BF16 or offline FP8 weights is covered |
 | HiSparse index groups | the fused main prepare writes local slots only |
 | Speculative decoding, LoRA, dual batch overlap | not adapted |
 | Multimodal inputs | text-only; use `--language-model-only` |
-| PLE `cpu_offload` / `disk_offload` | global-row activation budget is not profiled |
 | `cudagraph_mode != NONE`, `TP/DP/DCP != 1` | outside the first milestone's scope |
 
 The Zhenwu M890 MXFP4 compressed-key scoring path falls back to the upstream
