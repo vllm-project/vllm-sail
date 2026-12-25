@@ -5,10 +5,9 @@
 Ports the enablement scope of upstream vLLM PR #70326 to SAIL's first
 milestone: text-only Qwen3.8-Flash-Next, TP=DP=DCP=1, PCP>=2 with expert
 parallelism, eager (``cudagraph_mode=NONE``), BF16 compute and caches.
-Offline FP8 checkpoint quantization is allowed (compute stays BF16); PLE
-cpu/disk offload is orthogonal to PCP. Everything else is fail-closed: the
-gate returns a human-readable reason instead of letting an untested
-combination run.
+Flash-Next supports offline FP8 and optional PLE offload. Qwen4-Max MXFP4
+requires explicit opt-in, a fixed parallel topology and CPU PLE offload.
+Both use BF16 compute and caches.
 
 The decision is pure so ``tests/ut`` covers it on a bare interpreter; callers
 in ``vllm_sail.patch`` extract the plain values from ``VllmConfig`` and raise.
@@ -16,10 +15,15 @@ in ``vllm_sail.patch`` extract the plain values from ``VllmConfig`` and raise.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from vllm_sail.models.qwen4_exp.qsa_fa3 import (
     qsa_fa3_kv_dtype_reason,
     qsa_fa3_shape_reason,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
 
 #: Architectures whose PCP runs through the Qwen4Exp manager subclass.
 QWEN4_EXP_PCP_ARCHITECTURES = (
@@ -44,10 +48,52 @@ PCP_KV_CACHE_DTYPES = ("auto", "bfloat16")
 #: Likewise the indexer cache stays BF16 ("auto" resolves to "bf16").
 PCP_INDEXER_KV_DTYPES = ("auto", "bf16")
 
-#: Offline weight quantization whose compute path stays BF16: PCP shards Q
-#: rows and restores BF16 hidden states, orthogonal to the FP8 GEMMs. Other
-#: schemes (MXFP4, ...) take writer paths PCP does not adapt yet.
+#: Default weight formats. The Max exception also requires a sharded PLE table.
 PCP_QUANTIZATIONS = (None, "fp8")
+
+
+def is_qwen4_max_pcp(config: VllmConfig | None, *, enabled: bool) -> bool:
+    """Match the Max checkpoint and layout before selecting its manager or PLE group."""
+    if not enabled or config is None:
+        return False
+    model = config.model_config
+    if (
+        model.quantization != "mxfp4"
+        or model.architecture != "Qwen4ExpForConditionalGeneration"
+    ):
+        return False
+    parallel = config.parallel_config
+    engram = config.engram_config
+    text = model.hf_text_config
+    # Flash-Next shares this architecture name. Only the Max layout has
+    # been exercised with a single offloaded PLE table on the first PP stage.
+    return (
+        parallel.prefill_context_parallel_size == 8
+        and parallel.pipeline_parallel_size == 4
+        and parallel.tensor_parallel_size == 1
+        and parallel.data_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.enable_expert_parallel
+        and parallel.all2all_backend == "allgather_reducescatter"
+        and config.kernel_config.moe_backend == "ppu_deep_gemm"
+        and engram is not None
+        and engram.cpu_offload
+        and not engram.disk_offload
+        and not engram.dp_shared_memory
+        and not engram.peer_group_size
+        and not engram.embedding_across_dp
+        and getattr(text, "hidden_size", None) == 8192
+        and getattr(text, "num_hidden_layers", None) == 60
+        and getattr(text, "num_experts", None) == 768
+        and getattr(text, "num_attention_heads", None) == 64
+        and getattr(text, "num_key_value_heads", None) == 4
+        and getattr(text, "head_dim", None) == 256
+        and getattr(text, "linear_num_key_heads", None) == 16
+        and getattr(text, "linear_num_value_heads", None) == 128
+        and getattr(text, "split_ngram_parts", None) == 128
+        and getattr(text, "ple_embed_dim", None) == 8192
+        and tuple(getattr(text, "ple_layer_ids", None) or ()) == (2,)
+    )
 
 
 def global_metadata_key(layer_name: str) -> str:
@@ -56,18 +102,23 @@ def global_metadata_key(layer_name: str) -> str:
 
 
 def num_tokens_for_dummy_run(
-    global_token_budget: int, pcp_world_size: int, max_num_reqs: int
+    global_token_budget: int,
+    pcp_world_size: int,
+    max_num_reqs: int,
+    *,
+    replicate_short_queries: bool = False,
 ) -> int:
     """Bound local dummy rows without multiplying the global token budget.
 
     Each rank runs roughly ``budget / pcp`` rows, but DualChunkSwap rounding
-    can add two local rows per global request. Profiling with the full global
-    budget on every rank would over-allocate activation memory by ``pcp``x.
+    can add two local rows per global request. A replicated short query can
+    add up to ``pcp_world_size - 1`` rows instead.
     """
     if pcp_world_size <= 1:
         return global_token_budget
     local_budget = (global_token_budget + pcp_world_size - 1) // pcp_world_size
-    return min(global_token_budget, local_budget + 2 * max_num_reqs)
+    slack = max(2, pcp_world_size - 1) if replicate_short_queries else 2
+    return min(global_token_budget, local_budget + slack * max_num_reqs)
 
 
 def qwen4_exp_pcp_unsupported_reason(
@@ -87,11 +138,11 @@ def qwen4_exp_pcp_unsupported_reason(
     multimodal: bool,
     hisparse: bool,
     dbo: bool,
+    max_mxfp4: bool = False,
 ) -> str | None:
     """Why this config cannot run Qwen4Exp PCP, or ``None`` if it can.
 
-    All fields are required: a fail-closed gate must not silently pass because
-    a caller forgot to report a feature. ``cudagraph_mode`` is the enum *name*
+    The Max exception defaults to disabled. ``cudagraph_mode`` is the enum *name*
     (e.g. ``"NONE"``), ``dtype`` the resolved model dtype name (``"bfloat16"``).
     """
     if pcp_size <= 1:
@@ -123,7 +174,9 @@ def qwen4_exp_pcp_unsupported_reason(
             "Qwen4Exp PCP requires a BF16 indexer cache, got "
             f"indexer_kv_dtype={indexer_kv_dtype!r}"
         )
-    if quantization not in PCP_QUANTIZATIONS:
+    if quantization not in PCP_QUANTIZATIONS and not (
+        max_mxfp4 and quantization == "mxfp4" and pcp_size == 8
+    ):
         return (
             "Qwen4Exp PCP does not support this quantization scheme, got "
             f"quantization={quantization!r}"
@@ -165,6 +218,7 @@ __all__ = [
     "QWEN4_EXP_PCP_ARCHITECTURES",
     "fa3_pcp_reason",
     "global_metadata_key",
+    "is_qwen4_max_pcp",
     "num_tokens_for_dummy_run",
     "qwen4_exp_pcp_unsupported_reason",
 ]
