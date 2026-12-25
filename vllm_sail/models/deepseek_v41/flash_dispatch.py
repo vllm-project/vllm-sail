@@ -73,3 +73,49 @@ def verification_batch(layer, rows):
     return isinstance(metadata, dict) and verify_rows(
         metadata.get(layer.swa_cache_layer.prefix), rows, layer._sail_decode_width
     )
+
+
+def overlap_role(config, prefix):
+    if (
+        not prefix
+        or not flash_target(config)
+        or not config.parallel_config.enable_expert_parallel
+        or config.parallel_config.enable_eplb
+    ):
+        return None
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    layer = extract_layer_index(prefix)
+    if layer < text_config(config).num_hidden_layers:
+        return "target"
+    if decode_width(config) and config.speculative_config is not None:
+        return "draft"
+    return None
+
+
+def shared_schedule(role, rows, swa, width, limit):
+    """Only schedule live, unmixed batches. Replay is identified by its controller."""
+    if not role or swa is None or rows <= 0 or getattr(swa, "pcp_partitioned", False):
+        return None
+    if role == "tail":
+        if (
+            0 < swa.num_prefills
+            and rows <= limit
+            and swa.num_prefill_tokens == rows
+            and not swa.num_decode_tokens
+            and not swa.num_decodes
+        ):
+            return "full"
+    if (
+        role == "draft"
+        and not swa.num_prefills
+        and not swa.num_prefill_tokens
+        and 0 < swa.num_decodes
+        and swa.num_decode_tokens == rows
+        and rows % swa.num_decodes == 0
+        and rows <= limit
+    ):
+        return "full"
+    if role == "target" and rows > limit and verify_rows(swa, rows, width):
+        return "up"
+    return None

@@ -97,3 +97,54 @@ def test_exact_verification_rows(rows):
     ):
         assert not verify_rows(NS(**(vars(swa) | change)), rows, 4)
     assert not verify_rows(swa, rows + 1, 4)
+
+
+@pytest.mark.parametrize("rows", [128, 256, 512, 1024, 2048])
+def test_short_prefill_tail_only(rows):
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=rows // 128,
+        num_prefill_tokens=rows,
+        num_decodes=0,
+        num_decode_tokens=0,
+    )
+    assert shared_schedule("tail", rows, swa, 1, 512) == (
+        "full" if rows <= 512 else None
+    )
+    swa.num_decodes = 1
+    assert shared_schedule("tail", rows, swa, 1, 512) is None
+
+
+@pytest.mark.parametrize("requests", [8, 16, 32, 64, 128, 256])
+def test_three_row_draft_only(requests):
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=requests,
+        num_decode_tokens=3 * requests,
+    )
+    assert shared_schedule("draft", 3 * requests, swa, 4, 512) == (
+        "full" if 3 * requests <= 512 else None
+    )
+    swa.num_prefills = 1
+    assert shared_schedule("draft", 3 * requests, swa, 4, 512) is None
+
+
+def test_early_up_excludes_padded_verification():
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=256,
+        num_decode_tokens=1024,
+        pcp_partitioned=False,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+    )
+    assert shared_schedule("target", 1024, swa, 4, 512) == "up"
+    swa.num_decodes = 255
+    assert shared_schedule("target", 1024, swa, 4, 512) is None
