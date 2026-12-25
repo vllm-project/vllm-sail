@@ -28,6 +28,8 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "DSV41_REUSE_TOPK": False,
+    "DSV41_REUSE_POSITIONS": False,
     "MEGA_ATTN_BLOCK64": False,
     "MEGA_MOE_SHARED_EXPERT_OVERLAP": False,
     "DSPARK_SHARED_OVERLAP": False,
