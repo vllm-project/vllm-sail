@@ -242,6 +242,84 @@ def test_dsv41_verify_full_graph_gate(gate, case):
     )
 
 
+@pytest.mark.parametrize("change", ["same", "eager", "table", "index", "graph", "off"])
+def test_verify_schedule_uses_the_length_producer(
+    packed_case, modules, monkeypatch, change
+):
+    from copy import copy
+
+    from tests.ut.test_fused_decode_metadata import API, context
+
+    case = packed_case
+    api, ctx = API(), context()
+    api.context = (0, 7, 1, 17)
+    monkeypatch.setattr(case.module, "_API", api)
+    monkeypatch.setattr(case.module, "__package__", "vllm_sail.models.deepseek_v41")
+    modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", "1")
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", "1")
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
+    monkeypatch.setenv("VLLM_SAIL_DSV41_REUSE_POSITIONS", "1")
+    monkeypatch.setenv("VLLM_SAIL_DSV41_REUSE_TOPK", str(int(change != "off")))
+
+    def view(ptr):
+        return _PackedTensor((32,), "int32", ptr=ptr)
+
+    q = _PackedTensor((32, 64, 512), "bfloat16")
+    pos = view(21)
+    ids = _PackedTensor((32, 512), "int32")
+    layer = case.layer
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
+    layer._nvfp4_kv = layer._sail_static_verify = True
+    layer._use_int8_wo_a = lambda: False
+    layer.compressed_bytes_per_token = 288
+    layer.compress_ratio = 2
+    layer.window_size = 128
+    layer.layer_id = layer.index_source_layer_id = layer.kv_source_layer_id = 2
+    layer.is_index_source = layer.is_kv_source = True
+    layer.topk_indices_buffer = ids
+    layer._store_attn_output = lambda *a: None
+    layer._compressed_kv_cache = lambda: _PackedTensor((8, 64, 288))
+    layer._decode_compressed_kv_and_topk = lambda *a: (
+        _PackedTensor((8, 64, 1, 288)),
+        ids,
+        view(22),
+    )
+    layer._verify_graph = lambda *a: None if change == "eager" else api.context
+    swa = SimpleNamespace(
+        decode_swa_indices=_PackedTensor((32, 128), "int32"),
+        decode_swa_lens=view(23),
+        token_to_req_indices=view(24),
+        is_valid_token=_PackedTensor((32,), "bool", ptr=25),
+        num_decodes=8,
+        num_decode_tokens=32,
+        seq_lens=view(26),
+        query_start_loc=view(27),
+        replay_start=view(28),
+        decode_swa_width=128,
+    )
+    flash = SimpleNamespace(block_table=view(29), block_size=64)
+    layer._forward_decode_mega(q, pos, flash, swa, object())
+    other = copy(layer)
+    other.layer_id = 3
+    other.is_index_source = other.is_kv_source = False
+    swa.is_valid_token = _PackedTensor((32,), "bool", ptr=30)
+    swa.decode_swa_lens = view(31)
+    if change == "table":
+        flash.block_table = view(32)
+    if change == "index":
+        other.index_source_layer_id = 3
+    if change == "graph":
+        api.context = (0, 7, 1, 18)
+    other._forward_decode_mega(q, pos, flash, swa, object())
+    first, second = api.seen
+    assert first["metadata"] is None
+    for key in ("topk_length", "extra_topk_length"):
+        assert (first[key] is second[key]) == (change == "same")
+    assert (second["metadata"] is not None) == (change == "same")
+    assert api.generated == (1 if change == "same" else 2)
+
+
 def test_new_switches_default_off() -> None:
     """Opt-in contract: unconfigured processes keep the baseline path."""
     assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is False

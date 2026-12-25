@@ -333,12 +333,18 @@ def _call_fused(
 
             from .fused_decode_metadata import decode_with_cached_metadata
 
-            layer, flashmla_metadata, swa_metadata = metadata_inputs
+            layer, flashmla_metadata, swa_metadata, source = metadata_inputs
+            # Static verification can share both length tensors across layers.
+            # Key the schedule by their producer, including its validity mask.
+            if source is None:
+                source = layer._decode_metadata_source_key(
+                    flashmla_metadata, swa_metadata
+                )
             return decode_with_cached_metadata(
                 api,
                 get_forward_context(),
                 id(layer),
-                layer._decode_metadata_source_key(flashmla_metadata, swa_metadata),
+                source,
                 **kwargs,
             )
         if prefill_out is not None:
@@ -1613,7 +1619,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         if graph is not None:
             from vllm.forward_context import get_forward_context
 
-            positions_int32, extra_cache, extra_idx, extra_len, lengths, _ = (
+            positions_int32, extra_cache, extra_idx, extra_len, lengths, source = (
                 self._verify_inputs(
                     q,
                     positions_int32,
@@ -1624,6 +1630,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
             )
         else:
+            source = None
             positions_int32 = positions_int32.to(torch.int32)
             extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
                 flashmla_metadata, swa_metadata
@@ -1652,7 +1659,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             extra_idx,
             extra_len,
             out,
-            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+            metadata_inputs=(self, flashmla_metadata, swa_metadata, source),
         )
 
     def _forward_paged_float(
