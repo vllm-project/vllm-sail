@@ -120,3 +120,37 @@ def test_early_up_excludes_padded_verification():
     assert shared_schedule("target", 1024, swa) == "up"
     swa.num_decodes = 255
     assert shared_schedule("target", 1024, swa) is None
+
+
+@pytest.mark.parametrize(
+    "slot,valid",
+    [
+        (0, False),
+        (32, False),
+        (64, False),
+        (128, True),
+        (192, False),
+        (1024, True),
+        (4224, True),
+        (67584, True),
+    ],
+)
+def test_packed_wire_selection_uses_common_slot(slot, valid):
+    from vllm_sail.models.deepseek_v41.flash_dispatch import packed_slot
+
+    table = NS(
+        dp_size=8,
+        tp_size=1,
+        cpu_offload=True,
+        dp_shared_memory=False,
+        peer_rows=0,
+        n_hash_cols=24,
+        part_n_hash_cols=3,
+        head_start=9,
+        dim=256,
+        _num_sms=80,
+    )
+    group = NS(world_size=8, rank_in_group=3)
+    assert packed_slot(table, group, slot) == valid
+    table.dp_shared_memory = True
+    assert not packed_slot(table, group, slot)

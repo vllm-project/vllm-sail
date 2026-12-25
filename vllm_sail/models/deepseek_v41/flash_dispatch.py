@@ -119,3 +119,22 @@ def shared_schedule(role, rows, swa):
     if role == "target" and rows == 1024 and verify_rows(swa, rows):
         return "up"
     return None
+
+
+def packed_slot(table, group, slot):
+    """Select the collective by the shared padded slot, never the local live rows."""
+    return (
+        slot in (128, 256, 512, 1024, *PREFILL_ROWS)
+        and group is not None
+        and group.world_size == 8
+        and table.cpu_offload
+        and not table.dp_shared_memory
+        and not table.peer_rows
+        and table.dp_size == 8
+        and table.tp_size == 1
+        and table.dim == 256
+        and table.n_hash_cols == 24
+        and table.part_n_hash_cols == 3
+        and table.head_start == 3 * group.rank_in_group
+        and table._num_sms > 0
+    )
