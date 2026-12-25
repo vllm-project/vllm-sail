@@ -60,6 +60,7 @@ EXPECTED_MODULES = {
     "deepseek_v41_indexer",
     "deepseek_v41_int8",
     "deepseek_v41_mega_mhc",
+    "deepseek_v41_moe",
     "glm_moe_dsa",
     "glm5_next",
     "glm5_next_indexer",
