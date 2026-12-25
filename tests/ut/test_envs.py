@@ -33,6 +33,7 @@ BOOL_DEFAULTS = {
     "MEGA_ATTN_BLOCK64": False,
     "DSV41_REUSE_GATE_MASK": False,
     "DSV41_VERIFY_POS": False,
+    "DSV41_WV_O": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,
     "STEP5_TP_DENSE_FFN": False,

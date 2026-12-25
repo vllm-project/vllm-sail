@@ -943,6 +943,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             if self.compressed_cache_prefix is not None
             else None
         )
+        if getattr(self, "_sail_wv", None) is not None and output.ndim == 2:
+            from .output_projection import project_output
+
+            data, scale = self._forward_decode_mega(q, positions, compressed, swa, None)
+            project_output(self, data, scale, output)
+            return
         if n:
             self._forward_decode_mega(q[:n], positions[:n], compressed, swa, live)
         else:
@@ -1262,6 +1268,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 quant_key=kInt8DynamicTokenSym,
             )
         if project and self._uses_channelwise_o_proj and not self._direct_int_kv:
+            if getattr(self, "_sail_wv", None) is not None:
+                from .flash_dispatch import verification_batch
+
+                if verification_batch(self, num_tokens):
+                    return hidden_states.new_empty(
+                        (num_tokens, 5120), dtype=torch.bfloat16
+                    )
             return torch.empty(
                 (num_tokens, self.n_local_groups, self.o_lora_rank),
                 dtype=torch.bfloat16,
@@ -1290,6 +1303,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             self._sail_joint_weights = joint_weights(self)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
+        self._sail_wv = None
         rows = self.n_local_groups * self.o_lora_rank
         if (
             weight.dtype != torch.float8_e4m3fn
@@ -1308,6 +1322,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         from vllm_sail.utils.deep_gemm import has_fp8_einsum
 
         self._uses_channelwise_o_proj = has_fp8_einsum()
+        if getattr(self, "_sail_flash_target", False):
+            from .output_projection import wv_parameters
+
+            self._sail_wv = wv_parameters(self)
 
     def _o_proj(
         self, attn_out: torch.Tensor | QuantizedActivation, positions: torch.Tensor
@@ -1318,6 +1336,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         INT8 weights are not dequantized; the BF16 and channelwise FP8 branches handle only non-INT8 checkpoints.
         """
         if isinstance(attn_out, torch.Tensor):
+            if getattr(self, "_sail_wv", None) is not None and attn_out.ndim == 2:
+                return attn_out
             # WO-B (and any TP communication) still runs once for the entire step.
             return self._wo_b_proj(attn_out.flatten(1))
         weight = self.wo_a.weight
