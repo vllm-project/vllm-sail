@@ -15,6 +15,42 @@ from tests.support.source import ROOT, definition, function
 from tests.ut.test_ppu_kernel_capabilities import complete_warmup_contract
 
 
+@pytest.mark.parametrize("loaded", [False, True])
+def test_rocm_deepseek_warmup_requires_imported_hooks(modules, monkeypatch, loaded):
+    calls = []
+    provider = modules("vllm.model_executor.warmup.kernel_warmup")
+    worker = NS(
+        model_runner=NS(jit_warmup_registry=NS()),
+        vllm_config=NS(kernel_config=NS(enable_jit_warmup=False)),
+    )
+    platform = NS(is_ppu=lambda: False, has_device_capability=lambda cap: False)
+    complete_warmup_contract(modules, provider, worker, platform)
+    platform.is_rocm = lambda: True
+    platform.is_cuda = lambda: False
+    worker.vllm_config.model_config.hf_text_config = NS(model_type="deepseek_v41")
+    provider.rocm_aiter_gemm_warmup = lambda runner: None
+    modules(
+        "vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup",
+        rocm_segmented_attn_autotune_warmup=lambda worker: None,
+    )
+    amd = "vllm.models.deepseek_v41.amd"
+    if loaded:
+        modules(f"{amd}.akr_hooks")
+        modules(f"{amd}.akr_warmup", prefill_warmup=calls.append)
+    else:
+        monkeypatch.delitem(sys.modules, f"{amd}.akr_hooks", raising=False)
+
+    warmup = function(
+        "vllm_sail/model_executor/warmup/ppu_kernel_warmup.py",
+        "kernel_warmup",
+        provider.__dict__,
+    )
+    warmup(worker, process_local_only=True)
+    assert calls == []
+    warmup(worker)
+    assert calls == ([worker] if loaded else [])
+
+
 @pytest.mark.upstream_source
 def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_source_root):
     copied = definition(
@@ -110,9 +146,13 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         mixer.use_flashinfer_replayssm
     ) = True
     mixer.replayssm_buffer_len = 4
-    mixer.kv_cache = [torch.full((5, 2), 7.0), torch.full((5, 3), 9.0)]
-    mixer._replayssm_ring_start = torch.ones(5, dtype=torch.int32)
-    mixer._replayssm_prev_num_accepted = torch.ones(5, dtype=torch.int32)
+    mixer.ssm_state_quantized = False
+    # Ring start and committed length live in the last per-page state.
+    mixer.kv_cache = [
+        torch.full((5, 2), 7.0),
+        torch.full((5, 3), 9.0),
+        torch.ones((5, 2), dtype=torch.int32),
+    ]
     spec = spec_cls()
     spec.mamba_cache_mode, spec.block_size = "align" if align else "all", 16
     table = torch.full((1, 4), 99, dtype=torch.int32)
@@ -179,7 +219,6 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         for state in mixer.kv_cache:
             assert torch.count_nonzero(state[1:3]).item() == 0
             state[1:3].fill_(42)
-        mixer._replayssm_ring_start.fill_(42)
         calls.append("postprocess")
         if fail:
             raise error
@@ -208,11 +247,9 @@ def test_real_replayssm_lifecycle_bounds_scratch_and_cleans_after_failure(
         assert lifecycle(runner) is None
     assert calls == [(runner, 3), *(["reset"] if align else []), "postprocess"]
     assert table.tolist() == [[99, 99, 99, 99]]
-    for state, value in zip(mixer.kv_cache, [7, 9], strict=False):
+    for state, value in zip(mixer.kv_cache, [7, 9, 1], strict=True):
         assert torch.count_nonzero(state[1:3]).item() == 0
         assert torch.all(state[0] == value) and torch.all(state[3:] == value)
-    assert torch.count_nonzero(mixer._replayssm_ring_start).item() == 0
-    assert torch.count_nonzero(mixer._replayssm_prev_num_accepted).item() == 0
 
 
 @pytest.mark.upstream_source
@@ -234,6 +271,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "cutedsl_warmup": ["cutedsl_warmup"],
         "deep_gemm_warmup": ["deep_gemm_warmup"],
         "flashinfer_autotune_cache": [
+            "flashinfer_autotune_skip_ops",
             "get_flashinfer_mm_encoder_autotune_config",
             "resolve_flashinfer_autotune_v2_root",
             "resolve_rank_flashinfer_autotune_file",
@@ -250,6 +288,8 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "qwen_triton_warmup": ["qwen_triton_warmup"],
         "qwen_vl_triton_warmup": ["qwen_vl_triton_warmup"],
         "replayssm_warmup": ["replayssm_autotune_warmup", "replayssm_lifecycle_warmup"],
+        "rocm_mxfp4_indexer_warmup": ["rocm_mxfp4_indexer_warmup"],
+        "triton_autotune": ["triton_autotune"],
         "watermark_sample_warmup": ["watermark_sample_warmup"],
     }
     for name, names in imports.items():
@@ -263,6 +303,11 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         exception=lambda *a: None,
     )
     modules("vllm.logger", init_logger=lambda _: logger)
+    modules(
+        "vllm.tracing",
+        instrument=lambda **kw: lambda f: f,
+        startup_timing=NS(phase=contextlib.nullcontext),
+    )
     modules("vllm.v1.core.kv_cache_utils", KVCacheBlockCopy=unavailable)
     modules("vllm.v1.worker.utils", copy_kv_cache_blocks_inplace=unavailable)
     modules("torch", nn=NS(Module=object), Tensor=object)
@@ -345,7 +390,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         VllmCuTeDSLJitKernel=type("CuTeKernel", (), {}),
     )
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=lambda: calls.append("sampler"),
     )
     modules(
@@ -523,11 +568,13 @@ def test_real_aiter_warmup_keeps_buckets_and_propagates_failures(
     }
     buckets = function(path, "_aiter_gemm_m_buckets", namespace)
     namespace["_aiter_gemm_m_buckets"] = buckets
-    warmup = function(path, "_rocm_aiter_gemm_warmup", namespace)
-    worker = NS(
-        vllm_config=NS(kernel_config=NS(enable_rocm_aiter_gemm_warmup=enabled)),
-        scheduler_config=NS(max_num_batched_tokens=max_m),
-        model_runner=NS(_dummy_run=dummy),
+    warmup = function(path, "rocm_aiter_gemm_warmup", namespace)
+    runner = NS(
+        vllm_config=NS(
+            kernel_config=NS(enable_rocm_aiter_gemm_warmup=enabled),
+            scheduler_config=NS(max_num_batched_tokens=max_m),
+        ),
+        _dummy_run=dummy,
     )
     expected_buckets = set()
     for m in range(1, max_m + 1):
@@ -552,11 +599,11 @@ def test_real_aiter_warmup_keeps_buckets_and_propagates_failures(
     )
     if fail and expected:
         with pytest.raises(RuntimeError) as raised:
-            warmup(worker)
+            warmup(runner)
         assert raised.value is error
         assert calls == expected[:1] and logs == []
     else:
-        assert warmup(worker) is None
+        assert warmup(runner) is None
         assert calls == expected
         assert len(logs) == int(enabled)
         if enabled:
@@ -648,18 +695,20 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     fail,
 ):
     torch = pytest.importorskip("torch")
-    mixer_cls = type("MambaMixer2", (), {})
+    base = type("MambaBase", (), {})
+    modules("vllm.model_executor.layers.mamba.abstract", MambaBase=base)
+    mixer_cls = type("MambaMixer2", (base,), {})
     modules("vllm.model_executor.layers.mamba.mamba_mixer2", MambaMixer2=mixer_cls)
     storage = torch.full((5, 4), 7.0)
     narrow, wide = storage[:, :2], storage[:, :3]
     assert narrow.data_ptr() == wide.data_ptr()
-    tracker = torch.ones(5, dtype=torch.int32)
+    tracker = torch.ones((5, 2), dtype=torch.int32)
     mixers = []
     for view in (narrow, wide):
         mixer = mixer_cls()
         mixer.use_replayssm, mixer.replayssm_buffer_len = True, 4
-        mixer.kv_cache = [view]
-        mixer._replayssm_ring_start = mixer._replayssm_prev_num_accepted = tracker
+        mixer.ssm_state_quantized = False
+        mixer.kv_cache = [view, tracker]
         mixers.append(mixer)
     runner = NS(
         vllm_config=NS(use_v2_model_runner=True),
@@ -677,7 +726,7 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     def exercise():
         with temporary(runner, 2, prepare_dummy_block_tables=False):
             storage[1:3, :3].fill_(42)
-            tracker.fill_(42)
+            tracker[1:3].fill_(42)
             if fail:
                 raise error
 
@@ -690,7 +739,8 @@ def test_real_replayssm_temporary_state_cleans_overlaid_views_not_padding(
     assert torch.count_nonzero(storage[1:3, :3]).item() == 0
     assert torch.all(storage[0] == 7) and torch.all(storage[3:] == 7)
     assert torch.all(storage[:, 3] == 7)
-    assert torch.count_nonzero(tracker).item() == 0
+    assert torch.count_nonzero(tracker[1:3]).item() == 0
+    assert torch.all(tracker[0] == 1) and torch.all(tracker[3:] == 1)
 
 
 def _glm_kda_warmup_boundary(modules, monkeypatch, root, torch, capability):

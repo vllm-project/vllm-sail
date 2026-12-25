@@ -13,7 +13,7 @@ support for a specific deployment.
 | Native targets | Zhenwu 810E (`ppu_10`, compute capability 8.0) and Zhenwu M890 (`ppu_15`, compute capability 8.9) |
 | Bundled tuning data | Configurations include `PPU-ZW810` and `PPU-ZW810E` (Zhenwu 810E) and `ZW-M890P` (Zhenwu M890); coverage varies by shape and backend |
 | vLLM | Verified upstream ref in [verified pin](../../.github/vllm-main-verified.commit) and [kernel manifest](../../csrc/upstream/manifest.toml), built with `VLLM_TARGET_DEVICE=empty` |
-| Python | 3.10–3.13 for the plugin and CPU test matrix; SDK wheel availability determines runtime combinations |
+| Python | 3.10–3.13 for the plugin, with CPU CI on 3.12; SDK wheel availability determines runtime combinations |
 
 A tuned configuration describes a measured kernel shape. It does not establish
 full-model compatibility. A missing configuration may use backend defaults and
@@ -97,6 +97,16 @@ Model registration and kernel availability are separate checks. Record the exact
 checkpoint revision, quantization, context length, parallelism and SDK when
 reporting a successful model run. Newly compiled model-specific operations need
 numerical and model-level validation on each target device.
+
+### Step5 static expert replicas (experimental)
+
+`VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS=32` maps the 352-expert MXFP4
+checkpoint to 384 physical slots, duplicating experts 0–31; default `0` keeps
+original placement. Requires `--moe-backend deep_gemm_mega_moe`,
+`--all2all-backend deepep_low_latency` and
+`VLLM_SAIL_MEGA_MOE_MMA_TYPE=fp4xfp4`. Keep EPLB off and core
+`num_redundant_experts=0`; DBO, context parallelism, sleep mode and
+routed-expert output are unsupported.
 
 ## Selecting a backend
 

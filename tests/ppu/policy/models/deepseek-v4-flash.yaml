@@ -1,6 +1,6 @@
 schema_version: ppu-test-policy/v1
 model_id: deepseek-ai/DeepSeek-V4-Flash
-recipe: tests/ppu/recipes/deepseek-ai/DeepSeek-V4-Flash.yaml
+recipe: recipes/models/deepseek-ai/DeepSeek-V4-Flash.yaml
 hardware: zhenwu_m890
 accuracy_gate:
   method: golden_band
@@ -19,6 +19,7 @@ tiers:
       temperature: 0.0
       stream:
         max_tokens: 64
+        enable_thinking: false
   model_sanity:
     stages:
       - id: sanity

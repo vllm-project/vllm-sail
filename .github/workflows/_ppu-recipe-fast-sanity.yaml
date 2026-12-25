@@ -3,6 +3,10 @@ name: PPU recipe fast sanity
 on:
   workflow_call:
     inputs:
+      image_digest:
+        description: Validated PR runtime digest in the trusted repository
+        type: string
+        default: ""
       pr_mode:
         type: boolean
         default: false
@@ -53,7 +57,12 @@ jobs:
     if: >-
       ${{ (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
       (!inputs.pr_mode || (inputs.recipe_matrix || '') == '') }}
-    runs-on: ubuntu-latest
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.select.outputs.recipe_matrix }}
@@ -101,6 +110,33 @@ jobs:
                grep -Fq -- '--pr-default' scripts/ci/ppu_e2e_select.py; then
             extra_args+=(--pr-default)
           fi
+          set -euo pipefail
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            if python3 -m pip --version >/dev/null 2>&1; then
+              elevate=()
+              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
+              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
+            else
+              apt_prefix=()
+              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
+              (
+                cd / &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
+                ) &&
+                (
+                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
+                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
+                )
+              )
+            fi
+          fi
+          python3 -I -c 'import yaml'
           python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
@@ -119,7 +155,7 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 4 || (inputs.pr_mode && 4 || 6) }}
+      max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 4 || (inputs.pr_mode && 6 || 8) }}
       matrix:
         model: ${{ fromJson(inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}').include }}
     defaults:
@@ -271,6 +307,7 @@ jobs:
         uses: actions/github-script@v7
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
         with:
           retries: 3
           script: |
@@ -298,7 +335,7 @@ jobs:
             if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
-            const image = parsed.runtime_image;
+            let image = parsed.runtime_image;
             const validHost = (hostPort) => {
               let host = hostPort;
               let hasPort = false;
@@ -333,6 +370,12 @@ jobs:
             }
             if (!ok) {
               throw new Error('Invalid runtime_image in scripts/ci/ppu_ci_images.json');
+            }
+            const digest = process.env.PR_IMAGE_DIGEST;
+            if (digest) {
+              if (!/^sha256:[0-9a-f]{64}$/.test(digest)) throw new Error('Invalid PR image digest');
+              const end = image.includes('@') ? image.indexOf('@') : image.lastIndexOf(':');
+              image = image.slice(0, end) + '@' + digest;
             }
             core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);
             core.setOutput('image', image);
@@ -785,6 +828,8 @@ jobs:
             reason=$(python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_diagnostics.py")
           elif [[ "$status" == fail && "$collect_outcome" != success ]]; then
             reason=artifact_collection_failed
+          elif [[ "$status" == fail && "$RETENTION_OUTCOME" != success ]]; then
+            reason=private_retention_failed
           fi
           printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I - "$status" "$retention" "$reason" <<'PYTHON'

@@ -2,31 +2,25 @@
 """The PPU platform.
 
 PPU hardware is CUDA-compatible, so this class inherits
-:class:`vllm.platforms.cuda.NvmlCudaPlatform` and reuses upstream vLLM's CUDA
+:class:`vllm.platforms.cuda.CudaPlatformBase` and reuses upstream vLLM's CUDA
 attention backends, distributed communication, compilation and kernel
-infrastructure wholesale. Only genuine PPU differences are overridden.
-
-Deliberately inherited from ``NvmlCudaPlatform`` (do not re-implement):
-``set_device``, ``get_current_memory_usage``, ``get_vit_attn_backend``,
-``get_punica_wrapper``, ``get_device_communicator_cls``, ``supports_fp8``,
-``opaque_attention_op``, ``get_static_graph_wrapper_cls``,
-``stateless_init_device_torch_dist_pg``, ``device_count``,
-``check_if_supports_dtype``, ``insert_blocks_to_device``,
-``swap_out_blocks_to_host``, ``support_hybrid_kv_cache``,
-``support_static_graph_mode``, ``num_compute_units``,
-``use_custom_op_collectives``.
+infrastructure. Device management queries use the SAIL SDK's HGML library.
 """
 
 from __future__ import annotations
 
+import os
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.logger import init_logger
-from vllm.platforms.cuda import NvmlCudaPlatform
+from vllm.platforms.cuda import CudaPlatformBase
 from vllm.platforms.interface import DeviceCapability, PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+from vllm_sail.native.hgml import HgmlError, get_hgml
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
@@ -105,7 +99,7 @@ def _get_backend_priorities(
     ]
 
 
-class PPUPlatform(NvmlCudaPlatform):
+class PPUPlatform(CudaPlatformBase):
     """vLLM platform for PPU accelerators.
 
     ``_enum`` is deliberately ``PlatformEnum.CUDA`` rather than
@@ -140,6 +134,210 @@ class PPUPlatform(NvmlCudaPlatform):
     ray_noset_device_env_vars: list[str] = [
         "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES",
     ]
+
+    @classmethod
+    def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
+        if device_id.strip().startswith(("GPU-", "PPU-")):
+            return get_hgml().index_by_uuid(device_id.strip())
+        index = int(device_id)
+        if index < 0:
+            raise ValueError(f"Invalid PPU device ID {device_id!r}")
+        return index
+
+    @classmethod
+    def _visible_physical_ids(cls) -> list[int] | None:
+        visible = os.environ.get(cls.device_control_env_var)
+        if visible is None:
+            return None
+        if not visible or visible.split(",", 1)[0] == "-1":
+            return []
+
+        entries = visible.split(",")
+        numeric = all(entry.isascii() and entry.isdecimal() for entry in entries)
+        uuids = all(
+            entry.startswith(("GPU-", "PPU-"))
+            and len(entry) > 4
+            and not any(char.isspace() for char in entry)
+            for entry in entries
+        )
+        if not (numeric or uuids):
+            raise ValueError(
+                f"Cannot resolve {cls.device_control_env_var}={visible!r} via HGML: "
+                "expected only ordinals or only UUIDs"
+            )
+        indices = [cls.device_control_id_to_physical_device_id(e) for e in entries]
+        if len(set(indices)) != len(indices):
+            raise ValueError(f"Duplicate PPU devices in {cls.device_control_env_var}")
+        return indices
+
+    @classmethod
+    def _hgml_visible_ids(cls) -> range | list[int]:
+        indices = cls._visible_physical_ids()
+        if indices == []:
+            return indices
+        count = get_hgml().count()
+        if indices is None:
+            return range(count)
+        if max(indices) >= count:
+            raise ValueError(
+                f"{cls.device_control_env_var} references an ordinal outside "
+                f"HGML's {count} devices"
+            )
+        return indices
+
+    @classmethod
+    def device_count(cls) -> int:
+        if torch.cuda.is_initialized():
+            # Query the runtime count directly. Some Torch versions prefer
+            # a management-library probe even after initialization.
+            return torch._C._cuda_getDeviceCount()
+        try:
+            return len(cls._hgml_visible_ids())
+        except (HgmlError, ValueError) as exc:
+            raise RuntimeError(
+                f"Cannot determine visible PPU count before Torch initialization: {exc}"
+            ) from exc
+
+    @classmethod
+    def _logical_to_torch_device_id(
+        cls, device_id: int, assigned: list[int] | None
+    ) -> int:
+        if assigned is None:
+            return device_id
+        physical_id = assigned[device_id]
+        visible_ids = cls._visible_physical_ids()
+        if visible_ids is None:
+            return physical_id
+        if len(visible_ids) != cls.device_count() or physical_id not in visible_ids:
+            raise ValueError(
+                f"Cannot map assigned PPU {physical_id} to a Torch-visible ordinal "
+                f"using {cls.device_control_env_var}"
+            )
+        return visible_ids.index(physical_id)
+
+    @classmethod
+    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+        try:
+            if device_id < 0:
+                raise IndexError(f"Negative visible PPU ordinal {device_id}")
+            if torch.cuda.is_initialized():
+                if device_id >= cls.device_count():
+                    raise IndexError(f"PPU ordinal {device_id} is not visible to Torch")
+                return DeviceCapability(*torch.cuda.get_device_capability(device_id))
+            index = cls._hgml_visible_ids()[device_id]
+            return DeviceCapability(*get_hgml().capability(index))
+        except (RuntimeError, IndexError, ValueError) as exc:
+            logger.debug(
+                "Cannot query capability of visible PPU %s: %s", device_id, exc
+            )
+            return None
+
+    @classmethod
+    def _get_logical_device_property(cls, device_id: int, property_name: str):
+        from vllm.platforms.interface import get_assigned_physical_gpu_ids
+
+        if device_id < 0:
+            raise IndexError(f"Negative logical PPU ordinal {device_id}")
+        initialized = torch.cuda.is_initialized()
+        assigned = get_assigned_physical_gpu_ids()
+        try:
+            # Assigned IDs already identify a physical PPU, including devices
+            # outside this process's mask. Unassigned IDs follow Torch's
+            # visible ordering once the runtime has applied the mask.
+            if not initialized or assigned is not None:
+                if assigned is None and os.environ.get(cls.device_control_env_var):
+                    index = cls._hgml_visible_ids()[device_id]
+                else:
+                    index = cls.device_id_to_physical_device_id(device_id)
+                return getattr(get_hgml(), property_name)(index)
+        except (HgmlError, IndexError, ValueError) as exc:
+            if not initialized:
+                raise RuntimeError(
+                    f"Cannot query {property_name} of logical PPU {device_id} "
+                    f"before Torch initialization: {exc}"
+                ) from exc
+            logger.debug(
+                "HGML %s query for logical PPU %s failed: %s",
+                property_name,
+                device_id,
+                exc,
+            )
+
+        visible_id = cls._logical_to_torch_device_id(device_id, assigned)
+        if not 0 <= visible_id < cls.device_count():
+            raise IndexError(f"Logical PPU {device_id} is not visible to Torch")
+        return getattr(torch.cuda.get_device_properties(visible_id), property_name)
+
+    @classmethod
+    def get_device_name(cls, device_id: int = 0) -> str:
+        return cls._get_logical_device_property(device_id, "name")
+
+    @classmethod
+    def get_device_uuid(cls, device_id: int = 0) -> str:
+        return get_hgml().uuid(cls.device_id_to_physical_device_id(device_id))
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return cls._get_logical_device_property(device_id, "total_memory")
+
+    @classmethod
+    def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
+        # A positive HGML peer status alone does not establish the guarantees
+        # required by vLLM's CUDA custom all-reduce or NVLink fabric paths.
+        return False
+
+    @classmethod
+    def is_confidential_compute(cls) -> bool:
+        return False
+
+    @classmethod
+    def log_warnings(cls) -> None:
+        # vLLM invokes this during platform import. Keep SDK initialization
+        # deferred until the first device query.
+        pass
+
+    @classmethod
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        hgml = get_hgml()
+        buses = {index: hgml.pci_bus_id(index) for index in range(hgml.count())}
+        if not buses:
+            raise HgmlError("HGML returned no PPU PCI bus IDs")
+        return buses
+
+    @classmethod
+    def _get_physical_device_numa_node(cls, index: int) -> int | None:
+        try:
+            node = get_hgml().numa_node(index)
+            cpulist = Path(f"/sys/devices/system/node/node{node}/cpulist")
+            if cpulist.read_text().strip():
+                return node
+        except (HgmlError, OSError):
+            pass
+        return None
+
+    @classmethod
+    def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        try:
+            index = cls.device_id_to_physical_device_id(device_id)
+        except (HgmlError, IndexError, ValueError):
+            return None
+        return cls._get_physical_device_numa_node(index)
+
+    @classmethod
+    def get_all_device_numa_nodes(cls) -> list[int] | None:
+        try:
+            nodes = []
+            indices = cls._hgml_visible_ids()
+            if torch.cuda.is_initialized() and len(indices) != cls.device_count():
+                return None
+            for index in indices:
+                node = cls._get_physical_device_numa_node(index)
+                if node is None:
+                    return None
+                nodes.append(node)
+            return nodes
+        except (HgmlError, IndexError, ValueError):
+            return None
 
     @classmethod
     def is_ppu(cls) -> bool:
@@ -186,10 +384,27 @@ class PPUPlatform(NvmlCudaPlatform):
         register into them so every ``vllm/_custom_ops.py`` wrapper resolves
         with no patching. See ``docs/developer_guide/kernels.md``.
         """
+        from vllm_sail import _custom_ops as sail_ops
         from vllm_sail import native
 
         native.install()
+        sail_ops.ensure_lora_ops_initialized()
         super().import_kernels()
+
+    @classmethod
+    def pre_register_and_update(cls, parser=None) -> None:
+        from vllm_sail import _custom_ops as sail_ops
+
+        sail_ops.ensure_lora_ops_initialized()
+        super().pre_register_and_update(parser)
+
+    @classmethod
+    def get_punica_wrapper(cls) -> str:
+        from vllm_sail import _custom_ops as sail_ops
+
+        if sail_ops.ensure_lora_ops_initialized():
+            return "vllm_sail.lora.punica_ppu.PunicaWrapperPPU"
+        return super().get_punica_wrapper()
 
     @classmethod
     def get_valid_backends(
@@ -256,43 +471,83 @@ class PPUPlatform(NvmlCudaPlatform):
         This is the sanctioned hook for platform-specific config defaults, and
         it is why none of these settings needs a patch.
         """
+        if vllm_config.parallel_config.use_ubatching:
+            from vllm_sail.registry.simulated_router import uniform_simulation_enabled
+
+            if uniform_simulation_enabled():
+                raise ValueError(
+                    "SAIL uniform routing simulation does not support microbatching. "
+                    "Disable --enable-dbo and set --ubatch-size 1."
+                )
+
         # Registering PPU custom ops here (rather than at plugin import) keeps
         # the registration after torch and the platform are both initialised.
         from vllm_sail import ops  # noqa: F401
-        from vllm_sail.models.deepseek_v41.config import (
-            normalize_expert_dtype,
-            uses_int8_w8a8,
-        )
+        from vllm_sail.models.deepseek_v41.config import normalize_expert_dtype
         from vllm_sail.renderers.qwen4exp_mode import select_qwen4exp_mode
 
         normalize_expert_dtype(vllm_config)
+        from vllm_sail.models.step5.expert_layout import validate_static_experts_config
+
+        if validate_static_experts_config(
+            vllm_config
+        ) and not cls.has_device_capability(89):
+            raise ValueError(
+                "Static Step5 experts require PPU compute capability >= 8.9"
+            )
 
         # Qwen4Exp checkpoints render chat through a native Python encoder when
         # they ship no Jinja template; default them to the out-of-tree renderer.
         select_qwen4exp_mode(vllm_config.model_config)
 
-        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe":
+        if vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe" and (
+            getattr(vllm_config.model_config.hf_text_config, "model_type", None)
+            != "step5_mtp"
+        ):
             import torch
 
             from vllm_sail.utils.deep_gemm_mega import (
                 check_mega_moe_supported,
                 mma_type_for_expert_dtype,
+                resolve_expert_dtype,
+                step5_uses_int8_w8a8,
             )
 
             config = vllm_config.model_config.hf_text_config
             device = torch.device("cuda", torch.cuda.current_device())
+            expert_dtype = resolve_expert_dtype(vllm_config)
             quant_config = vllm_config.quant_config
-            if uses_int8_w8a8(vllm_config):
-                if vllm_config.parallel_config.enable_eplb:
-                    raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
+            if (
+                getattr(config, "model_type", None) == "glm5_next_text"
+                and quant_config is not None
+                and quant_config.get_name() in ("mxfp4", "compressed-tensors")
+            ):
+                mma_type = "fp4xfp4" if quant_config.get_name() == "mxfp4" else None
+            elif (
+                quant_config is not None
+                and quant_config.get_name() == "mxfp4"
+                and expert_dtype in ("fp4", "mxfp4")
+                and _is_glm_dsa_or_draft(vllm_config)
+            ):
+                mma_type = "fp4xfp4"
+            elif step5_uses_int8_w8a8(vllm_config):
+                parallel = vllm_config.parallel_config
+                if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
+                    raise ValueError("Step5 INT8 MegaMoE does not support EPLB")
                 mma_type = mma_type_for_expert_dtype("int8")
+            elif expert_dtype == "int8":
+                # INT8 weights require SM80 kernels, not deferred floating-point validation.
+                mma_type = mma_type_for_expert_dtype(expert_dtype)
+                if vllm_config.parallel_config.enable_eplb:
+                    from vllm_sail.utils.deep_gemm_mega import check_int8_mega_moe_eplb
+
+                    check_int8_mega_moe_eplb(vllm_config)
             elif (
                 getattr(config, "expert_dtype", None) in (None, "fp8")
                 and quant_config is not None
                 and quant_config.get_name() == "compressed-tensors"
             ):
-                # Per-projection overrides can change the routed expert format.
-                # Validate it with the resolved weights and geometry in the layer.
+                # Preserve main's per-projection FP8 validation in the actual expert layer.
                 mma_type = None
             else:
                 if getattr(config, "expert_dtype", "fp4") != "fp4":
@@ -300,7 +555,7 @@ class PPUPlatform(NvmlCudaPlatform):
                         "SAIL MegaMoE requires MXFP4 experts (expert_dtype=fp4) "
                         "or channelwise FP8 experts."
                     )
-                mma_type = mma_type_for_expert_dtype("fp4")
+                mma_type = mma_type_for_expert_dtype(expert_dtype)
             check_mega_moe_supported(
                 device,
                 config.hidden_size,
@@ -351,3 +606,15 @@ class PPUPlatform(NvmlCudaPlatform):
     def use_custom_allreduce(cls) -> bool:
         """PPU has no custom all-reduce kernel; use NCCL."""
         return False
+
+
+def _is_glm_dsa_or_draft(vllm_config):
+    """The GLM DSA draft shares its model type with other DeepSeek drafts."""
+    config = vllm_config.model_config.hf_text_config
+    model_type = getattr(config, "model_type", None)
+    if model_type == "glm_moe_dsa":
+        return True
+    if model_type != "deepseek_mtp":
+        return False
+    target = getattr(vllm_config.speculative_config, "target_model_config", None)
+    return target is not None and target.hf_text_config.model_type == "glm_moe_dsa"
