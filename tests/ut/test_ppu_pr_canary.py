@@ -20,6 +20,7 @@ from tests.ut.test_ppu_ci_command import (
     ROOT,
     SHA,
     USER,
+    http_error,
     make_controller,
     nightly_setup,
     permission,
@@ -49,6 +50,18 @@ def test_dispatch_and_validate(mode):
     assert set(inputs) == set(CONFIG[True]["workflow_dispatch"]["inputs"])
     executor, _ = setup_executor(mode)
     executor.validate()
+
+
+def test_dispatch_http_error_returns_safe_rejection():
+    controller, gh, _ = nightly_setup(REQUEST)
+    gh.add("GET", ROOT + "/pulls/7", TARGET).add(
+        "POST", ROOT + DISPATCH, http_error(422)
+    )
+    controller.command()
+    assert len(gh.writes(DISPATCH)) == 1
+    assert reactions(gh) == ["eyes", "-1"]
+    assert reply(gh).splitlines()[1:] == ["PR Canary dispatch failed (HTTP 422)."]
+    assert not states(gh)
 
 
 @pytest.mark.parametrize(
@@ -104,6 +117,7 @@ def setup_executor(mode="full", smoke="success", jobs=None):
         {"mode": "arbitrary"},
         {"upstream_sha": SHA},
         {"head_sha": OLD},
+        {"requester": "@author"},
         {"upstream_sha": "main"},
         {"force": "true"},
     ],
@@ -115,15 +129,19 @@ def test_executor_rejects_input_substitution(change):
         control.validate()
 
 
-def test_executor_rejects_comment_from_another_pr():
+@pytest.mark.parametrize(
+    "user, number",
+    [({**USER, "login": "other"}, 7), ({**USER, "type": "Bot"}, 7), (USER, 8)],
+)
+def test_executor_rejects_mismatched_comment(user, number):
     control, gh = setup_executor()
     gh.add(
         "GET",
         ROOT + "/issues/comments/42",
         {
-            "user": USER,
+            "user": user,
             "body": REQUEST,
-            "issue_url": f"https://api.github.com{ROOT}/issues/8",
+            "issue_url": f"https://api.github.com{ROOT}/issues/{number}",
         },
     )
     with pytest.raises(Rejected, match="request comment"):
@@ -146,7 +164,28 @@ def test_successful_report_for_exact_pair():
     assert not states(gh)
 
 
-@pytest.mark.parametrize("jobs", [[], [{"name": SMOKE_JOB, "conclusion": "skipped"}]])
+@pytest.mark.parametrize("job, label", [("build", "Build"), ("smoke", "PPU smoke")])
+@pytest.mark.parametrize("result", ["failure", "skipped", "cancelled"])
+def test_report_requires_successful_build_and_smoke(job, label, result):
+    # Keep the other results green so each check independently gates the verdict.
+    control, gh = setup_executor(jobs=[{"name": SMOKE_JOB, "conclusion": "success"}])
+    needs = json.loads(control.env["NEEDS"])
+    needs[job]["result"] = result
+    control.env["NEEDS"] = json.dumps(needs)
+    with pytest.raises(Rejected, match="Incomplete"):
+        control.report()
+    assert f"{label} `{result}`" in reply(gh)
+    assert not states(gh)
+
+
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [],
+        [{"name": SMOKE_JOB, "conclusion": "skipped"}],
+        [{"name": SMOKE_JOB, "conclusion": "failure"}],
+    ],
+)
 def test_green_wrapper_without_real_smoke_fails(jobs):
     control, gh = setup_executor(jobs=jobs)
     with pytest.raises(Rejected, match="Incomplete"):
@@ -154,13 +193,16 @@ def test_green_wrapper_without_real_smoke_fails(jobs):
     assert "unverified" in reply(gh)
 
 
-def test_cpu_only_and_stale_retry():
+@pytest.mark.parametrize(
+    "change", [{"head": {"sha": OLD}}, {"state": "closed"}, {"base": PR["base"]}]
+)
+def test_cpu_only_and_stale_retry(change):
     control, gh = setup_executor("cpu", "skipped")
     control.report()
     assert "Passed" in reply(gh) and "not requested" in reply(gh)
     gh.page(COMMENTS, [{"id": 45, "user": BOT, "body": reply(gh)}])
     gh.add("PATCH", ROOT + "/issues/comments/45", None)
-    gh.add("GET", ROOT + "/pulls/7", {**TARGET, "head": {"sha": OLD}})
+    gh.add("GET", ROOT + "/pulls/7", {**TARGET, **change})
     with pytest.raises(Rejected, match="Outdated"):
         control.report()
     assert "Outdated" in gh.writes("/issues/comments/45")[0][2]["body"]
@@ -200,6 +242,33 @@ def test_isolation_and_smoke_policy():
     assert model["recipe_path"] == policy["recipe"]
     assert "needs.validate.result == 'success'" in JOBS["report"]["if"]
     assert JOBS["report"]["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+
+
+def test_cpu_isolates_git_before_both_checkouts(tmp_path):
+    steps = JOBS["cpu"]["steps"]
+    setup = steps[0]
+    assert "run" in setup and "if" not in setup
+    env_file = tmp_path / "github-env"
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), GITHUB_ENV=str(env_file))
+    subprocess.run(
+        ["bash", "-e", "-c", setup["run"]], cwd=tmp_path, env=env, check=True
+    )
+    exported = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert exported["GIT_CONFIG_NOSYSTEM"] == "1"
+    config = Path(exported["GIT_CONFIG_GLOBAL"])
+    assert config.parent == tmp_path and config.read_bytes() == b""
+    subprocess.run(
+        ["git", "config", "--global", "--add", "safe.directory", str(tmp_path)],
+        cwd=tmp_path,
+        env={**env, **exported},
+        check=True,
+    )
+    assert str(tmp_path) in config.read_text()
+    checkouts = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+    assert [s["with"]["path"] for s in checkouts] == ["trusted", "candidate"]
+    for step in checkouts:
+        assert step["with"]["persist-credentials"] is False
+        assert exported.keys().isdisjoint(step.get("env", {}))
 
 
 @pytest.mark.parametrize(

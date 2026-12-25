@@ -3,6 +3,7 @@
 
 import json
 import re
+import urllib.error
 
 from scripts.ci.ppu_ci_command import Controller, Rejected, main
 
@@ -38,11 +39,14 @@ def dispatch(controller, action, pr, login, cid):
         "upstream_sha": match[1],
         "mode": mode,
     }
-    controller.api(
-        "POST",
-        f"/actions/workflows/{WORKFLOW}/dispatches",
-        {"ref": controller.default_branch, "inputs": inputs},
-    )
+    try:
+        controller.api(
+            "POST",
+            f"/actions/workflows/{WORKFLOW}/dispatches",
+            {"ref": controller.default_branch, "inputs": inputs},
+        )
+    except urllib.error.HTTPError as exc:
+        raise Rejected(f"PR Canary dispatch failed (HTTP {exc.code}).") from exc
     return (
         f"PR Canary ({mode}) requested for SAIL `{inputs['head_sha']}` "
         f"and vLLM `{match[1]}`. [Actions]({controller.url}/actions/workflows/{WORKFLOW})"
