@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_ENGRAM_ROW_A2A: bool = False
     VLLM_SAIL_DSV41_REUSE_GATE_MASK: bool = False
     VLLM_SAIL_DSV41_VERIFY_POS: bool = False
+    VLLM_SAIL_DSV41_MHC_FP8: bool = False
     VLLM_SAIL_DSV41_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
@@ -127,6 +128,7 @@ if TYPE_CHECKING:
     VLLM_PPU_ENGRAM_ROW_A2A: bool = False
     VLLM_PPU_DSV41_REUSE_GATE_MASK: bool = False
     VLLM_PPU_DSV41_VERIFY_POS: bool = False
+    VLLM_PPU_DSV41_MHC_FP8: bool = False
     VLLM_PPU_DSV41_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
@@ -523,6 +525,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Reuse int32 target positions within one full graph traversal.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_MHC_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Consume token FP8 outputs from the 1224 mHC ABI on verified target layers.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_WV_O",

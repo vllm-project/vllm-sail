@@ -60,6 +60,16 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
         if use_int8:
             self.hf_to_vllm_mapper = int8_weights_mapper(self.hf_to_vllm_mapper)
 
+        if (
+            current_platform.is_ppu()
+            and not use_int8
+            and getattr(getattr(self, "language_model", None), "model", None)
+            is not None
+        ):
+            from vllm_sail.models.deepseek_v41.mhc_outputs import bind_consumers
+
+            bind_consumers(self.language_model.model)
+
         # vLLM resolves decoder_replay_start from max(kv_source_layer_ids)
         # after checking the actual SWA cache and replay support on this rank.
         # Bind only the backbone layers that run under that replay controller.

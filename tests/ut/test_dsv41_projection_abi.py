@@ -48,10 +48,31 @@ def test_legacy_rounding_only_for_explicit_consumer(
         if invalid == "unknown"
         else "const float amax = fmaxf(max_abs, 1e-10f); float scale = amax * (1.0f / 448.0f); inv=__fdividef(448.f,amax);"
     )
-    for fn in (abi._header, abi.output_projection):
+    for fn in (abi._header, abi.output_projection, abi._mhc_policy):
         fn.cache_clear()
     try:
         assert abi.output_projection() is (op if opt_in and invalid is None else None)
+        assert not abi.mhc_token_scales()
     finally:
-        for fn in (abi._header, abi.output_projection):
+        for fn in (abi._header, abi.output_projection, abi._mhc_policy):
             fn.cache_clear()
+
+
+def test_mhc_binding_and_storage_use_different_names(monkeypatch):
+    # The public keyword is y_token_sf. The native kernel stores it via primary_sf.
+    header = (
+        "void store_token_fp8(){a.y_fp8;a.primary_sf;}"
+        "void compute_token_fp8_scale(float x){"
+        "amax=fmaxf(x,1e-10f);scale=amax*(1.f/448.f);inv=__fdividef(448.f,amax);}"
+    )
+    monkeypatch.setattr(abi, "_header", lambda name: header)
+    sdk = NS(mega_mhc=lambda *, y_fp8=None, y_token_sf=None: None)
+    monkeypatch.setattr(abi, "_sdk", lambda: sdk)
+    try:
+        abi._mhc_policy.cache_clear()
+        assert abi._mhc_policy() == "legacy"
+        sdk.mega_mhc = lambda *, y_fp8=None: None
+        abi._mhc_policy.cache_clear()
+        assert abi._mhc_policy() is None
+    finally:
+        abi._mhc_policy.cache_clear()

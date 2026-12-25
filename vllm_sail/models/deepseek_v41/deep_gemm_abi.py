@@ -90,3 +90,46 @@ def output_projection():
     if policy != "exact" and not (policy == "legacy" and envs.VLLM_SAIL_DSV41_WV_O):
         return None
     return _op("v41f_wv_o_proj", ("x", "wv_weight", "o_weight", "y"))
+
+
+def _mhc_outputs(*names):
+    """Check keyword arguments on the binding, not member names in the device code."""
+    op = getattr(_sdk(), "mega_mhc", None)
+    if not callable(op):
+        return False
+    try:
+        params = inspect.signature(op).parameters
+    except (TypeError, ValueError):
+        doc = getattr(op, "__doc__", "") or ""
+        return any(
+            all(re.search(r"\b" + name + r"\s*[:=]", line) for name in names)
+            for line in doc.splitlines()
+            if "(" in line
+        )
+    return all(
+        name in params
+        and params[name].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        for name in names
+    )
+
+
+@cache
+def _mhc_policy():
+    source = _header("ppu_mega_mhc.cuh")
+    if not (
+        _mhc_outputs("y_fp8", "y_token_sf")
+        and "store_token_fp8" in source
+        and "y_fp8" in source
+    ):
+        return None
+    match = re.search(r"compute_token_fp8_scale\([^{}]*\)\{([^{}]+)\}", source)
+    return _rounding(match[1]) if match else None
+
+
+def mhc_token_scales():
+    return _mhc_policy() == "exact"
+
+
+def legacy_mhc_scales():
+    return envs.VLLM_SAIL_DSV41_MHC_FP8 and _mhc_policy() == "legacy"
