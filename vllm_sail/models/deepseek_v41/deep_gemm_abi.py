@@ -61,3 +61,12 @@ def output_projection():
     namespace = getattr(deep_gemm._C, "experimental", None)
     op = getattr(namespace, "v41f_wv_o_proj", None)
     return op if callable(op) else None
+
+
+@cache
+def mhc_token_scales():
+    return _has_scales(
+        {
+            "ppu_mega_mhc.cuh": "269972e671ecadfd2bba91d562cb51e39e8bce1b0994c0829df9ae1e230222db"
+        }
+    )
