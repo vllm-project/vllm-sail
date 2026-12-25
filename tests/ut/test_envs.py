@@ -33,6 +33,7 @@ BOOL_DEFAULTS = {
     "MEGA_ATTN_BLOCK64": False,
     "MEGA_MOE_SHARED_EXPERT_OVERLAP": False,
     "DSPARK_SHARED_OVERLAP": False,
+    "ENGRAM_ROW_A2A": False,
     "DSV41_REUSE_GATE_MASK": False,
     "DSV41_VERIFY_POS": False,
     "DSV41_WV_O": False,

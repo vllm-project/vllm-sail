@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
     VLLM_SAIL_DSPARK_SHARED_OVERLAP: bool = False
+    VLLM_SAIL_ENGRAM_ROW_A2A: bool = False
     VLLM_SAIL_DSV41_REUSE_GATE_MASK: bool = False
     VLLM_SAIL_DSV41_VERIFY_POS: bool = False
     VLLM_SAIL_DSV41_WV_O: bool = False
@@ -123,6 +124,7 @@ if TYPE_CHECKING:
     VLLM_PPU_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_PPU_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
     VLLM_PPU_DSPARK_SHARED_OVERLAP: bool = False
+    VLLM_PPU_ENGRAM_ROW_A2A: bool = False
     VLLM_PPU_DSV41_REUSE_GATE_MASK: bool = False
     VLLM_PPU_DSV41_VERIFY_POS: bool = False
     VLLM_PPU_DSV41_WV_O: bool = False
@@ -503,6 +505,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Allow shared expert overlap for fixed-width DSpark verification.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_ENGRAM_ROW_A2A",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Exchange local Engram head shards by destination with all-to-all on M890.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_REUSE_GATE_MASK",

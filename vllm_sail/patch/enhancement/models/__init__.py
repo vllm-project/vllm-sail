@@ -76,6 +76,7 @@ from vllm_sail.patch.enhancement.models import (
     deepseek_v41,  # noqa: F401
     deepseek_v41_device,  # noqa: F401
     deepseek_v41_engram,  # noqa: F401
+    deepseek_v41_engram_exchange,  # noqa: F401
     deepseek_v41_indexer,  # noqa: F401
     deepseek_v41_mega_mhc,  # noqa: F401
     deepseek_v41_moe,  # noqa: F401
