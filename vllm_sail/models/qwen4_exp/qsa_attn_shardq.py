@@ -10,8 +10,9 @@ over the packed token rows, rank ``r`` owning chunks ``r`` and
 ``2 * world - 1 - r`` so the cheap early rows pair with the expensive late ones.
 
 The gate fails closed on every uncertainty: a disabled knob, no KV replication
-(group of one), active context or pipeline parallelism, a capturing CUDA graph,
-or too few rows to amortise the two exchanges.
+(group of one), active context parallelism, pipeline parallelism without
+stage-local groups, a capturing CUDA graph, or too few rows to amortise the
+two exchanges.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ def attn_shardq_reason(
     dcp_world: int,
     pp_world: int,
     capturing: bool,
+    pp_local: bool = False,
 ) -> str | None:
     """Why this step must not shard attention tokens, or ``None`` if it may.
 
@@ -44,9 +46,9 @@ def attn_shardq_reason(
         min_tokens: row threshold below which the exchanges cost more than
             they save.
         pcp_world / dcp_world: prefill / decode context-parallel world sizes.
-        pp_world: pipeline-parallel world size; subgroup creation is only
-            collective-safe when every rank runs this same step.
+        pp_world: pipeline-parallel world size.
         capturing: whether the current CUDA stream is capturing a graph.
+        pp_local: allow stage-local KV-head groups under pipeline parallelism.
     """
     if not enabled:
         return "VLLM_SAIL_QSA_ATTN_SHARDQ is off"
@@ -56,7 +58,7 @@ def attn_shardq_reason(
         return f"TP world {world} not divisible by KV-head replicas {replicas}"
     if pcp_world != 1 or dcp_world != 1:
         return "prefill/decode context parallelism is active"
-    if pp_world != 1:
+    if pp_world < 1 or (pp_world > 1 and not pp_local):
         return "pipeline parallelism is active"
     if capturing:
         return "CUDA graph capture is in progress"

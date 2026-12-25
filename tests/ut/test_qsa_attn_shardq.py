@@ -10,14 +10,20 @@ every row once, and the gate must fail closed on every uncertainty.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
+from tests.support.source import function
 from vllm_sail.models.qwen4_exp.qsa_attn_shardq import (
     attn_shardq_reason,
     exchange_counts,
     peer_windows,
 )
 from vllm_sail.models.qwen4_exp.qsa_indexer_shardq import shardq_windows
+
+_PATCH = "vllm_sail/patch/enhancement/models/qwen4_exp_qsa_shardq.py"
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
@@ -83,3 +89,87 @@ def test_gate_fails_closed() -> None:
     assert _reason(rows=4095) is not None
     assert _reason(rows=3, replicas=2) is not None
     assert _reason(min_tokens=16384) is not None
+
+
+def test_pipeline_opt_in_preserves_other_gates() -> None:
+    assert _reason(pp_world=4) is not None
+    assert _reason(pp_world=0, pp_local=True) is not None
+    assert _reason(pp_world=4, pp_local=True, world=8, rows=4096) is None
+    for override in (
+        dict(enabled=False),
+        dict(rows=4095),
+        dict(replicas=1),
+        dict(world=7),
+        dict(pcp_world=2),
+        dict(dcp_world=2),
+        dict(capturing=True),
+    ):
+        assert _reason(pp_world=4, pp_local=True, **override) is not None
+
+
+def _pipeline_rank(ranks, rank):
+    """Run the installed helper's body with only one TP participant present."""
+    tp = SimpleNamespace(
+        world_size=len(ranks),
+        rank_in_group=rank,
+        ranks=ranks,
+        device_group=tuple(ranks),
+    )
+    dist = Mock()
+    dist.get_rank.side_effect = lambda group=None: (
+        ranks[rank] if group is None else group.index(ranks[rank])
+    )
+    dist.get_backend.return_value = "gloo"
+    dist.get_process_group_ranks.side_effect = list
+    dist.new_group.side_effect = lambda *, ranks, **kwargs: tuple(ranks)
+    create = function(_PATCH, "_pp_kv_head_group", dict(dist=dist, _PP_KV_GROUPS={}))
+    return create, tp, dist
+
+
+def test_pp4_tp8_creates_only_local_kv_group_and_reuses_it() -> None:
+    for stage in (3, 0, 2, 1):
+        ranks = list(range(8 * stage, 8 * stage + 8))
+        for rank in range(8):
+            create, tp, dist = _pipeline_rank(ranks, rank)
+            group = create(tp, 2)
+            start = 2 * (rank // 2)
+            expected = ranks[start : start + 2]
+            assert list(group) == expected
+            assert create(tp, 2) is group
+            dist.new_group.assert_called_once_with(
+                ranks=expected, backend="gloo", use_local_synchronization=True
+            )
+
+
+def test_pipeline_groups_follow_tp_membership_and_replication() -> None:
+    create, tp, dist = _pipeline_rank([1, 3, 5, 7], 2)
+    assert create(tp, 2) == (5, 7)
+    assert create(tp, 4) == (1, 3, 5, 7)
+    assert dist.new_group.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(rank_in_group=4),
+        dict(rank_in_group=1),
+        dict(ranks=[4, 5, 6]),
+        dict(ranks=[4, 5, 5, 7]),
+        dict(ranks=[4, 6, 5, 7]),
+        dict(device_group=(4, 5, 7, 6)),
+    ],
+)
+def test_invalid_tp_layout_fails_before_group_creation(change) -> None:
+    create, tp, dist = _pipeline_rank([4, 5, 6, 7], 0)
+    vars(tp).update(change)
+    with pytest.raises(RuntimeError, match="TP ranks"):
+        create(tp, 2)
+    dist.new_group.assert_not_called()
+
+
+def test_mismatched_kv_group_is_never_cached() -> None:
+    create, tp, dist = _pipeline_rank([4, 5, 6, 7], 1)
+    dist.new_group.side_effect = [(5, 4), (4, 5)]
+    with pytest.raises(RuntimeError, match="KV-head group"):
+        create(tp, 2)
+    assert create(tp, 2) == (4, 5)
