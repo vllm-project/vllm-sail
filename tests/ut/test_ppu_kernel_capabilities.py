@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import sys
 import types
 from abc import abstractmethod
@@ -231,6 +232,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
             calls.append("norm_quant")
             return codes, None, normed
 
+        modules(
+            "vllm.models.qwen3_5.nvidia.ops.fused_allreduce_norm_quant",
+            fused_allreduce_gemma_rms_norm_quant=compute,
+        )
         forward = function(
             source / "models/qwen3_5/nvidia/model.py",
             "Qwen3_5RMSNorm.forward_fused",
@@ -239,7 +244,8 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
-                fused_allreduce_gemma_rms_norm_quant=compute,
+                kInt8DynamicTokenSym="dynamic_int8",
+                __package__="vllm.models.qwen3_5.nvidia",
                 tensor_model_parallel_all_reduce=allreduce,
                 gemma_add_rms_norm_quant=norm_quant,
                 QuantizedActivation=ns,
@@ -432,6 +438,8 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
     if not hasattr(config, "enable_cutedsl_warmup"):
         config.enable_cutedsl_warmup = False
     config.enable_flashinfer_autotune = False
+    config.enable_triton_autotune = False
+    provider.startup_timing = ns(phase=contextlib.nullcontext)
 
     def registry_warmup():
         entered()
@@ -487,6 +495,7 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
 @pytest.mark.parametrize(
     "cute_consumer",
     [
+        "vllm.models.deepseek_v32.nvidia.glm53_decode",
         "vllm.models.deepseek_v4.common.ops.cache_utils",
         "vllm.models.glm5next.nvidia.sparse_indexer",
     ],
@@ -766,7 +775,7 @@ def test_warmup_excludes_cutedsl_only_on_ppu(
         registrations[SamplerKernel()] = [((), {})]
 
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=register_top_k_top_p_warmups,
     )
     worker = ns(
@@ -1002,7 +1011,7 @@ def _run_ppu_warmup(modules, ppu, arch, registrations):
         VllmCuTeDSLJitKernel=type("VllmCuTeDSLJitKernel", (), {}),
     )
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=lambda: None,
     )
     worker = ns(
@@ -1323,7 +1332,8 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     assert provider.maybe_make_prepare_finalize(moe, None) == "original"
 
 
-def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
+@pytest.fixture
+def pla_prefill_resolver(modules):
     ns = types.SimpleNamespace
     platform = ns(ppu=True, is_ppu=lambda: platform.ppu)
     modules("vllm.platforms", current_platform=platform)
@@ -1335,6 +1345,13 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     )
     env = modules("vllm_sail.envs", VLLM_SAIL_USE_PLA=False)
     resolver = load_patch("vllm_sail/attention/pla_prefill.py")
+    return resolver, env, platform
+
+
+def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(
+    modules, pla_prefill_resolver
+):
+    resolver, env, platform = pla_prefill_resolver
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
     assert not resolver._resolved
 
@@ -1352,6 +1369,34 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     env.VLLM_SAIL_USE_PLA = True
     platform.ppu = False
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "pla-1.2"])
+def test_pla_prefill_preserves_dense_state_contract(
+    modules, pla_prefill_resolver, legacy
+):
+    resolver, env, _ = pla_prefill_resolver
+    env.VLLM_SAIL_USE_PLA = True
+    state = object()
+
+    def legacy_kernel(*, output_final_state):
+        return state if output_final_state else None
+
+    def kernel(*, output_final_state, is_inference=True):
+        # PLA 1.2 returns an empty tensor for both settings in inference mode.
+        if is_inference:
+            return ()
+        return legacy_kernel(output_final_state=output_final_state)
+
+    modules(
+        "pla.prefill.flashqla",
+        chunk_gated_delta_rule_fwd=legacy_kernel if legacy else kernel,
+    )
+    modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
+    fwd = resolver.get_sail_cuda_pla_prefill_fwd()
+    assert fwd(output_final_state=True) is state
+    assert fwd(output_final_state=False) is None
+    assert resolver.get_sail_cuda_pla_prefill_fwd() is fwd
 
 
 @pytest.mark.parametrize(

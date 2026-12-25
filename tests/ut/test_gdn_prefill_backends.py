@@ -43,6 +43,7 @@ def test_e2e_platform_double_preserves_resolver_routes(
     stub(monkeypatch, is_cuda=is_cuda, is_ppu=is_ppu, capability=capability)
     namespace = {
         "current_platform": module.current_platform,
+        "envs": NS(VLLM_BATCH_INVARIANT=False),
         "_pla_prefill_supported": lambda _: True,
     }
     config = NS(
@@ -70,6 +71,7 @@ def resolve(monkeypatch):
         available=True,
         xpu_available=True,
         pla=True,
+        batch_invariant=False,
         capability=89,
         cuda_runtime=13,
         mi3xx=False,
@@ -112,6 +114,7 @@ def resolve(monkeypatch):
 
         namespace = {
             "current_platform": platform,
+            "envs": NS(VLLM_BATCH_INVARIANT=batch_invariant),
             "rocm_aiter_ops": NS(is_gdn_flydsl_prefill_available=aiter_available),
             "torch": NS(bfloat16="bfloat16", float16="float16"),
             "logger": NS(warning_once=lambda *args: warnings.append(args)),
@@ -139,6 +142,18 @@ def resolve(monkeypatch):
         return result, warnings
 
     return run
+
+
+@pytest.mark.parametrize("backend", ["auto", "flashinfer", "pla", "cutedsl"])
+def test_batch_invariant_prefill_keeps_ppu_on_triton(resolve, backend):
+    route, _ = resolve("ppu", backend, capability=90, batch_invariant=True)
+    assert route == (backend, "triton")
+
+
+@pytest.mark.parametrize("backend", ["auto", "flashinfer"])
+def test_batch_invariant_cuda_retains_flashinfer(resolve, backend):
+    route, _ = resolve("cuda", backend, capability=90, batch_invariant=True)
+    assert route == (backend, "flashinfer")
 
 
 def test_rocm_explicit_aiter_prefill_uses_supported_kernel(resolve):
@@ -185,7 +200,8 @@ def test_explicit_aiter_prefill_rejects_non_rocm_devices(resolve, device):
         ("ppu", "flashinfer", {"capability": 90}, "triton"),
         ("cuda", "auto", {"capability": 90}, "flashinfer"),
         ("cuda", "cutedsl", {"capability": 100}, "cutedsl"),
-        ("cuda", "auto", {}, "triton"),
+        ("cuda", "auto", {"capability": 89}, "flashinfer"),
+        ("cuda", "auto", {"capability": 89, "head_k": 64}, "triton"),
     ],
 )
 def test_existing_platform_routes_remain_available(
@@ -311,7 +327,8 @@ def test_complete_resolver_retains_only_documented_ppu_differences(
     ]
     assert len(ppu_branches) == 1
     assert ast.unparse(ppu_branches[0].body[0].test) == (
-        "backend in ('pla', 'auto') and _pla_prefill_supported(vllm_config)"
+        "not envs.VLLM_BATCH_INVARIANT and backend in ('pla', 'auto') "
+        "and _pla_prefill_supported(vllm_config)"
     )
     assert ast.unparse(ppu_branches[0].body[-1]) == "return (backend, 'triton')"
     copied.body.remove(ppu_branches[0])
@@ -361,6 +378,7 @@ def test_constructor_selects_the_resolved_forward_method(active):
         "get_current_vllm_config": lambda: object(),
         "_resolve_gdn_prefill_backend": lambda _: (active, active),
         "_log_gdn_backend_decision": lambda *args: None,
+        "use_cdna3_launchers": False,
     }
     ChunkGatedDeltaRule.__init__ = function(PATCH, "__init__", namespace)
     layer = ChunkGatedDeltaRule()
@@ -532,7 +550,10 @@ def test_complete_constructor_and_logger_keep_only_ppu_extensions(upstream_sourc
     assert "pla" in ast.unparse(warning.test)
     warning.test = next(node for node in original.body if isinstance(node, ast.If)).test
     dispatch = next(
-        node for node in copied.body if isinstance(node, ast.If) and node is not warning
+        node
+        for node in copied.body
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "active_backend == 'flashinfer'"
     )
     tail = dispatch
     while tail.orelse and isinstance(tail.orelse[0], ast.If):

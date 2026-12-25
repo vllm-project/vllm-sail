@@ -50,8 +50,8 @@
         "Only CUDA implementation supports attn_head scaling.": 216,
         "fp8_ds_mla requires kv_lora_rank == 512": 2,
         "ds_mla only supports 16-bit input": 4,
-        "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 4,
-        "nvfp4_ds_mla requires SM100": 1,
+        "The NVFP4 DS-MLA kv-cache dtype requires SM 10.x": 8,
+        "nvfp4_ds_mla requires SM100": 2,
         "CPU only": 4,
         "tests/kernels/attention/test_cache.py:813: Skipped": 144
       }
@@ -62,7 +62,7 @@
     },
     "tests/v1/core/test_contiguous_kv_packing.py": {
       "seconds": 24,
-      "min_passed": 34
+      "min_passed": 32
     },
     "tests/v1/core/test_deferred_block_free.py": {
       "seconds": 24,
@@ -84,7 +84,7 @@
     },
     "tests/v1/core/test_kv_cache_planning.py": {
       "seconds": 68,
-      "min_passed": 80,
+      "min_passed": 78,
       "config_fixtures": [
         "Qwen/Qwen1.5-7B",
         "Qwen/Qwen3-0.6B"

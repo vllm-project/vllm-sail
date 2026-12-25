@@ -107,17 +107,41 @@ Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
 long-context serving overrides distinct from the variant baseline and `prefill`
 slot—empty or no-op placeholder declarations are rejected by validation.
 
-For a single-node TP prefill benchmark, declare a `prefill_light_perf` preset.
-Use `select.features` and `args` for the engine configuration. Put the
-`vllm bench forward` command, sampling options and repeated `--case` arguments
-in `command`. Use `--output-json prefill.json` so CI can retain the rank results.
-Select the preset with `tiers.light_perf.preset` in the model policy. The baseline
-stores the median latency in microseconds for each case.
+### Light Perf
+
+See [Adding a Light Perf model](LIGHT_PERF.md) for the DeepSeek-V4.1-Flash
+example, capacity checks and baseline promotion.
+
+Use flat preset names with a `TP_` or `DEP_` prefix and a scenario from
+`prefill_only`, `decode_only`, `mixed`, `cached`, `chunked` or `verify`.
+Declare the ordered list in `tiers.light_perf.presets` on the model policy.
+By default, Nightly expands the list into one job per preset. To resolve a single command,
+pass both `--tier light_perf` and `--preset TP_decode_only` (or another listed name).
+Existing policies using a single `preset` or legacy `groups` remain valid.
+
+For initial capacity checks, leave `group_by_topology` unset. A manual
+`capture_baseline=true` run isolates each case with at least 128K history.
+After capacity checks, set `tiers.light_perf.group_by_topology: true`
+alongside `presets` to use one job per parallel mode for both capture and
+regression. Each job downloads and installs the verified wheels once. Within
+that job, presets with matching resolved arguments (apart from `--case`)
+and environment share one engine. Other engines start sequentially. An OOM
+can invalidate all cases in the same invocation and fails the job. Recheck
+the medians with the final grouping before enabling regression.
+
+Use `select.features` and `args` for engine options. Put `vllm bench forward`,
+timing options, repeated `--case NAME=SHAPE` arguments and
+`--output-json forward.json` in `command`. Set KV length jitter to zero and
+exclude the sampler. Verify also excludes the drafter. The runner checks the
+request shapes, target-only timing, device count, per-rank samples and CV.
 When variants need different shapes, put the full benchmark `command` and its
 engine limits in the preset's matching `variant_overrides` entry. The selected
-command replaces the base command, including its case list. The runner checks
-the device count and board against the resolved policy before opening
-`tests/e2e/perf/baselines/<chip>/<policy-stem>-light-perf.json`.
+command replaces the base command, including its case list.
+
+Use `tests/e2e/perf/baselines/<chip>/<policy-stem>-tp-decode-only-light-perf.json`
+for `TP_decode_only`. Apply the same lowercase and hyphen conversion for each
+preset. Each file stores one `median_us` per case. The legacy `prefill_light_perf`
+preset keeps `prefill.json` and the original `<policy-stem>-light-perf.json` baseline.
 
 Use `multi_node` for non-PD layouts with two or more nodes, including TP × PP and
 DP without expert parallelism. Both `multi_node` and `multi_node_ep` require world
@@ -181,6 +205,13 @@ CI runners. Promotion follows three tiers:
    - The preset covers a distinct operator, parallelism, or feature execution path
      (for example, TP4 without MTP `prefill` vs TP8 with MTP `decode`, or single-node
      DP+EP).
+   For long-prefill coverage, set `tiers.fast_sanity.probe.long_prefill_tokens`
+   to an integer from 1 to 65536 below the model context limit. Fast sanity
+   sends one extra token-ID completion on the same server after the short chat
+   request. GLM-5.3 and GLM-5.3-Flash use 8192 input tokens and one generated
+   token. This checks request length and generation. Verify actual ShardQ
+   exchanges and accuracy separately with full weights.
+
    The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
    `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
    devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until

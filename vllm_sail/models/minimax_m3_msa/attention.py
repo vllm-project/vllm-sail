@@ -37,6 +37,8 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_sail.models.minimax_m3_msa.adapter import require_sail_msa_ops
 from vllm_sail.models.minimax_m3_msa.common import (
     PAGE_SIZE,
+    DecodeGraphBuffers,
+    DecodeGraphState,
     PlanWorkspacePool,
     flat_page_table,
     plan_device,
@@ -45,6 +47,7 @@ from vllm_sail.models.minimax_m3_msa.gating import (
     SailMSASelection,
     decide_from_config,
     decide_from_current_config,
+    sparse_plan_policy,
 )
 
 logger = init_logger(__name__)
@@ -73,14 +76,16 @@ class MiniMaxM3SparseSailMSAMetadata(MiniMaxM3SparseMetadata):
     sail_plan: tuple | None = None
     # Compacted paged page table ([sum_pages] int32) the plan was built for.
     sail_kv_indices: torch.Tensor | None = None
+    sail_graph_state: DecodeGraphState | None = None
 
 
 class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
-    """Builds the SAIL sparse attend plan per step (attention runs eagerly)."""
+    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update: ClassVar[bool] = False
 
-    # Same reason as the indexer builder: the plan and compacted page table are
-    # rebuilt per step, so FULL-graph replay would use stale pointers.
-    _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.NEVER
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return False
 
     def __init__(
         self,
@@ -104,6 +109,25 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         self.use_fp8_kv = self.selection.attend_fp8
         self._ops = require_sail_msa_ops()
         self._plans = PlanWorkspacePool()
+        # CSR opts into dynamic shared memory. Older runtimes may only
+        # expose the default per-block limit.
+        props = torch.cuda.get_device_properties(device)
+        self._smem_limit = getattr(
+            props, "shared_memory_per_block_optin", 0
+        ) or getattr(props, "shared_memory_per_block", 0)
+        self._graphs = DecodeGraphBuffers(
+            vllm_config,
+            device,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.topk_blocks,
+            None,
+            self.use_fp8_kv,
+        )
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        assert common_attn_metadata.max_query_len <= self._graphs.max_query_len
+        return self.build(0, common_attn_metadata)
 
     def build(
         self,
@@ -111,6 +135,24 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> MiniMaxM3SparseSailMSAMetadata:
+        if common_attn_metadata.max_query_len <= self._graphs.max_query_len:
+            state = self._graphs.get(common_attn_metadata)
+            return MiniMaxM3SparseSailMSAMetadata(
+                seq_lens=common_attn_metadata.seq_lens,
+                max_seq_len=common_attn_metadata.max_seq_len,
+                slot_mapping=common_attn_metadata.slot_mapping,
+                page16_slot_mapping=None,
+                num_actual_tokens=state.tokens,
+                num_decodes=state.rows,
+                num_decode_tokens=state.tokens,
+                num_prefills=0,
+                num_prefill_tokens=0,
+                prefill=None,
+                decode=None,
+                sail_plan=state.plan,
+                sail_kv_indices=state.indices,
+                sail_graph_state=state,
+            )
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         num_reqs = common_attn_metadata.num_reqs
@@ -120,18 +162,25 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         qsl_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
         qo_lens = (qsl_cpu[1:] - qsl_cpu[:-1]).to(torch.int32)
         kv_lens = seq_lens[:num_reqs].cpu().to(torch.int32)
+        max_qo_len = max(int(qo_lens.max()), 1)
 
         device = plan_device(seq_lens)
-        workspace = self._plans.get(
-            num_tokens=int(qo_lens.sum()),
-            max_qo_len=max(int(qo_lens.max()), 1),
-            num_qo_heads=self.num_q_heads,
-            num_kv_heads=self.num_kv_heads,
-            kv_block_num=self.topk_blocks,
-            output_maxscore=False,
-            use_fp8_kvcache=self.use_fp8_kv,
-            device=device,
+        policy = sparse_plan_policy(
+            qo_lens, kv_lens, max_qo_len=max_qo_len, smem_limit=self._smem_limit
         )
+        # This plan is eager. Graph-safe plans always need preallocated storage.
+        workspace = None
+        if policy.needs_workspace:
+            workspace = self._plans.get(
+                num_tokens=int(qo_lens.sum()),
+                max_qo_len=max_qo_len,
+                num_qo_heads=self.num_q_heads,
+                num_kv_heads=self.num_kv_heads,
+                kv_block_num=self.topk_blocks,
+                output_maxscore=False,
+                use_fp8_kvcache=self.use_fp8_kv,
+                device=device,
+            )
         plan = self._ops.fmha_sail_plan(
             qo_lens,
             kv_lens,
@@ -142,27 +191,18 @@ class MiniMaxM3SparseSailMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             output_maxscore=False,
             causal=True,
             use_fp8_kvcache=self.use_fp8_kv,
-            # Select the legacy planner: CSR requires contiguous K and V,
-            # while our paged cache exposes strided views of interleaved K|V.
-            qo_len_uniform_override=bool((qo_lens == qo_lens[0]).all()),
+            qo_len_uniform_override=policy.qo_len_uniform_override,
             # Sparse rows attend at most topk_blocks pages, so one KV pass per
             # row needs no split; this also keeps the plan workspace minimal.
             num_kv_splits=1,
             device=device,
             given_workspace=workspace,
         )
-        has_mixed_prefill, _, batch_size, first_plan, second_plan = plan
+        _, _, batch_size, _, _ = plan
         if batch_size != num_reqs:
             raise RuntimeError(
                 "SAIL sparse attend plan returned an unexpected batch size "
                 f"({batch_size}/{num_reqs})"
-            )
-        # A mixed step is split into decode/prefill sub-plans by the library;
-        # both must be sparse (no max-score tiles).
-        sub_plans = (first_plan, second_plan) if has_mixed_prefill else (first_plan,)
-        if any(int(p["max_k_tiles"]) != -1 for p in sub_plans):
-            raise RuntimeError(
-                "SAIL sparse attend plan unexpectedly allocated max_score tiles"
             )
 
         kv_indices = flat_page_table(block_table, seq_lens, num_reqs)
@@ -239,9 +279,13 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
             return output  # profiling run; caches unbound
         main_md = attn_metadata[layer.layer_name]  # type: ignore[attr-defined]
         assert isinstance(main_md, MiniMaxM3SparseSailMSAMetadata)
-        assert main_md.sail_plan is not None
         assert main_md.sail_kv_indices is not None
 
+        state = main_md.sail_graph_state
+        if state is not None and not state.prepared:
+            state.prepare()
+        plan = main_md.sail_plan if state is None else state.plan
+        assert plan is not None
         num_tokens = main_md.num_actual_tokens
         topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
         assert topk is not None
@@ -266,27 +310,28 @@ class MiniMaxM3SparseSailMSAImpl(MiniMaxM3SparseImpl):
                 # quantise the query at unit scale too.
                 q = q.to(self.kv_cache_fp8_dtype)
         k_cache, v_cache = kv.split(hd, dim=-1)
-        # The cache interleaves K|V in the page's last dim, so the split views
-        # jump by 2*hd between tokens. SAIL's HND layout assumes a packed
-        # in-page stride of head_dim and would silently mis-address them; its
-        # NHD layout reads the token/head strides, and a permuted view is
-        # exactly that layout ([pages, page, heads, hd]).
+        # Both CSR prefill and legacy decode accept these strided NHD views.
+        # Legacy decode requires NHD to honor the interleaved K/V token stride.
         k_cache = k_cache.permute(0, 2, 1, 3)
         v_cache = v_cache.permute(0, 2, 1, 3)
+
+        # CSR applies only sm_scale. K is inserted at unit scale.
+        sm_scale = self.scale * q_scale
+        # MSA #21 caches sm_scale with the CSR workspace on its first use.
+        # Layers share the workspace but can have different FP8 query scales.
+        for subplan in plan[3:]:
+            if subplan is not None and (cached := subplan.get("_fwd_plan")) is not None:
+                cached.sm_scale = sm_scale
 
         self._ops.fmha_sail(
             q,
             k_cache,
             v_cache,
-            main_md.sail_plan,
+            plan,
             kv_indices=main_md.sail_kv_indices,
             kv_block_indexes=topk[:num_tokens],
             out=out,
-            sm_scale=self.scale,
-            # K/V pages are inserted at unit scale, so only the query's
-            # dequantisation scale enters; fmha_sail folds q_scale * k_scale
-            # into the softmax scale.
-            q_scale=q_scale,
+            sm_scale=sm_scale,
             output_o=True,
             output_maxscore=False,
         )

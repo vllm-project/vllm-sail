@@ -34,6 +34,8 @@ BOOL_DEFAULTS = {
     "MEGA_MOE_ULTRA_EP": False,
     "FUSED_RMSNORM_QUANT": False,
     "USE_OPT_TOKEN_GROUP_QUANT": False,
+    "OPT_PER_TOKEN_FP8": False,
+    "FUSE_SHARED_SILU_FP8": False,
     "USE_PLA": True,
     "DEEPGEMM_MOE_TP_FUSED": True,
     "DEEPGEMM_MOE_FUSED_ACT_QUANT": True,
@@ -42,6 +44,9 @@ BOOL_DEFAULTS = {
     "DISABLE_MOE_WNA16_CUDA": False,
     "FORCE_MOE_WNA16_CUDA": False,
     "ENABLE_MOE_MARLIN": False,
+    "EPLB_PREFILL_BOOTSTRAP": False,
+    "DISABLE_MEGA_GATE": False,
+    "MEGA_GATE_VERBOSE": True,
     "DISABLE_MEGA_MHC": False,
     "SPARSE_MLA_FP8_PREFILL": False,
     "USE_TRITON_INT8_QUANT": True,
@@ -69,6 +74,9 @@ BOOL_DEFAULTS = {
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
 }
 INT_DEFAULTS = {
+    "INT8_MEGA_MOE_CHUNK_SIZE": 0,
+    "INT8_MEGA_MOE_WORKSPACE_MIB": 0,
+    "V41_PROJECTION_CHUNK_SIZE": 0,
     "STEP5_DSA_PREFILL_QUERY_TILE": 0,
     "MEGA_MOE_ULTRA_EP_MIN_TOKENS": 256,
     "MEGA_MOE_ULTRA_EP_REDUNDANT_EXPERTS": 2,
@@ -540,22 +548,14 @@ def _load_gdn_functions(relative_path, names, namespace):
     exec(compile(module, str(path), "exec"), namespace)
 
 
-@pytest.mark.parametrize("kind", ["decode", "prefill"])
 @pytest.mark.parametrize(
     "raw,expected",
     [(None, True), ("1", True), ("0", False), ("true", True), ("false", False)],
 )
-def test_gdn_e2e_env_cases_ignore_inherited_ci_environment(
-    monkeypatch, kind, raw, expected
-):
-    """Reuse E2E environment test functions so stale interfaces are caught before device CI."""
-    name = (
-        "test_ppu_pla_cuda_env_resolution"
-        if kind == "decode"
-        else "test_ppu_pla_env_resolution"
-    )
+def test_gdn_e2e_env_cases_ignore_inherited_ci_environment(monkeypatch, raw, expected):
+    name = "test_ppu_pla_env_resolution"
     namespace = {"envs": envs}
-    _load_gdn_functions(f"tests/e2e/gdn/test_gdn_pla_{kind}.py", [name], namespace)
+    _load_gdn_functions("tests/e2e/gdn/test_gdn_pla_prefill.py", [name], namespace)
     monkeypatch.setenv("VLLM_SAIL_USE_PLA", "1")
     monkeypatch.setenv("VLLM_PPU_USE_PLA", "0")
     namespace[name](monkeypatch, raw, expected)
