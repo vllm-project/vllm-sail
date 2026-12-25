@@ -238,6 +238,7 @@ def installed(monkeypatch, patch_utils_module):
     module(
         BASE + ".common.engram",
         ParallelEngramEmbedding=Embedding,
+        _gather_engram_rows=lambda staged, num_tokens: "original",
         _engram_lookup_kernel=operation("engram_kernel_upstream"),
         _engram_lookup_thresholds=lambda device: (None, None),
     )

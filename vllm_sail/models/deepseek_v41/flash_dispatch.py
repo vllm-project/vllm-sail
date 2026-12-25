@@ -119,3 +119,23 @@ def shared_schedule(role, rows, swa, width, limit):
     if role == "target" and rows > limit and verify_rows(swa, rows, width):
         return "up"
     return None
+
+
+def packed_slot(table, group, slot):
+    """All ranks must choose the wire format from the same padded slot."""
+    return (
+        group is not None
+        and 0 < slot
+        and group.world_size == table.dp_size > 1
+        and table.cpu_offload
+        and not table.dp_shared_memory
+        and not table.peer_rows
+        and table.tp_size == 1
+        and 16 <= table.dim <= 256
+        and table.dim & (table.dim - 1) == 0
+        and table.part_n_hash_cols > 0
+        and table.n_hash_cols == table.part_n_hash_cols * group.world_size
+        and table.head_start == table.part_n_hash_cols * group.rank_in_group
+        and slot * table.n_hash_cols * (table.dim + 4) < 2**31
+        and table._num_sms > 0
+    )

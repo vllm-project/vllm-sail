@@ -278,3 +278,43 @@ def _engram_lookup_thresholds(device):
     if current_platform.is_ppu() and "M890" in torch.cuda.get_device_name(device):
         return sort_rows, 4096
     return sort_rows, inline_tokens
+
+
+# PPU MODIFICATION: begin
+@patch(
+    _FACTORY,
+    reason="Exchange only each destination's Engram rows on M890.",
+    remove_when="Upstream supports all-to-all for unpacked Engram staging.",
+)
+def _gather_engram_rows(staged, num_tokens):
+    from vllm_sail import envs
+
+    if not (
+        envs.VLLM_SAIL_ENGRAM_ROW_A2A
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability(89)
+    ):
+        original = getattr(_gather_engram_rows, PATCH_MARKER)[
+            f"{_FACTORY}._gather_engram_rows"
+        ]
+        return original(staged, num_tokens)
+
+    from vllm.models.deepseek_v41.common.engram import (
+        _engram_select_rows,
+        get_engram_dp_group,
+    )
+
+    group = get_engram_dp_group()
+    assert group is not None
+    slot, remainder = divmod(staged.shape[0], group.world_size)
+    assert remainder == 0 and 0 <= num_tokens <= slot
+    heads, dim = staged.shape[1:]
+    rows = staged.new_empty((num_tokens, group.world_size * heads, dim))
+    # All shards send the same padded slot, even when their local input is
+    # empty. The receiver owns [source, slot, heads, dim] in group rank order.
+    if slot:
+        received = torch.empty_like(staged)
+        torch.distributed.all_to_all_single(received, staged, group=group.device_group)
+        _engram_select_rows(received, rows, slot, 0, heads * dim)
+    return rows
+# PPU MODIFICATION: end
