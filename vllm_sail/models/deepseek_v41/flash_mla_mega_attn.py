@@ -727,6 +727,14 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
     )
 
 
+class _M890Block64Backend(DeepseekV4FlashMLABackend):
+    """Use 64 logical rows for MLA. Each indexer keeps 64 physical rows."""
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        return [64]
+
+
 class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     """FlashMLA fused norm-rope sparse MLA layer for DeepSeek V4.1 (PPU)."""
 
@@ -842,6 +850,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # channel, which the inherited constructor's packed-UE8M0 chunk gather
         # would break (see _guard_per_channel_scale_permutation). The guard is
         # installed only for the duration of that constructor.
+        if (
+            ppu_envs.VLLM_SAIL_MEGA_ATTN_BLOCK64
+            and self._nvfp4_kv
+            and current_platform.is_ppu()
+            and current_platform.is_device_capability(89)
+        ):
+            self.backend_cls = _M890Block64Backend
         original_permute = _guard_per_channel_scale_permutation()
         try:
             super().__init__(*args, **kwargs)
