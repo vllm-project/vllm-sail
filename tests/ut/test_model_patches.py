@@ -73,11 +73,13 @@ EXPECTED_MODULES = {
     "minimax_m3_msa",
     "minimax_m3_ops",
     "moe_marlin_gate",
+    "prefill_eplb",
     "qwen3_fused_quant",
     "qwen3_moe",
     "qwen3_next",
-    "qwen4_exp_mega_moe",
     "qwen4_exp_cutedsl",
+    "qwen4_exp_mega_moe",
+    "qwen4_exp_mega_moe_block",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
     "step5_dsa_backend",
@@ -508,6 +510,26 @@ def test_all_model_patches_land(installed_model_patches) -> None:
             getattr(installed, "__wrapped__", None), PATCH_MARKER, None
         )
         assert marker_source is not None or record.was_missing, record.target
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.ppu
+def test_qwen4_exp_mega_moe_block_installation(installed_model_patches) -> None:
+    from vllm.models.qwen4_exp.nvidia import mega_moe, model
+    from vllm.platforms import current_platform
+
+    from vllm_sail.patch.utils import PATCH_REGISTRY, original_of
+
+    if not current_platform.is_ppu():
+        pytest.skip("requires the PPU platform")
+    block = mega_moe.Qwen4ExpMegaMoeBlock
+    assert block is model.Qwen4ExpMegaMoeBlock
+    assert block is sys.modules[block.__module__].PPUQwen4ExpMegaMoeBlock
+    targets = [record.target for record in PATCH_REGISTRY]
+    for module in (mega_moe, model):
+        target = f"{module.__name__}.Qwen4ExpMegaMoeBlock"
+        assert targets.count(target) == 1
+        assert original_of(block, target) is not block
 
 
 @pytest.mark.requires_runtime
@@ -2010,6 +2032,7 @@ def _marlin_boundary(modules, root, preloaded):
         capability=80,
         device_name="ppu",
         is_cuda=lambda: True,
+        is_cuda_alike=lambda: True,
         is_cpu=lambda: False,
         is_xpu=lambda: False,
         is_rocm=lambda: False,
@@ -2500,6 +2523,8 @@ def test_real_mp_constructor_and_weight_creation_preserve_non_marlin_selection(
             )
         },
     }
+    if awq:
+        function(path, "_partition_group_size", namespace)
     function(
         upstream_source_root
         / "vllm/model_executor/layers/quantization/utils/marlin_utils.py",
@@ -3010,6 +3035,7 @@ def _real_nvfp4_consumer_call(state, root, consumer, use_a16):
         key = key_type()
         key.dtype = object()
         provider.kInt8Static = object()
+        provider.kFp8StaticTensorSym = object()
         provider.QuantKey, provider.FP4_DTYPE = key_type, key.dtype
         function(path, "select_linear_kernel", provider.__dict__)
         provider.Shapes = lambda *args: args
@@ -3246,6 +3272,7 @@ def _glm_mtp_quant_boundary(modules, patch_utils_module, root, torch):
         DeepseekV2MixtureOfExperts=deepseek,
         NATIVE_MEGA_MOE_BACKENDS={"deep_gemm_mega_moe"},
         Glm5NextMultiTokenPredictor=Predictor,
+        is_modelopt_mixed=lambda config: False,
         Glm5NextMoE=type("Glm5NextMoE", (torch.nn.Module,), {}),
         maybe_prefix=lambda prefix, name: f"{prefix}.{name}" if prefix else name,
         get_fused_shared_expert_layers=lambda *a, **kw: set(),
@@ -3432,6 +3459,7 @@ def test_glm_real_decoder_keeps_mtp_topk_layout_and_unsummed_residual(
             "torch": torch,
             "_is_moe": lambda config: False,
             "_is_kda_layer": is_kda,
+            "current_platform": NS(is_rocm=lambda: False),
             "_mla_dequantized_at_load": function(
                 upstream_source_root / "vllm/models/glm5next/common/model.py",
                 "_mla_dequantized_at_load",

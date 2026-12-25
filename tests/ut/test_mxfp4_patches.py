@@ -164,14 +164,18 @@ def _build_stub_vllm(
         return ("upstream-quant-config", kwargs)
 
     def convert_weight(
-        *args, activation=None, use_separated_a4w4=False, activation_key=None
+        *args,
+        activation=None,
+        use_separated_a4w4=False,
+        activation_quant_key=None,
+        requested_activation_key=None,
     ):
         state.upstream_convert.append(args)
         state.upstream_convert_kwargs.append(
             {
                 "activation": activation,
                 "use_separated_a4w4": use_separated_a4w4,
-                "activation_key": activation_key,
+                "activation_key": activation_quant_key,
             }
         )
         return ("upstream-convert",)
@@ -221,14 +225,15 @@ def _build_stub_vllm(
 
         @classmethod
         def from_config(cls, config):
-            return cls()
+            return cls((config or {}).get("modules_to_not_convert"))
 
         def get_quant_method(self, layer, prefix):
             state.upstream_get_quant_method.append((layer, prefix))
             return "upstream-method"
 
         def apply_vllm_mapper(self, mapper):
-            pass
+            if self.ignored_layers:
+                self.ignored_layers = mapper.apply_list(self.ignored_layers)
 
     class GptOssMxfp4Config(Mxfp4Config):
         pass
@@ -547,7 +552,14 @@ def test_mapper_remaps_ignored_layers_without_mutating_input(
     monkeypatch.setattr(_Platform, "ppu", ppu)
     mxfp4_module.install()
     ignored = ["model.layers.88.moe.experts.w2_weight", "lm_head"]
-    config = modules["quant_mxfp4"].Mxfp4Config(ignored_layers=ignored)
+    config_cls = modules["quant_mxfp4"].Mxfp4Config
+    assert (
+        config_cls.from_config({"modules_to_not_convert": ignored}).ignored_layers
+        == ignored
+    )
+    config = config_cls.from_config(
+        {"modules_to_not_convert": ignored[:1], "ignore": ignored}
+    )
     config.apply_vllm_mapper(
         SimpleNamespace(apply_list=lambda names: [f"language_model.{n}" for n in names])
     )
@@ -691,6 +703,7 @@ def test_oracle_convert_weights_preprocesses_scales(
     result = oracle.convert_weight_to_mxfp4_moe_kernel_format(
         oracle.Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4,
         object(),
+        object(),
         "w1",
         "w2",
         w1s,
@@ -707,11 +720,12 @@ def test_oracle_convert_weights_preprocesses_scales(
         oracle.convert_weight_to_mxfp4_moe_kernel_format(
             "DEEPGEMM_MXFP4",
             object(),
+            object(),
             "w1",
             "w2",
             w1s,
             w2s,
-            activation_key=activation_key,
+            activation_quant_key=activation_key,
         )
         assert state.upstream_convert_kwargs[-1]["activation_key"] is activation_key
     assert len(state.upstream_convert) == 2
@@ -737,60 +751,23 @@ def test_oracle_round_up_sizes_32_on_ppu_backends(
     assert state.upstream_round_up == [("DEEPGEMM_MXFP4", 2881, 2881)]
 
 
-@pytest.mark.parametrize("separated", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_weight_conversion_preserves_upstream_layout_choice(separated, legacy):
-    """Delegation preserves both the layout and the upstream activation inputs."""
+def test_weight_conversion_preserves_experts_and_activation_keys():
     calls = []
     expected = object()
-    quant_key, requested_key = object(), object()
 
-    def current(*args, activation_quant_key, requested_activation_key, **kwargs):
-        calls.append((activation_quant_key, requested_activation_key, kwargs))
-        return expected
-
-    def previous(*args, activation_key, **kwargs):
-        calls.append((activation_key, None, kwargs))
+    def upstream(*args, **kwargs):
+        calls.append((args, kwargs))
         return expected
 
     convert = function(
         MODULE_PATH,
         "install._convert_weight",
-        dict(
-            _ppu_backends=lambda _: (),
-            _upstream_convert_weight=previous if legacy else current,
-        ),
+        dict(_ppu_backends=lambda _: (), _upstream_convert_weight=upstream),
     )
-    tensors = tuple(object() for _ in range(5))
-    activation = object()
-    activation_kwargs = (
-        {"activation_key": quant_key}
-        if legacy
-        else {
-            "activation_quant_key": quant_key,
-            "requested_activation_key": requested_key,
-        }
-    )
-    assert (
-        convert(
-            "AITER",
-            *tensors,
-            activation=activation,
-            use_separated_a4w4=separated,
-            **activation_kwargs,
-        )
-        is expected
-    )
-    assert calls == [
-        (
-            quant_key,
-            None if legacy else requested_key,
-            {
-                "activation": activation,
-                "use_separated_a4w4": separated,
-            },
-        )
-    ]
+    inputs = tuple(object() for _ in range(8))
+    keys = dict(activation_quant_key=object(), requested_activation_key=object())
+    assert convert("AITER", *inputs, **keys) is expected
+    assert calls == [(("AITER", *inputs), keys)]
 
 
 @pytest.mark.parametrize(
