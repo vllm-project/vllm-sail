@@ -1900,6 +1900,15 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         piecewise graphs. Refresh SWA per layer and use caller-owned slices
         where the FlashMLA prefill ABI supports them.
         """
+        reuse_scope = None
+        if getattr(self, "_sail_flash_role", None) == "prefill":
+            from . import prefill_reuse
+
+            reuse_scope = prefill_reuse.scope(self, swa_metadata, token_base, q)
+            if reuse_scope is not None and positions_int32.dtype != torch.int32:
+                positions_int32 = prefill_reuse.positions(
+                    reuse_scope, self, positions_int32
+                )
         if self._is_replay_prefill(swa_metadata):
             n = swa_metadata.num_prefill_tokens
             if not n:
@@ -1915,13 +1924,24 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 # Q and SWA indices are prefill-local, but the indexer and
                 # request IDs include the decode prefix and DP padding.
                 rows = slice(token_base, token_base + n)
-                extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                page_args = (
                     self.topk_indices_buffer[rows],
                     swa_metadata.token_to_req_indices[rows],
                     flashmla_metadata.block_table,
                     flashmla_metadata.block_size // self.compress_ratio,
                     swa_metadata.is_valid_token[rows],
                 )
+                if reuse_scope is None:
+                    extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                        *page_args
+                    )
+                else:
+                    extra_idx, extra_len = prefill_reuse.pages(
+                        reuse_scope,
+                        self,
+                        compute_global_topk_indices_and_lens,
+                        *page_args,
+                    )
                 extra_cache = self._compressed_kv_cache().unsqueeze(-2)
             logger.info_once("[vllm_sail] SWA bounded replay prefill: paged Decode")
             return self._forward_paged_float(
