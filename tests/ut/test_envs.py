@@ -28,6 +28,7 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "MEGA_ATTN_BLOCK64": False,
     "DSV41_REUSE_GATE_MASK": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,

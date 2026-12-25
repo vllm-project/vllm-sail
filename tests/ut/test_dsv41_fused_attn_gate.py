@@ -3075,3 +3075,28 @@ def test_direct_integer_metadata_has_no_kv_workspace(
             out=out,
         )
     assert len(launch.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "enabled,nvfp4,capability", [(0, 1, 89), (1, 0, 89), (1, 1, 80), (1, 1, 89)]
+)
+def test_smaller_mla_pages_are_instance_local(gate, enabled, nvfp4, capability):
+    m = gate.module
+    gate.monkeypatch.setenv("VLLM_SAIL_MEGA_ATTN_BLOCK64", str(enabled))
+    gate.monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", str(nvfp4))
+    gate.monkeypatch.setattr(m.current_platform, "is_ppu", lambda: True)
+    gate.monkeypatch.setattr(
+        m.current_platform,
+        "is_device_capability",
+        lambda n: n == capability,
+        raising=False,
+    )
+    cls = m.PPUDeepseekV4MegaAttnAttention
+    gate.set_weights(False)
+    gate.set_wheel("api")
+    backend = cls(_config()).backend_cls
+    if enabled and nvfp4 and capability == 89:
+        assert backend.get_supported_kernel_block_sizes() == [64]
+    else:
+        assert backend is m.DeepseekV4FlashMLABackend
+    assert cls.backend_cls is m.DeepseekV4FlashMLABackend
