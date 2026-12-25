@@ -1134,6 +1134,17 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 self.kv_cache, self.compressed_bytes_per_token
             )
 
+    def forward_kv(self, positions, hidden_states):
+        if (
+            getattr(self, "_sail_flash_target", False)
+            and self.layer_id == self._sail_replay_start
+        ):
+            from .replay_kv import write_replay_kv
+
+            if write_replay_kv(self, hidden_states, positions):
+                return
+        return super().forward_kv(positions, hidden_states)
+
     def _use_int8_wo_a(self) -> bool:
         """INT8 weights always use INT8 projection; FP8/BF16 checkpoints retain their existing paths."""
         return self.wo_a.weight.dtype == torch.int8
