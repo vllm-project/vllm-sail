@@ -210,6 +210,7 @@ def prefill(gate, modules, monkeypatch):
         )
         return data.values(), scale.values()
 
+    state.layer_cls = mod.PPUDeepseekV4MegaAttnAttention
     state.run = run
     state.compressed = lambda: [g for g in state.gathers if g[0] == "compressed"]
     return state
@@ -354,3 +355,37 @@ def test_mixed_decode_prefill_offsets_and_actual_sequence_lengths(prefill):
     prefill.run(swa=30)
     assert len(prefill.compressed()) == 1
     assert prefill.inputs[-1][0] == [10] * 8 + [30] * 4
+
+
+def test_wide_prefill_contract(prefill):
+    layer = object.__new__(prefill.layer_cls)
+    layer._sail_flash_role = "prefill"
+    layer._uses_channelwise_o_proj = True
+    layer.layer_id = 19
+    swa = NS(
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=16,
+        num_prefill_tokens=67584,
+        pcp_partitioned=False,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        query_start_loc_cpu=[i * 4224 for i in range(17)],
+    )
+    assert layer._wide_prefill(swa)
+    for changes in (
+        dict(num_decodes=1),
+        dict(num_prefills=15),
+        dict(num_prefill_tokens=65536),
+        dict(pcp_partitioned=True),
+        dict(prefill_left_visible=1),
+    ):
+        assert not layer._wide_prefill(NS(**(vars(swa) | changes)))
+    swa.query_start_loc_cpu[5] += 1
+    assert not layer._wide_prefill(swa)
+    swa.query_start_loc_cpu[5] -= 1
+    layer.layer_id = 20
+    assert not layer._wide_prefill(swa)
+    layer.layer_id = 1
+    layer._sail_flash_role = "verify"
+    assert not layer._wide_prefill(swa)

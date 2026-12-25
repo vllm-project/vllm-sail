@@ -925,7 +925,14 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # number of segments without changing the captured WO-B address.
         if swa.num_prefills and (
             n
-            or len(_prefill_plan(swa, self.compress_ratio, self.PREFILL_CHUNK_SIZE)) > 1
+            or (
+                not self._wide_prefill(swa)
+                and not self._is_replay_prefill(swa)
+                and len(
+                    _prefill_plan(swa, self.compress_ratio, self.PREFILL_CHUNK_SIZE)
+                )
+                > 1
+            )
         ):
             pair = self._alloc_attn_out(end, q, project=False)
             super().forward_mqa(q, kv, positions, pair)
@@ -1493,6 +1500,27 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         return self._wo_b_proj(z.flatten(1))
 
     # ---- forward -----------------------------------------------------------
+
+    def _wide_prefill(self, swa):
+        """Sixteen complete SWA windows plus their replay prefixes on EP8."""
+        if (
+            getattr(self, "_sail_flash_role", None) != "prefill"
+            or not self._uses_channelwise_o_proj
+            or self.layer_id >= 20
+            or swa.num_decodes
+            or swa.num_decode_tokens
+            or swa.num_prefills != 16
+            or swa.num_prefill_tokens != 16 * (4096 + 128)
+            or swa.pcp_partitioned
+            or swa.prefill_left_visible is not None
+            or swa.prefill_right_visible is not None
+        ):
+            return False
+        # CPU metadata only. The total token count alone permits uneven windows.
+        starts = swa.query_start_loc_cpu
+        return starts is not None and all(
+            int(starts[i + 1]) - int(starts[i]) == 4224 for i in range(16)
+        )
 
     def _forward_decode_direct_int(
         self,
