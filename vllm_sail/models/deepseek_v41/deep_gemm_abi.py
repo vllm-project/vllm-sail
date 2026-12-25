@@ -131,5 +131,15 @@ def mhc_token_scales():
     return _mhc_policy() == "exact"
 
 
+def mhc_fp4_output():
+    source = _header("ppu_mega_mhc.cuh")
+    return (
+        mhc_token_scales()
+        and _mhc_outputs("y_fp4", "y_fp4_sf")
+        and "y_fp4_sf" in source
+        and "y_fp4" in source
+    )
+
+
 def legacy_mhc_scales():
     return envs.VLLM_SAIL_DSV41_MHC_FP8 and _mhc_policy() == "legacy"
