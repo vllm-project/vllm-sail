@@ -157,6 +157,7 @@ _fa3_inner = _fa3_dispatch.qsa_fa3_sparse_attention
 
 _KV_REPLICAS_CACHE: dict[int, int] = {}
 _KV_GROUPS: dict[tuple[int, int], object] = {}
+_PP_KV_GROUPS: dict[tuple[dist.ProcessGroup, int], dist.ProcessGroup] = {}
 _ATTN_GATE_LOGGED: set[str] = set()
 
 
@@ -200,6 +201,50 @@ def _kv_head_replicas(tp_world: int) -> int:
     return _KV_REPLICAS_CACHE.get(tp_world, 1)
 
 
+# PPU MODIFICATION: begin
+def _pp_kv_head_group(tp, replicas: int):
+    """Create only this rank's KV-head group within its pipeline stage.
+
+    Stages can enter FA3 on different steps. A world-wide group creation
+    barrier here can wait forever for a stage still waiting on its inputs.
+    KV groups are disjoint, so only members of the same group need to join.
+    """
+    key = (tp.device_group, replicas)
+    if key in _PP_KV_GROUPS:
+        return _PP_KV_GROUPS[key]
+
+    world, rank = tp.world_size, tp.rank_in_group
+    ranks = list(tp.ranks)
+    # The exchange uses local rank modulo replicas. Check that the backend
+    # and the TP coordinator agree on that ordering before any collective.
+    if (
+        replicas < 2
+        or world % replicas
+        or not 0 <= rank < world
+        or len(ranks) != world
+        or sorted(set(ranks)) != ranks
+        or ranks[rank] != dist.get_rank()
+        or dist.get_process_group_ranks(tp.device_group) != ranks
+    ):
+        raise RuntimeError("QSA ShardQ requires ordered, matching TP ranks")
+    start = rank - rank % replicas
+    members = ranks[start : start + replicas]
+    group = dist.new_group(
+        ranks=members,
+        backend=dist.get_backend(tp.device_group),
+        use_local_synchronization=True,
+    )
+    if (
+        group is None
+        or dist.get_process_group_ranks(group) != members
+        or dist.get_rank(group) != rank % replicas
+    ):
+        raise RuntimeError("QSA ShardQ received an unexpected KV-head group")
+    _PP_KV_GROUPS[key] = group
+    return group
+
+
+# PPU MODIFICATION: end
 def _kv_head_group(tp, replicas: int):
     """This rank's KV-head subgroup, created collectively by the whole TP group.
 
@@ -253,6 +298,10 @@ def qsa_fa3_sparse_attention(
     if envs.VLLM_SAIL_QSA_ATTN_SHARDQ:
         tp = get_tp_group()
         replicas = _kv_head_replicas(tp.world_size)
+        # PPU MODIFICATION: begin
+        pp_world = get_pp_group().world_size
+        pp_local = pp_world > 1 and envs.VLLM_SAIL_QSA_ATTN_SHARDQ_PP
+        # PPU MODIFICATION: end
         reason = attn_shardq_reason(
             enabled=True,
             rows=query.shape[0],
@@ -261,7 +310,10 @@ def qsa_fa3_sparse_attention(
             min_tokens=envs.VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS,
             pcp_world=get_pcp_group().world_size,
             dcp_world=get_dcp_group().world_size,
-            pp_world=get_pp_group().world_size,
+            # PPU MODIFICATION: begin
+            pp_world=pp_world,
+            pp_local=pp_local,
+            # PPU MODIFICATION: end
             capturing=torch.cuda.is_current_stream_capturing(),
         )
         if reason is None:
@@ -292,7 +344,13 @@ def qsa_fa3_sparse_attention(
                 workspace=workspace,
                 replicas=replicas,
                 rank=tp.rank_in_group % replicas,
-                group=_kv_head_group(tp, replicas),
+                # PPU MODIFICATION: begin
+                group=(
+                    _pp_kv_head_group(tp, replicas)
+                    if pp_local
+                    else _kv_head_group(tp, replicas)
+                ),
+                # PPU MODIFICATION: end
             )
             return
         _attn_gate_log(reason)

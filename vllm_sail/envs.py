@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_QSA_INDEXER_SHARDQ: bool = False
     VLLM_SAIL_QSA_INDEXER_SHARDQ_MIN_TOKENS: int = 4096
     VLLM_SAIL_QSA_ATTN_SHARDQ: bool = False
+    VLLM_SAIL_QSA_ATTN_SHARDQ_PP: bool = False
     VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS: int = 4096
     VLLM_SAIL_STEP5_DSA_SCORES: str = "v0"
     VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
@@ -606,8 +607,18 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "KV-head group (zigzag row windows, all-to-all Q+gate and output "
             "exchange). Applies only to FA3-dispatched steps with at least "
             "VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS query rows, replicated KV "
-            "heads, and no context/pipeline parallelism or CUDA graph capture; "
-            "default OFF (opt-in)."
+            "heads, no context parallelism and no CUDA graph capture. Pipeline "
+            "parallelism also requires VLLM_SAIL_QSA_ATTN_SHARDQ_PP."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_QSA_ATTN_SHARDQ_PP",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Allow QSA attention ShardQ under pipeline parallelism. Each KV-head "
+            "group synchronizes only its own ranks within a pipeline stage. "
+            "Requires VLLM_SAIL_QSA_ATTN_SHARDQ. Has no effect with PP=1."
         ),
     ),
     _positive_int_spec(
