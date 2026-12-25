@@ -152,7 +152,12 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     # PPU MODIFICATION: begin
     schedule = _schedule(self, hidden_states.shape[0]) if stream is not None else None
     if schedule == "up":
-        schedule = None
+        from .deepseek_v4 import _finish_shared_fp8, _supports_shared_fp8
+
+        if (not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8
+                or self._sail_shared_limit != 512
+                or not _supports_shared_fp8(self.shared_experts)):
+            schedule = None
     # PPU MODIFICATION: end
     # PPU MODIFICATION: begin
     # GateLinear computes its own logits during fixed-width DSpark verification.
@@ -187,7 +192,10 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     hidden_states.record_stream(stream)
     stream.wait_stream(main)
     with torch.cuda.stream(stream):
-        shared = self.shared_experts(hidden_states)
+        if schedule == "up":
+            shared, _ = self.shared_experts.gate_up_proj(hidden_states)
+        else:
+            shared = self.shared_experts(hidden_states)
 
     # Keep routing identical to vllm.models.deepseek_v4.nvidia.model.DeepseekV4MoE.
     bias_vl = getattr(self.gate, "bias_vl", None)
@@ -250,6 +258,8 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     routed = self.experts(hidden_states, topk_weights, topk_ids, None)
     main.wait_stream(stream)
     shared.record_stream(main)
+    if schedule == "up":
+        shared = _finish_shared_fp8(self.shared_experts, shared)
     routed.add_(shared)
     return routed.view(hidden_states.shape)
     # PPU MODIFICATION: end

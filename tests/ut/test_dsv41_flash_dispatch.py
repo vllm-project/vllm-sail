@@ -103,3 +103,20 @@ def test_three_row_draft_only(requests):
     )
     swa.num_prefills = 1
     assert shared_schedule("draft", 3 * requests, swa) is None
+
+
+def test_early_up_excludes_padded_verification():
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=256,
+        num_decode_tokens=1024,
+        pcp_partitioned=False,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+    )
+    assert shared_schedule("target", 1024, swa) == "up"
+    swa.num_decodes = 255
+    assert shared_schedule("target", 1024, swa) is None
