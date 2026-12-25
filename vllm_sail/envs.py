@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 # ---------------------------------------------------------------------------
 if TYPE_CHECKING:
     PPU_SDK: str = "/usr/local/PPU_SDK"
+    VLLM_SAIL_MEGA_ATTN_BLOCK64: bool = False
     VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
     VLLM_SAIL_DSPARK_SHARED_OVERLAP: bool = False
@@ -113,6 +114,7 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
+    VLLM_PPU_MEGA_ATTN_BLOCK64: bool = False
     VLLM_PPU_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS: int = 64
     VLLM_PPU_MEGA_MOE_SHARED_EXPERT_OVERLAP: bool = False
     VLLM_PPU_DSPARK_SHARED_OVERLAP: bool = False
@@ -460,6 +462,12 @@ def _sha1_commit_spec(
 
 
 ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
+    _bool_spec(
+        "VLLM_SAIL_MEGA_ATTN_BLOCK64",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Use 64 logical rows on M890 NVFP4 MegaAttention.",
+    ),
     _positive_int_spec(
         "VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS",
         section="DeepSeek V4.1",
