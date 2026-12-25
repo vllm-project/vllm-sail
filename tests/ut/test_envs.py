@@ -28,6 +28,7 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "ENGRAM_ROW_A2A": False,
     "DSV41_REUSE_GATE_MASK": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,
