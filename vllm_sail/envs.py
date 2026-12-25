@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSE_SHARED_SILU_FP8: bool = False
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
+    VLLM_SAIL_Q4MAX_MXFP4_PCP: bool = False
     VLLM_SAIL_QSA_KERNEL: str = "auto"
     VLLM_SAIL_STEP5_DSA_SCORES: str = "v0"
     VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
@@ -556,6 +557,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         description=(
             "Select the GDN decode kernel independently of prefill and KDA "
             "(shared upstream name)."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_Q4MAX_MXFP4_PCP",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Enable experimental Qwen4-Max MXFP4 inference with PCP8, PP4, "
+            "expert parallelism and a CPU-offloaded PLE table sharded across PCP ranks."
         ),
     ),
     # Qwen4Exp QSA sparse-attention kernel. ``auto`` (default) takes FA3's QSA

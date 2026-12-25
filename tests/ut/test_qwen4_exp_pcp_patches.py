@@ -21,11 +21,15 @@ from __future__ import annotations
 
 import ast
 import pathlib
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
-from tests.support.source import assert_accepts_upstream_keywords
+from tests.support.source import assert_accepts_upstream_keywords, function
 from tests.ut.test_model_patches import installed_model_patches  # noqa: F401
+from vllm_sail.models.qwen4_exp.pcp_policy import num_tokens_for_dummy_run
 
 _ENHANCEMENT = pathlib.Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement"
 
@@ -75,6 +79,78 @@ def test_attention_order_keeps_gdn_pcp_between_gdn_and_gdn_decode() -> None:
     assert index["gdn"] < index["gdn_pcp"] < index["gdn_decode"]
 
 
+def test_max_ple_shards_before_allocation_and_keeps_global_ids():
+    group = NS(world_size=8)
+    original = Mock(return_value=None)
+    allocate = Mock()
+    init = function(
+        _ENHANCEMENT / "models/qwen4_exp_pcp.py",
+        "ple_embedding_init",
+        {
+            "get_current_vllm_config_or_none": lambda: None,
+            "use_qwen4_max_pcp": lambda config: enabled,
+            "_upstream_ple_init": original,
+            "get_pcp_group": lambda: group,
+            "get_tp_group": lambda: NS(world_size=1),
+            "_ngram": NS(PLEVocabParallelEmbedding=NS(__init__=allocate)),
+        },
+    )
+    layer, method = NS(), object()
+    options = dict(embedding_method=method, max_total_tokens=8192, num_ngram_heads=128)
+    enabled = False
+    init(layer, 64, 8, **options)
+    original.assert_called_once_with(
+        layer, 64, 8, **options, data_parallel_rank=0, reduce_results=True
+    )
+    allocate.assert_not_called()
+
+    enabled = True
+    group.world_size = 4
+    with pytest.raises(RuntimeError, match="PCP8"):
+        init(layer, 64, 8, **options)
+    group.world_size = 8
+    with pytest.raises(RuntimeError, match="reduced"):
+        init(layer, 64, 8, **options, reduce_results=False)
+    allocate.assert_not_called()
+    init(layer, 64, 8, **options)
+    allocate.assert_called_once_with(
+        layer, 64, 8, quant_method=method, parallel_group=group, reduce_results=True
+    )
+    assert layer.embedding_method is method
+    assert layer.etp_data_parallel_size == 1
+
+
+def test_max_keeps_short_pipeline_peers_active():
+    class Base:
+        pcp_world_size = 8
+        shard_decode_requests = True
+
+        def replicated_requests(self, lengths, is_prefilling):
+            return ~is_prefilling
+
+    manager_cls = function(
+        "vllm_sail/models/qwen4_exp/pcp_manager.py",
+        "Qwen4MaxPCPManager",
+        {
+            "Qwen4ExpPCPManager": Base,
+            "num_tokens_for_dummy_run": num_tokens_for_dummy_run,
+        },
+    )
+    manager = manager_cls()
+    assert not manager.shard_decode_requests
+    assert Base.shard_decode_requests
+    lengths = np.array([1, 2, 7, 8, 4096])
+    prefill = np.array([False, True, True, True, True])
+    assert manager.replicated_requests(lengths, prefill).tolist() == [
+        True,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert manager.get_num_tokens_for_dummy_run(8192, 16) >= 15 * 7 + 2 * 506
+
+
 # ---------------------------------------------------------------------------
 # Source contracts (VLLM_SOURCE_ROOT)
 # ---------------------------------------------------------------------------
@@ -82,6 +158,12 @@ def test_attention_order_keeps_gdn_pcp_between_gdn_and_gdn_decode() -> None:
 @pytest.mark.parametrize(
     "local,local_name,upstream,upstream_name",
     [
+        (
+            "models/qwen4_exp_pcp",
+            "ple_embedding_init",
+            "models/qwen4_exp/common/ngram_embedding",
+            "Qwen4ExpPLEEmbedding.__init__",
+        ),
         (
             "models/qwen4_exp_pcp_qsa_prepare",
             "qsa_prepare",

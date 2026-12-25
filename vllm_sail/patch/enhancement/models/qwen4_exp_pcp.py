@@ -22,8 +22,8 @@ from __future__ import annotations
 from importlib import import_module
 
 import torch
-from vllm.config import CUDAGraphMode
-from vllm.distributed import get_pcp_group
+from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
@@ -33,6 +33,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_sail.models.qwen4_exp.pcp_forward import pcp_restore_global
+from vllm_sail.models.qwen4_exp.pcp_manager import use_qwen4_max_pcp
 from vllm_sail.models.qwen4_exp.pcp_policy import PCP_GLOBAL_METADATA_SUFFIX
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch, patch_value
@@ -50,6 +51,64 @@ _REMOVE_WHEN = (
 _model_state = import_module("vllm.models.qwen4_exp.nvidia.model_state")
 Qwen4ExpModelState = _model_state.Qwen4ExpModelState
 _upstream_state_init = Qwen4ExpModelState.__init__
+_ngram = import_module("vllm.models.qwen4_exp.common.ngram_embedding")
+_upstream_ple_init = _ngram.Qwen4ExpPLEEmbedding.__init__
+
+
+@patch(
+    "vllm.models.qwen4_exp.common.ngram_embedding",
+    "Qwen4ExpPLEEmbedding.__init__",
+    reason=(
+        "The Max PLE table would be replicated at TP=1. Each PCP rank needs "
+        "one vocabulary shard and the same global n-gram IDs."
+    ),
+    remove_when=(
+        "Qwen4ExpPLEEmbedding accepts a PCP vocabulary group independent "
+        "of the number of data-parallel input batches."
+    ),
+)
+def ple_embedding_init(
+    self,
+    num_embeddings,
+    embedding_dim,
+    *,
+    embedding_method,
+    data_parallel_rank=0,
+    reduce_results=True,
+    **kwargs,
+):
+    if not use_qwen4_max_pcp(get_current_vllm_config_or_none()):
+        return _upstream_ple_init(
+            self,
+            num_embeddings,
+            embedding_dim,
+            embedding_method=embedding_method,
+            data_parallel_rank=data_parallel_rank,
+            reduce_results=reduce_results,
+            **kwargs,
+        )
+
+    group = get_pcp_group()
+    if group.world_size != 8 or get_tp_group().world_size != 1 or not reduce_results:
+        raise RuntimeError("Qwen4-Max PLE requires PCP8, TP1 and reduced embeddings")
+    # The pinned-host subclass owns these prefetch settings. Select the
+    # vocabulary group before the base constructor allocates the weight.
+    kwargs.pop("num_ngram_heads", None)
+    kwargs.pop("max_total_tokens", None)
+    _ngram.PLEVocabParallelEmbedding.__init__(
+        self,
+        num_embeddings,
+        embedding_dim,
+        quant_method=embedding_method,
+        parallel_group=group,
+        reduce_results=reduce_results,
+        **kwargs,
+    )
+    self.embedding_method = embedding_method
+    self.data_parallel_rank = data_parallel_rank
+    # All PCP ranks already see the global batch. Counting the eight shards
+    # as DP batches would duplicate IDs and inflate the prefetch buffer.
+    self.etp_data_parallel_size = 1
 
 
 @patch(

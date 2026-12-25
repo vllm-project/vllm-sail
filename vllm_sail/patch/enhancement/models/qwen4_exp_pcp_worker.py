@@ -15,7 +15,11 @@ from __future__ import annotations
 import sys
 from importlib import import_module
 
-from vllm_sail.models.qwen4_exp.pcp_manager import Qwen4ExpPCPManager
+from vllm_sail.models.qwen4_exp.pcp_manager import (
+    Qwen4ExpPCPManager,
+    Qwen4MaxPCPManager,
+    use_qwen4_max_pcp,
+)
 from vllm_sail.models.qwen4_exp.pcp_policy import QWEN4_EXP_PCP_ARCHITECTURES
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
@@ -44,6 +48,8 @@ _upstream_dummy_run = _model_runner.GPUModelRunner._dummy_run
 @property
 def pcp_manager_cls(self):
     if self.vllm_config.model_config.architecture in QWEN4_EXP_PCP_ARCHITECTURES:
+        if use_qwen4_max_pcp(self.vllm_config):
+            return Qwen4MaxPCPManager
         return Qwen4ExpPCPManager
     return _upstream_pcp_manager_cls.fget(self)
 
