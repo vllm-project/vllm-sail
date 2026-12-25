@@ -1183,6 +1183,15 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             }
         return _output_scale_args(self._uses_channelwise_o_proj)
 
+    def _fused_wqa_wkv_gemm(self, hidden_states):
+        if hasattr(hidden_states, "_sail_qkv"):
+            from .mhc_outputs import qkv
+
+            projected = qkv(self, hidden_states)
+            if projected is not None:
+                return projected
+        return super()._fused_wqa_wkv_gemm(hidden_states)
+
     def _channelwise_wo_a_into(self, data, scale, out) -> None:
         """Project live heads only. Token slices of the BF16 result are contiguous."""
         groups, rank = self.n_local_groups, self.o_lora_rank
