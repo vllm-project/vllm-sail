@@ -45,8 +45,13 @@ class GlmDsaMegaMoE(nn.Module):
             raise ValueError(
                 "GLM DSA MegaMoE requires separate shared experts and reduced results."
             )
-        if quant_config is None or quant_config.get_name() != "compressed-tensors":
-            raise ValueError("GLM DSA MegaMoE requires channelwise W8A8 weights.")
+        if quant_config is None or quant_config.get_name() not in (
+            "compressed-tensors",
+            "mxfp4",
+        ):
+            raise ValueError(
+                "GLM DSA MegaMoE requires channelwise W8A8 or MXFP4 weights."
+            )
         if gate.e_score_correction_bias is None:
             raise ValueError("GLM DSA MegaMoE requires a correction bias.")
         if (
@@ -56,8 +61,6 @@ class GlmDsaMegaMoE(nn.Module):
             raise ValueError(
                 "GLM DSA MegaMoE routing geometry does not match the checkpoint."
             )
-        if vllm_config.parallel_config.expert_placement_strategy != "linear":
-            raise ValueError("GLM DSA MegaMoE requires linear expert placement.")
         self.gate = gate
         self.shared_experts = shared_experts
         self.tp_size = get_tensor_model_parallel_world_size()
