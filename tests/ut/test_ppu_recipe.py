@@ -23,6 +23,9 @@ CI_DIR = ROOT / "scripts" / "ci"
 RECIPES_DIR = ROOT / "tests" / "ppu" / "recipes"
 POLICY_DIR = ROOT / "tests" / "ppu" / "policy"
 
+# Two baselines, five shared presets per variant, and default-only eval_longctx.
+GLM53_CHECKED_COMBINATIONS = 13
+
 
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -241,6 +244,26 @@ def test_glm53_flash_matches_legacy_tp2_and_default_fast_sanity() -> None:
         flag: value
         for flag, value, _ in ppu_recipe._parse_flag_entries(legacy["server_cmd"][9:])
     }
+
+    for preset, tp, max_len in ((None, 2, "16384"), ("eval_longctx", 8, "40960")):
+        serving = ppu_recipe.resolve_recipe(recipe, preset=preset)
+        assert serving["preset"] == preset
+        assert serving["hardware"] == "zhenwu_m890"
+        assert serving["ppu_count"] == tp
+        assert serving["topology"] == {
+            "kind": "single_node",
+            "nodes": 1,
+            "devices_per_node": tp,
+        }
+        flags = ppu_recipe._parse_flag_entries(serving["flags"])
+        for flag, expected in (
+            ("--tensor-parallel-size", str(tp)),
+            ("--max-model-len", max_len),
+            ("--reasoning-parser", "glm45"),
+        ):
+            assert [value for name, value, _ in flags if name == flag] == [expected]
+        assert all(name != "--speculative-config" for name, _, _ in flags)
+
     fast = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
     assert any(
         item["key"] == "glm-5.3-flash" and item["ppu_count"] == 2 for item in fast
@@ -280,6 +303,25 @@ def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
     ]
     assert resolved_ms["flags"][-1] == "--enable-prefix-caching"
     assert "--speculative-config" not in resolved_ms["flags"]
+
+    for preset, tp, max_len in ((None, 4, "16384"), ("eval_longctx", 8, "40960")):
+        serving = ppu_recipe.resolve_recipe(recipe, preset=preset)
+        assert serving["preset"] == preset
+        assert serving["hardware"] == "zhenwu_m890"
+        assert serving["ppu_count"] == tp
+        assert serving["topology"] == {
+            "kind": "single_node",
+            "nodes": 1,
+            "devices_per_node": tp,
+        }
+        flags = ppu_recipe._parse_flag_entries(serving["flags"])
+        for flag, expected in (
+            ("--tensor-parallel-size", str(tp)),
+            ("--max-model-len", max_len),
+            ("--reasoning-parser", "glm47"),
+        ):
+            assert [value for name, value, _ in flags if name == flag] == [expected]
+        assert all(name != "--speculative-config" for name, _, _ in flags)
 
     resolved_fs = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="fast_sanity"
@@ -3885,7 +3927,7 @@ def test_topology_flag_invariant_blocks_multinode_and_disagg_bypass(
     report = ppu_recipe.validate_paths(
         [glm_copy], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert report["checked_combinations"] == 12
+    assert report["checked_combinations"] == GLM53_CHECKED_COMBINATIONS
     assert report["parser_checked"] is True
     decode_entry = next(
         item
@@ -4149,7 +4191,7 @@ def test_effective_vllm_world_size_pcp_defaults_and_runner_cap(
             vllm_parser_mode="required",
             parser=_sample_vllm_parser(),
         )["checked_combinations"]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     default_keys = {
         item["key"]
@@ -4414,7 +4456,7 @@ def test_single_node_dp_requires_all_ranks_local_and_admits_dp8_local8_control(
     glm_hybrid_report = ppu_recipe.validate_paths(
         [glm_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert glm_hybrid_report["checked_combinations"] == 12
+    assert glm_hybrid_report["checked_combinations"] == GLM53_CHECKED_COMBINATIONS
     glm_hybrid_ep = ppu_recipe.resolve_recipe(glm_path, preset="decode_ep")
     assert glm_hybrid_ep["ppu_count"] == 32
     assert glm_hybrid_ep["dp_size"] == 32
@@ -4429,7 +4471,7 @@ def test_multi_node_ep_requires_effective_expert_parallel(tmp_path: Path) -> Non
     ctrl_report = ppu_recipe.validate_paths(
         [glm_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
     )
-    assert ctrl_report["checked_combinations"] == 12
+    assert ctrl_report["checked_combinations"] == GLM53_CHECKED_COMBINATIONS
     ctrl_ep = ppu_recipe.resolve_recipe(glm_path, preset="decode_ep")
     assert ctrl_ep["ppu_count"] == 32
     assert "--enable-expert-parallel" in ctrl_ep["flags"]
@@ -4597,7 +4639,7 @@ def test_vllm_dp_env_fallback_crossnode_tp_and_hybrid_headless_contract(
         rep = ppu_recipe.validate_paths(
             [glm_rec_path], vllm_parser_mode="required", parser=_sample_vllm_parser()
         )
-        assert rep["checked_combinations"] == 12
+        assert rep["checked_combinations"] == GLM53_CHECKED_COMBINATIONS
         res_ep = ppu_recipe.resolve_recipe(glm_rec_path, preset="decode_ep")
         assert res_ep["ppu_count"] == 32
         assert res_ep["dp_size"] == 2
@@ -5479,7 +5521,7 @@ def test_pr462_r2_multinode_dp_rank_coverage_supervisor_and_entrypoints(
         ep_args.extend(extra_args)
         rec_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         report = ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")
-        assert report["checked_combinations"] == 12, label
+        assert report["checked_combinations"] == GLM53_CHECKED_COMBINATIONS, label
         res = ppu_recipe.resolve_recipe(rec_path, preset="decode_ep")
         assert res["ppu_count"] == 32 and res["dp_size_local"] == expected_local, label
 
@@ -5601,7 +5643,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     both_explicit_ok = copy.deepcopy(mixed_ok)
@@ -5617,7 +5659,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     explicit_proto_mismatch = copy.deepcopy(both_explicit_ok)
@@ -5668,7 +5710,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     nested_missing_role = copy.deepcopy(nested_ok)
@@ -5829,7 +5871,7 @@ def test_pr462_r2_pd_pairing_multiconnector_explicit_module_decodebench_and_boot
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
 
         # Wrong decode child/top-level role, DecodeBenchConnector, and inert kv_port must still fail when nodes=2
@@ -6038,7 +6080,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         assert ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"] == []
         with pytest.raises(ValueError, match=err_sub):
@@ -6063,7 +6105,7 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"] == []
     with pytest.raises(ValueError, match="requires API key authentication"):
@@ -6889,7 +6931,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         doc["presets"]["prefill"]["args"].extend(tls_args)
         rec_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         report = ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")
-        assert report["checked_combinations"] == 12, label
+        assert report["checked_combinations"] == GLM53_CHECKED_COMBINATIONS, label
         # glm-5.3 (prefill) skipped by default scan; glm-5.3-decode (decode, plain HTTP) kept
         assert [
             r["key"]
@@ -6931,7 +6973,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert "glm-5.3" in [
         r["key"]
@@ -7007,7 +7049,7 @@ def test_pr462_r3_tls_combined_pem_vs_multiport_supervisor(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
 
 
@@ -7054,7 +7096,7 @@ def test_pr462_r3_pd_nested_multiconnector_roles_and_child_engine_id(
                 ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                     "checked_combinations"
                 ]
-                == 12
+                == GLM53_CHECKED_COMBINATIONS
             ), f"{role}_{ok_label}"
 
         # Counterexample 1: root MultiConnector immediate child has opposite role -> scheduler
@@ -7164,7 +7206,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
 
         one_side_mismatch = copy.deepcopy(one_side_ok)
@@ -7234,7 +7276,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
 
     # HiSparseConnector missing positive host_pool_gib fails even alongside MooncakeConnector
@@ -7285,7 +7327,7 @@ def test_pr462_r3_pd_remote_transport_one_side_wrapper_aux_and_dotted_flags(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     multi_order_swapped = copy.deepcopy(multi_order_ok)
@@ -7379,7 +7421,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         ), label
 
     _write_multiport(1, 1, 8, [])
@@ -7415,7 +7457,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
     with pytest.raises(ppu_recipe.ValidationError, match="index 8 out of range"):
@@ -7430,7 +7472,7 @@ def test_pr462_r3_dp_supervisor_child_device_slices_and_port_bounds(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     with pytest.raises(ppu_recipe.ValidationError, match="visible device"):
         ppu_recipe.resolve_recipe(rec_path, preset="decode_ep")
@@ -7621,7 +7663,7 @@ def test_pr462_r3_runner_device_quota_after_overrides_and_scoped_ambient_dp(
         ppu_recipe.validate_paths([rec_path, pol_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert [
         (r["key"], r["ppu_count"])
@@ -7717,7 +7759,7 @@ def test_pr462_r4_1_ordinary_tp4_device_ids_map_lower_bound(
                 ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                     "checked_combinations"
                 ]
-                == 12
+                == GLM53_CHECKED_COMBINATIONS
             )
             res = ppu_recipe.resolve_recipe(rec_path, preset="prefill")
             assert res["ppu_count"] == 4
@@ -7799,7 +7841,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
@@ -7807,7 +7849,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 4
     assert _sim_resolve_physical_device_ids("4,5,6,7", cvd="0,1,2,3,4,5,6,7") == [
@@ -7833,7 +7875,7 @@ def test_pr462_r4_2_device_ids_visible_indices_vs_declared_job_devices(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     with pytest.raises(ppu_recipe.ValidationError, match="index 4 out of range"):
         ppu_recipe.resolve_recipe(rec_path, preset="prefill")
@@ -7930,7 +7972,7 @@ def test_pr462_r4_3_supervisor_per_child_device_id_types_and_unused_tail(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         ), label
         child_phys = [
             _sim_resolve_physical_device_ids(
@@ -8011,7 +8053,7 @@ def test_pr462_r4_4_hisparse_host_pool_gib_numeric_and_string_float(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         assert float(valid_val) == expected_gib
 
@@ -8068,7 +8110,7 @@ def test_pr462_r4_5_hisparse_root_direct_child_depth_vs_nested_wrapper(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
 
     # 2. Nested Multi[Mooncake, Multi[HiSparse(4)]] fails because root hisparse_host_pool_gib reads None
@@ -8146,7 +8188,7 @@ def test_pr462_r4_6_multiport_slice_width_vs_pcp_worker_local_world_size(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 8
 
@@ -8178,7 +8220,7 @@ def test_pr462_r4_6_multiport_slice_width_vs_pcp_worker_local_world_size(
         ppu_recipe.validate_paths([rec_path], vllm_parser_mode="required")[
             "checked_combinations"
         ]
-        == 12
+        == GLM53_CHECKED_COMBINATIONS
     )
     assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 8
 
@@ -8244,7 +8286,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 8
 
@@ -8255,7 +8297,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         with pytest.raises(ppu_recipe.ValidationError, match="reuses device"):
             ppu_recipe.resolve_recipe(rec_path, preset="prefill")
@@ -8292,7 +8334,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         assert ppu_recipe.resolve_recipe(rec_path, preset="prefill")["ppu_count"] == 4
         assert (
@@ -8306,7 +8348,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
             ppu_recipe.validate_paths([rec_path], vllm_parser_mode="skip")[
                 "checked_combinations"
             ]
-            == 12
+            == GLM53_CHECKED_COMBINATIONS
         )
         with pytest.raises(ppu_recipe.ValidationError, match="not visible"):
             ppu_recipe.resolve_recipe(rec_path, preset="prefill")
