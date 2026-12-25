@@ -1,17 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # Use the image's dependency set when pip can satisfy the request offline.
+ppu_ci_pip_install_online() {
+    if python -m pip install "$@"; then
+        return
+    fi
+    if [[ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]]; then
+        env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+            python -m pip install "$@"
+        return
+    fi
+    return 1
+}
+
 ppu_ci_install_if_missing() {
     if python -m pip install --dry-run --no-index "$@" >/dev/null 2>&1; then
         return
     fi
-    python -m pip install "$@"
+    ppu_ci_pip_install_online "$@"
 }
 
-ppu_ci_install_wheel_dependency() {
-    local package=$1 extra=$2
-    shift 2
-    local wheel_requirements spec
-    wheel_requirements="$(python - "$package" "$extra" <<'PY'
+ppu_ci_wheel_requirements() {
+    python - "$1" "$2" <<'PY'
 import sys
 from importlib.metadata import requires
 
@@ -37,7 +46,12 @@ if not requirements:
     raise SystemExit(f"Missing active {package} requirement in installed vllm-sail metadata")
 print(*requirements, sep="\n")
 PY
-    )" || return
+}
+
+ppu_ci_install_wheel_dependency() {
+    local wheel_requirements spec
+    wheel_requirements="$(ppu_ci_wheel_requirements "$1" "$2")" || return
+    shift 2
     local requirements=()
     while IFS= read -r spec; do
         requirements+=("$spec")

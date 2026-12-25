@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.metadata
 import json
@@ -17,9 +18,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
 from pathlib import Path
 from threading import Timer
@@ -128,30 +129,17 @@ def _probe_ready(port: int, expected_served_name: str) -> bool:
     return False
 
 
-@contextmanager
-def defer_termination_signals() -> Iterator[list[int]]:
-    """Record termination while owned-process state is being made durable."""
-    pending: list[int] = []
-
-    def interrupted(signum: int, _frame: Any) -> None:
-        pending.append(signum)
-
-    previous = {
-        sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
-    }
-    try:
-        yield pending
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-
-
 def _stop_server(
-    proc: subprocess.Popen[bytes] | None, *, grace_s: float = 30.0
+    proc: subprocess.Popen[bytes] | None,
+    *,
+    grace_s: float = 30.0,
+    sig_state: dict[str, bool] | None = None,
 ) -> None:
     """Stop vLLM server and all surviving workers in its process group."""
     if proc is None:
         return
+    started = time.monotonic()
+    deadline = started + grace_s
     # start_new_session=True sets pgid == proc.pid; workers may outlive the leader.
     pgid = proc.pid
     try:
@@ -159,10 +147,22 @@ def _stop_server(
     except (OSError, ProcessLookupError):
         pass
 
-    try:
-        proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
-        pass
+    while True:
+        # SIGTERM may arrive after the normal 30s grace wait has already begun.
+        # Cap total grace at 5s, rather than letting timeout's kill-after=15s
+        # kill the runner before it can SIGKILL the detached server group.
+        if sig_state is not None and sig_state["terminated"]:
+            deadline = min(deadline, started + 5.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.wait(
+                timeout=min(remaining, 0.1) if sig_state is not None else remaining
+            )
+            break
+        except subprocess.TimeoutExpired:
+            pass
 
     # Unconditionally SIGKILL the process group even if leader already exited.
     try:
@@ -174,6 +174,40 @@ def _stop_server(
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _install_sigterm_guard(state: dict[str, bool]) -> Any:
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        if state["terminated"]:
+            return
+        state["terminated"] = True
+        if not state.get("cleaning_up", False):
+            raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return previous
+
+
+def _restore_sigterm_guard(previous: Any) -> None:
+    if previous is not None and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextlib.contextmanager
+def _sigterm_cleanup_guard() -> Iterator[dict[str, bool]]:
+    """Exit on SIGTERM, deferring exit during server cleanup until handler restoration."""
+    state = {"terminated": False}
+    previous = _install_sigterm_guard(state)
+    try:
+        yield state
+    finally:
+        _restore_sigterm_guard(previous)
+        if state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
 
 
 def _record_phase(phase: str) -> None:
@@ -250,7 +284,7 @@ def _send_chat_probe(
     choice = raw["choices"][0]
     message = choice.get("message", {})
     content = message.get("content") or ""
-    reasoning = message.get("reasoning_content") or ""
+    reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     combined = f"{content}\n{reasoning}".strip()
     completion_tokens = int((raw.get("usage") or {}).get("completion_tokens") or 0)
     expected = probe.get("expected_substring")
@@ -269,6 +303,48 @@ def _send_chat_probe(
         "finish_reason": choice.get("finish_reason"),
         "content_chars": len(content),
         "completion_tokens": completion_tokens,
+    }
+
+
+def _send_long_prefill_probe(
+    *, port: int, served_name: str, tokens: int
+) -> dict[str, Any]:
+    """Send an exact-length prompt, independent of tokenizer and chat templates."""
+    body = {
+        "model": served_name,
+        "prompt": [32 + i % 90 for i in range(tokens)],
+        "add_special_tokens": False,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "ignore_eos": True,
+        "return_token_ids": True,
+    }
+    req = Request(
+        f"http://127.0.0.1:{port}/v1/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    start = time.monotonic()
+    with urlopen(req, timeout=180) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    usage = raw.get("usage") or {}
+    choices = raw.get("choices") or []
+    if (
+        usage.get("prompt_tokens") != tokens
+        or usage.get("completion_tokens") != 1
+        or len(choices) != 1
+        or len(choices[0].get("token_ids") or []) != 1
+        or choices[0].get("finish_reason") != "length"
+    ):
+        raise RuntimeError(
+            f"long prefill expected {tokens} input tokens and one generated token"
+        )
+    return {
+        "status": "pass",
+        "elapsed_s": round(time.monotonic() - start, 3),
+        "prompt_tokens": tokens,
+        "completion_tokens": 1,
     }
 
 
@@ -706,21 +782,6 @@ def _launch_resolved_server(
         log_fh.close()
 
 
-def _apply_model_dir_override(
-    resolved: dict[str, Any], model_dir: Path | None
-) -> dict[str, Any]:
-    if model_dir is None:
-        return resolved
-    override = str(model_dir)
-    updated = dict(resolved)
-    updated["resolved_model"] = override
-    argv = list(resolved["argv"])
-    if len(argv) >= 3 and argv[:2] == ["vllm", "serve"]:
-        argv[2] = override
-    updated["argv"] = argv
-    return updated
-
-
 def _attempt_fast_sanity_once(
     *,
     recipe_path: Path,
@@ -729,7 +790,6 @@ def _attempt_fast_sanity_once(
     preset: str | None,
     assets_map: Path | None,
     model_dir: Path | None = None,
-    override_model_path: bool = False,
     port: int,
     ready_timeout: int,
     layer_override: int | None,
@@ -751,70 +811,83 @@ def _attempt_fast_sanity_once(
         port=port,
         served_model_name=base_name,
     )
-    if override_model_path:
-        resolved = _apply_model_dir_override(resolved, model_dir)
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
-    try:
-        _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved,
-            log_path=log_path,
-            model_dir=model_dir,
-            max_devices=max_devices,
-        )
-        cold_start_s = _wait_server_ready(
-            proc,
-            log_path,
-            port=port,
-            expected_served_name=base_name,
-            timeout=ready_timeout,
-        )
-        _record_phase("chat_probe")
-        t_eval0 = time.monotonic()
-        probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
-        attempt = {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "pass",
-            "cold_start_s": cold_start_s,
-            "eval_s": round(time.monotonic() - t_eval0, 3),
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "probe": probe_res,
-        }
-        if "stream" in probe:
-            _record_phase("stream_probe")
-            t_stream = time.monotonic()
+    with _sigterm_cleanup_guard() as sig_state:
+        try:
+            _record_phase("server_startup")
+            sig_state["cleaning_up"] = True
             try:
-                attempt["stream_probe"] = _send_stream_chat_probe(
-                    port=port, served_name=base_name, probe=probe
+                proc = _launch_resolved_server(
+                    resolved,
+                    log_path=log_path,
+                    model_dir=model_dir,
+                    max_devices=max_devices,
                 )
-            except _StreamProbeError as exc:
-                attempt["status"] = "fail"
-                attempt["error"] = exc.reason
-                attempt["stream_probe"] = {
-                    "status": "fail",
-                    "error": exc.reason,
-                    "elapsed_s": round(time.monotonic() - t_stream, 3),
-                }
-            attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
-        return attempt
-    except Exception as exc:
-        elapsed = round(time.monotonic() - t_start, 3)
-        return {
-            "mode": label,
-            "layer_override": layer_override,
-            "status": "fail",
-            "cold_start_s": elapsed,
-            "eval_s": 0.0,
-            "config_digest": resolved["config_digest"],
-            "ppu_count": resolved["ppu_count"],
-            "error": _sanitize_error_text(str(exc)),
-        }
-    finally:
-        _stop_server(proc)
+            finally:
+                sig_state["cleaning_up"] = False
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
+            cold_start_s = _wait_server_ready(
+                proc,
+                log_path,
+                port=port,
+                expected_served_name=base_name,
+                timeout=ready_timeout,
+            )
+            _record_phase("chat_probe")
+            t_eval0 = time.monotonic()
+            probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
+            attempt = {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "pass",
+                "cold_start_s": cold_start_s,
+                "eval_s": round(time.monotonic() - t_eval0, 3),
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "probe": probe_res,
+            }
+            if "long_prefill_tokens" in probe:
+                attempt["long_prefill"] = _send_long_prefill_probe(
+                    port=port,
+                    served_name=base_name,
+                    tokens=probe["long_prefill_tokens"],
+                )
+                attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
+            if "stream" in probe:
+                _record_phase("stream_probe")
+                t_stream = time.monotonic()
+                try:
+                    attempt["stream_probe"] = _send_stream_chat_probe(
+                        port=port, served_name=base_name, probe=probe
+                    )
+                except _StreamProbeError as exc:
+                    attempt["status"] = "fail"
+                    attempt["error"] = exc.reason
+                    attempt["stream_probe"] = {
+                        "status": "fail",
+                        "error": exc.reason,
+                        "elapsed_s": round(time.monotonic() - t_stream, 3),
+                    }
+                attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
+            return attempt
+        except Exception as exc:
+            elapsed = round(time.monotonic() - t_start, 3)
+            return {
+                "mode": label,
+                "layer_override": layer_override,
+                "status": "fail",
+                "cold_start_s": elapsed,
+                "eval_s": 0.0,
+                "config_digest": resolved["config_digest"],
+                "ppu_count": resolved["ppu_count"],
+                "error": _sanitize_error_text(str(exc)),
+            }
+        finally:
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
 
 
 def run_fast_sanity(
@@ -823,7 +896,6 @@ def run_fast_sanity(
     policy_path: Path,
     results_dir: Path,
     assets_map: Path | None = None,
-    model_dir: Path | None = None,
     variant: str | None = None,
     preset: str | None = None,
     port: int = 9985,
@@ -853,7 +925,6 @@ def run_fast_sanity(
         preset=preset,
         layer_override=None,
         assets_map_path=assets_map,
-        model_dir=model_dir,
         port=port,
     )
     effective_env = {
@@ -870,11 +941,9 @@ def run_fast_sanity(
         raise ValidationError(
             f"run_fast_sanity requires OpenAI HTTP server: {incompat_reason}"
         )
-    explicit_model_dir = model_dir is not None
-    if model_dir is None:
-        model_dir = resolve_local_checkpoint_dir(
-            base_resolved["resolved_model"], env=effective_env
-        )
+    model_dir = resolve_local_checkpoint_dir(
+        base_resolved["resolved_model"], env=effective_env
+    )
     layer_inference: dict[str, Any] | None = None
     effective_layers: int | None
     if configured_layers == "auto":
@@ -902,7 +971,6 @@ def run_fast_sanity(
             preset=preset,
             assets_map=assets_map,
             model_dir=model_dir,
-            override_model_path=explicit_model_dir,
             port=port,
             ready_timeout=ready_timeout,
             layer_override=two_l,
@@ -939,7 +1007,6 @@ def run_fast_sanity(
             preset=preset,
             assets_map=assets_map,
             model_dir=model_dir,
-            override_model_path=explicit_model_dir,
             port=port + (1 if attempts else 0),
             ready_timeout=ready_timeout,
             layer_override=None,
@@ -1070,7 +1137,6 @@ def run_model_sanity(
     policy_path: Path,
     results_dir: Path,
     assets_map: Path | None = None,
-    model_dir: Path | None = None,
     variant: str | None = None,
     preset: str | None = None,
     port: int = 9985,
@@ -1118,11 +1184,9 @@ def run_model_sanity(
         variant=variant,
         preset=preset,
         assets_map_path=assets_map,
-        model_dir=model_dir,
         port=port,
         served_model_name=f"recipe-ms-{secrets.token_hex(4)}",
     )
-    resolved = _apply_model_dir_override(resolved, model_dir)
     ms_effective_env = {
         **os.environ,
         **{k: str(v) for k, v in resolved.get("server_env", {}).items()},
@@ -1147,11 +1211,19 @@ def run_model_sanity(
 
     log_path = results_dir / "vllm_serve_model_sanity.log"
     proc: subprocess.Popen[bytes] | None = None
+    sig_state = {"terminated": False}
+    prev_sigterm = _install_sigterm_guard(sig_state)
     try:
         _record_phase("server_startup")
-        proc = _launch_resolved_server(
-            resolved, log_path=log_path, max_devices=max_devices
-        )
+        sig_state["cleaning_up"] = True
+        try:
+            proc = _launch_resolved_server(
+                resolved, log_path=log_path, max_devices=max_devices
+            )
+        finally:
+            sig_state["cleaning_up"] = False
+        if sig_state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
         ready_budget = max(
             ready_timeout,
             int(
@@ -1209,40 +1281,77 @@ def run_model_sanity(
             subset=dataset_spec["subset_list"][0],
         )
 
+        chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
         golden_file = (
             REPO_ROOT
             / "tests"
             / "e2e"
             / "models"
             / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
+            / accuracy_gate.golden_filename(resolved["golden_model_key"], chip)
         )
-        golden = accuracy_gate.read_golden(golden_file)
-        ok_id, id_err = accuracy_gate.check_golden_identity(
-            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
+        golden = (
+            None if not golden_file.exists() else accuracy_gate.read_golden(golden_file)
         )
-        ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
-        ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
-        ok_dataset = all(
-            golden["dataset"].get(key) == dataset_spec[key]
-            for key in (
-                "subset_list",
-                "few_shot_num",
-                "few_shot_random",
-                "num_expected",
+        if golden is None:
+            acc_ok = False
+            above_floor, floor_error = accuracy_gate.check_score_threshold(score)
+            acc_error = floor_error or "Accuracy golden requires review"
+            if (
+                above_floor
+                and num == dataset_spec["num_expected"]
+                and per_q_info["status"] == "baseline_established"
+            ):
+                candidate = accuracy_gate.build_accuracy_golden(
+                    model_key=resolved["golden_model_key"],
+                    chip=chip,
+                    checkpoint=resolved["hf_model_id"],
+                    evalscope_version=importlib.metadata.version("evalscope"),
+                    dataset_cfg={
+                        **dataset_options,
+                        "dataset_id": eval_stage["dataset"],
+                        "num_expected": num,
+                    },
+                    serving_cfg={
+                        "ppu_count": resolved["ppu_count"],
+                        "config_digest": resolved["config_digest"],
+                        "preset": resolved["preset"],
+                        "variant": resolved["variant"],
+                    },
+                    generation_cfg=gen_cfg,
+                    score=score,
+                    score_num=round(score * num),
+                )
+                redact_and_verify_public_payload(candidate, allow_loopback=False)
+                accuracy_gate.write_golden(
+                    candidate, results_dir / "gsm8k.pending-review.json"
+                )
+        else:
+            ok_id, id_err = accuracy_gate.check_golden_identity(
+                golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
             )
-        )
-        acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
-        acc_error = (
-            id_err
-            or cfg_err
-            or acc_err
-            or (
-                None
-                if ok_dataset
-                else "Dataset sampling contract does not match golden"
+            ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
+            ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
+            ok_dataset = all(
+                golden["dataset"].get(key) == dataset_spec[key]
+                for key in (
+                    "subset_list",
+                    "few_shot_num",
+                    "few_shot_random",
+                    "num_expected",
+                )
             )
-        )
+            acc_ok = ok_id and ok_cfg and ok_acc and ok_dataset
+            acc_error = (
+                id_err
+                or cfg_err
+                or acc_err
+                or (
+                    None
+                    if ok_dataset
+                    else "Dataset sampling contract does not match golden"
+                )
+            )
 
         # 3. Drain & clear prefix cache on the SAME server before bench
         reset_before_bench = _drain_and_reset_cache(port)
@@ -1307,8 +1416,10 @@ def run_model_sanity(
             result["status"] == "pass" for result in bench_results.values()
         )
 
-        golden_score = float(golden["score"])
-        minimum_score, maximum_score = accuracy_gate.golden_score_bounds(golden)
+        golden_score = float(golden["score"]) if golden else None
+        minimum_score, maximum_score = (
+            accuracy_gate.golden_score_bounds(golden) if golden else (None, None)
+        )
         summary = {
             "tier": "model_sanity",
             "model_id": policy["model_id"],
@@ -1336,11 +1447,13 @@ def run_model_sanity(
             "accuracy": {
                 "score": score,
                 "num": num,
-                "expected_num": golden["dataset"].get("num_expected"),
+                "expected_num": dataset_spec["num_expected"],
                 "golden_score": golden_score,
                 "minimum_score": minimum_score,
                 "maximum_score": maximum_score,
-                "delta": round(score - golden_score, 6),
+                "delta": round(score - golden_score, 6)
+                if golden_score is not None
+                else None,
                 "within_band": acc_ok,
                 "error": acc_error,
                 "per_question": per_q_info,
@@ -1357,74 +1470,26 @@ def run_model_sanity(
         )
         return summary
     finally:
-        _stop_server(proc)
-
-
-def _list_model_policies(policy_dir: Path | None = None) -> list[dict[str, Any]]:
-    root = policy_dir or (REPO_ROOT / "tests" / "ppu" / "policy" / "models")
-    items: list[dict[str, Any]] = []
-    if not root.is_dir():
-        return items
-    for path in sorted(root.glob("*.yaml")):
-        doc = _load_yaml(path)
-        items.append(
-            {
-                "slug": path.stem,
-                "model_id": doc.get("model_id", ""),
-                "hardware": doc.get("hardware", ""),
-                "variant": doc.get("variant", "default"),
-                "recipe": doc.get("recipe", ""),
-                "policy": str(path.relative_to(REPO_ROOT))
-                if path.is_relative_to(REPO_ROOT)
-                else str(path),
-                "tiers": sorted((doc.get("tiers") or {}).keys()),
-            }
-        )
-    return items
-
-
-def _resolve_model_slug(slug: str) -> tuple[Path, Path]:
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", slug):
-        raise ValidationError(f"invalid --model slug: {slug!r}")
-    policy_path = REPO_ROOT / "tests" / "ppu" / "policy" / "models" / f"{slug}.yaml"
-    if not policy_path.is_file():
-        available = ", ".join(item["slug"] for item in _list_model_policies())
-        raise ValidationError(f"unknown --model slug {slug!r}; available: {available}")
-    policy = _load_yaml(policy_path)
-    recipe_rel = policy.get("recipe")
-    if not isinstance(recipe_rel, str) or not recipe_rel:
-        raise ValidationError(f"{policy_path}: missing recipe path")
-    recipe_path = REPO_ROOT / recipe_rel
-    return recipe_path, policy_path
+        try:
+            sig_state["cleaning_up"] = True
+            _stop_server(proc, sig_state=sig_state)
+        finally:
+            _restore_sigterm_guard(prev_sigterm)
+            if sig_state["terminated"]:
+                raise SystemExit(128 + signal.SIGTERM)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run PPU recipe fast_sanity / model_sanity"
     )
+    parser.add_argument("--recipe", type=Path, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument(
-        "--list",
-        action="store_true",
-        help="List available model policy slugs and exit",
+        "--tier", choices=["fast_sanity", "model_sanity"], required=True
     )
-    parser.add_argument(
-        "--model",
-        default=None,
-        help="Policy slug under tests/ppu/policy/models/ (auto-resolves --recipe and --policy)",
-    )
-    parser.add_argument("--recipe", type=Path, default=None)
-    parser.add_argument("--policy", type=Path, default=None)
-    parser.add_argument(
-        "--tier", choices=["fast_sanity", "model_sanity"], default="fast_sanity"
-    )
-    parser.add_argument("--results-dir", type=Path, default=None)
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Resolve argv/env and print JSON without launching vllm serve",
-    )
+    parser.add_argument("--results-dir", type=Path, required=True)
     parser.add_argument("--assets-map", type=Path, default=None)
-    parser.add_argument("--model-dir", type=Path, default=None)
     parser.add_argument("--variant", default=None)
     parser.add_argument("--preset", default=None)
     parser.add_argument("--port", type=int, default=9985)
@@ -1441,71 +1506,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-devices", type=int, default=None)
     args = parser.parse_args(argv)
 
-    if args.list:
-        for item in _list_model_policies():
-            tiers = ",".join(item["tiers"])
-            print(f"{item['slug']}\t{item['hardware']}\t{item['model_id']}\t[{tiers}]")
-        return 0
-
-    if args.model is not None:
-        if args.recipe is not None or args.policy is not None:
-            parser.error("--model cannot be combined with --recipe or --policy")
-        recipe_path, policy_path = _resolve_model_slug(args.model)
-    else:
-        if args.recipe is None or args.policy is None:
-            parser.error("either --model or both --recipe and --policy are required")
-        recipe_path, policy_path = args.recipe, args.policy
-
-    if args.dry_run:
-        policy = _load_yaml(policy_path)
-        eff_variant = (
-            args.variant
-            if args.variant is not None
-            else policy.get("variant", "default")
-        )
-        resolved = resolve_recipe(
-            recipe_path,
-            policy_path=policy_path,
-            tier=args.tier,
-            variant=eff_variant,
-            preset=args.preset,
-            assets_map_path=args.assets_map,
-            model_dir=args.model_dir,
-            port=args.port,
-        )
-        resolved = _apply_model_dir_override(resolved, args.model_dir)
-        print(
-            json.dumps(
-                {
-                    "recipe": str(recipe_path),
-                    "policy": str(policy_path),
-                    "tier": args.tier,
-                    "model_id": policy.get("model_id"),
-                    "variant": resolved["variant"],
-                    "preset": resolved["preset"],
-                    "ppu_count": resolved["ppu_count"],
-                    "resolved_model": resolved["resolved_model"],
-                    "argv": resolved["argv"],
-                    "server_env": resolved.get("server_env", {}),
-                    "runtime_env": resolved.get("runtime_env", {}),
-                    "config_digest": resolved["config_digest"],
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-        return 0
-
-    if args.results_dir is None:
-        parser.error("--results-dir is required unless --list or --dry-run is set")
-
     if args.tier == "fast_sanity":
         res = run_fast_sanity(
-            recipe_path=recipe_path,
-            policy_path=policy_path,
+            recipe_path=args.recipe,
+            policy_path=args.policy,
             results_dir=args.results_dir,
             assets_map=args.assets_map,
-            model_dir=args.model_dir,
             variant=args.variant,
             preset=args.preset,
             port=args.port,
@@ -1517,11 +1523,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         res = run_model_sanity(
-            recipe_path=recipe_path,
-            policy_path=policy_path,
+            recipe_path=args.recipe,
+            policy_path=args.policy,
             results_dir=args.results_dir,
             assets_map=args.assets_map,
-            model_dir=args.model_dir,
             variant=args.variant,
             preset=args.preset,
             port=args.port,

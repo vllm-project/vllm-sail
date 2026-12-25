@@ -118,6 +118,7 @@ def test_mxfp4_rejects_nonpositive_window_capacity(capacity):
     assert not calls
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "contexts,lengths,expected",
     [
@@ -126,7 +127,6 @@ def test_mxfp4_rejects_nonpositive_window_capacity(capacity):
         ([[4, 5], [9, 10]], [2, 1], [[4], [5], [10], [0]]),
     ],
 )
-@pytest.mark.requires_runtime
 def test_ragged_verify_keeps_request_contexts(contexts, lengths, expected):
     torch = pytest.importorskip("torch")
     fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})

@@ -1,0 +1,38 @@
+{
+  "schema_version": 2,
+  "model": "minimax-m3-w8a8-int8",
+  "chip": "810e",
+  "checkpoint": "T-HEAD/MiniMax-M3-W8A8-INT8",
+  "checkpoint_tail": "T-HEAD/MiniMax-M3-W8A8-INT8",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 8,
+    "config_digest": "2bbf19413d4ac5ea86aa3810a132934cfe8b526e961c9b9de9e3d8e308067918",
+    "preset": "prefill",
+    "variant": "w8a8_int8"
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240
+  },
+  "score": 0.9765,
+  "score_num": 1288,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-24T08:08:20+00:00"
+}

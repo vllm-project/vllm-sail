@@ -5,10 +5,6 @@ import gc
 import unittest
 from importlib import metadata
 
-import pytest
-
-pytestmark = pytest.mark.ppu
-
 MIB = 1 << 20
 SEGMENT = 16 * MIB
 

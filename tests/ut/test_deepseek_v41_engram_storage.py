@@ -8,6 +8,7 @@ import pytest
 pytestmark = pytest.mark.requires_runtime
 
 torch = pytest.importorskip("torch")
+pytest.importorskip("vllm")
 
 
 @pytest.fixture
@@ -21,7 +22,7 @@ def modules(monkeypatch):
         )
 
     monkeypatch.setattr(torch.cuda, "_lazy_init", forbidden)
-    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", forbidden)
+    monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", forbidden, raising=False)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,

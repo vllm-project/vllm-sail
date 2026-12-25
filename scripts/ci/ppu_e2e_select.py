@@ -1,35 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build smoke and accuracy matrices from the checked-in model catalog.
-
-Catalog entries are partitioned by ``category``. Missing categories retain the
-legacy ``smoke`` meaning. A requested subset is validated against the complete
-catalog, then each output contains only entries belonging to its own category.
-
-Usage:
-    ppu_e2e_select.py [MODELS]
-
-``MODELS`` is a comma-separated list of catalog keys. An empty value selects all
-models in each category. Unknown keys are rejected so a typo fails fast. The
-script emits ``matrix=<json>`` for smoke and ``accuracy_matrix=<json>`` for the
-GSM8K accuracy workflow.
+"""Build the PR smoke matrix from catalog keys (blank selects all smoke models).
 
 ``--recipes [SLUGS] [TIER]`` emits all runnable policies for the requested
 tier as ``recipe_matrix=<json>``, preserving the default-branch workflow
 contract. For Fast Sanity, ``--pr-default`` selects the core PR policies and
 ``--changed-files-file PATH`` opts into path-based PR selection. Shared DP/EP
 implementation changes also select derived policies running DP with EP enabled.
-Explicit slugs select those policies; ``--include-all`` disables PR pruning. On
-scheduled Nightly, ``scheduled_legacy_accuracy_cases`` drops the legacy accuracy
-cases that a policy claims through its ``replaces_legacy_cases`` list; every
-claim must match the legacy case's checkpoint, golden key, board, device count,
-and TP/DP/EP layout, and a mismatch fails the selection instead of silently
-keeping both runs.
+Explicit slugs select those policies; ``--include-all`` disables PR pruning.
 """
 
+import hashlib
 import json
 import os
 import sys
+from itertools import groupby
 from pathlib import Path
 
 CI_DIR = Path(__file__).resolve().parent
@@ -37,6 +22,7 @@ REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 NEUTRAL_COMPANION_PREFIXES = (
     "docs/",
@@ -53,7 +39,9 @@ NEUTRAL_COMPANION_FILES = frozenset(
         ".github/pull_request_template.md",
         ".github/release.yml",
         ".github/workflows/notify-ci-authorized.yml",
+        ".github/workflows/publish-public-wiki.yaml",
         ".github/workflows/recipe-validate.yaml",
+        ".github/workflows/ut.yaml",
         ".gitignore",
         ".pre-commit-config.yaml",
         "AGENTS.md",
@@ -68,6 +56,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "codecov.yml",
         "scripts/ci/ppu_notify_nightly.py",
         "scripts/ci/ppu_notify_summary.py",
+        "scripts/ci/public_docs.py",
         "tests/e2e/models/_golden/.gitignore",
         "tests/e2e/models/_golden/.gitkeep",
         "tests/e2e/models/_golden/README.md",
@@ -77,6 +66,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/e2e/perf/baselines/README.md",
         "tests/ppu/AUTHORING.md",
         "tests/ppu/README.md",
+        "tests/upstream_reuse/README.md",
         "tests/ut/test_build_gate.py",
         "tests/ut/test_build_ppu_pipeline.py",
         "tests/ut/test_e2e_ppu_pipeline.py",
@@ -86,11 +76,11 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/ut/test_model_checkpoint_resolution.py",
         "tests/ut/test_model_generation_sanity.py",
         "tests/ut/test_model_golden_identity.py",
+        "tests/ut/test_model_sanity_runner.py",
         "tests/ut/test_nightly_wheels_workflow.py",
         "tests/ut/test_perf_baseline_cv.py",
         "tests/ut/test_ppu_ci_command.py",
         "tests/ut/test_ppu_ci_workflows.py",
-        "tests/ut/test_ppu_nightly_legacy_summary.py",
         "tests/ut/test_ppu_notify_summary.py",
         "tests/ut/test_ppu_ops_pipeline.py",
         "tests/ut/test_ppu_ops_runner.py",
@@ -98,11 +88,13 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/ut/test_ppu_pr_nightly.py",
         "tests/ut/test_ppu_recipe_provenance.py",
         "tests/ut/test_ppu_runtime_container.py",
+        "tests/ut/test_ppu_sanity.py",
         "tests/ut/test_ppu_wheel_manifest.py",
+        "tests/ut/test_public_docs.py",
         "tests/ut/test_pytest_collection.py",
         "tests/ut/test_upgrade_sampling.py",
         "tests/ut/test_upstream_post_merge.py",
-        "tests/ut/test_upstream_reuse_harness.py",
+        "tests/ut/test_ppu_upstream_reuse.py",
         "tools/render_env_docs.py",
         "vllm_sail/patch/README.md",
     }
@@ -113,7 +105,6 @@ _DP_EP_FILES = frozenset(
         "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
         "vllm_sail/patch/enhancement/deepep.py",
         "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
-        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
         "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
     }
 )
@@ -239,46 +230,6 @@ def build_matrix(catalog: list, models: str) -> dict:
     return {"include": include}
 
 
-def build_accuracy_matrix(catalog: list, models: str) -> dict:
-    """Return the evaluator matrix for accuracy catalog entries only.
-
-    Two identifiers travel with every entry:
-
-    * ``case_id`` — the catalog ``key``. Several cases may point at the same
-      checkpoint with different serve arguments; this is what the job name,
-      the artifact and the serve log are labelled with.
-    * ``model_key`` — the evaluator's model-config key, which also keys the
-      golden file. Cases sharing a checkpoint share this value and therefore
-      compare against one golden.
-    """
-    include = []
-    for entry in _select(catalog, models, "accuracy"):
-        case_id = entry["key"]
-        model_key = entry.get("model_key")
-        if not model_key:
-            raise ValueError(
-                f"accuracy catalog entry {case_id!r} is missing 'model_key'"
-            )
-        include.append(
-            {
-                "case_id": case_id,
-                "model_key": model_key,
-                # The container wrapper resolves this id against the offline HF
-                # cache to mount the weights; the evaluator keys the rest of
-                # its configuration off model_key instead.
-                "model_id": entry["model_id"],
-                "board": entry["board"],
-                "ppu_count": int(entry["ppu_count"]),
-                # Empty (or absent) means "use the evaluator's built-in argv".
-                "server_cmd": entry.get("server_cmd") or [],
-                # Extra environment for the server process only; merged over
-                # the inherited environment by the evaluator.
-                "server_env": entry.get("server_env") or {},
-            }
-        )
-    return {"include": include}
-
-
 def _resolve_repo_file(
     repo_root: Path, rel_path: Path, *, allow_missing: bool = False
 ) -> Path:
@@ -337,19 +288,14 @@ def _recipe_entries(
         raise ValueError(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
-    eff_max_devices = (
-        max_devices
-        if max_devices is not None
-        else (
-            SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(hardware)
-            if hardware is not None
-            else None
-        )
-    )
     selected_keys = requested if requested else list(by_slug)
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
+        if tier == "fast_sanity" and active_root.resolve() != REPO_ROOT.resolve():
+            # The trusted selector reads policy data from older PR checkouts.
+            # Ignore retired scheduling metadata, not other unknown keys.
+            pol_doc.pop("replaces_legacy_cases", None)
         if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
             _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
@@ -360,35 +306,61 @@ def _recipe_entries(
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
         rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
-        resolved = ppu_recipe.resolve_recipe(
-            rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        rec_doc = ppu_recipe._load_yaml(rec_path)
+        ppu_recipe.validate_serving_recipe_structure(
+            rec_doc, context=str(rec_path), validate_expansions=False
         )
-        incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
-            resolved, hardware=hardware, max_devices=eff_max_devices
+        presets = (
+            pol_doc["tiers"][tier].get("presets", [None])
+            if tier == "light_perf"
+            else [None]
         )
-        if incompat_reason is not None:
-            if requested:
-                raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
-            continue
-        yield (
-            {
-                "key": slug,
-                "policy_path": pol_path.relative_to(active_root).as_posix(),
-                "recipe_path": rec_path.relative_to(active_root).as_posix(),
-                "variant": resolved["variant"],
-                "model_id": resolved["hf_model_id"],
-                "golden_model_key": resolved["golden_model_key"],
-                "ppu_count": int(resolved["ppu_count"]),
-                "config_digest": resolved["config_digest"],
-                **(
-                    {"preset": resolved["preset"]}
-                    if resolved["preset"] is not None
-                    else {}
-                ),
-            },
-            pol_doc.get("replaces_legacy_cases", []),
-            resolved,
-        )
+        for preset in presets:
+            resolved = ppu_recipe._resolve_recipe_from_doc(
+                rec_doc,
+                recipe_label=str(rec_path),
+                policy=pol_doc,
+                policy_label=str(pol_path),
+                tier=tier,
+                preset=preset,
+            )
+            eff_max_devices = (
+                max_devices
+                if max_devices is not None
+                else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
+            )
+            incompat_reason = ppu_recipe.check_single_node_sanity_compatibility(
+                resolved, hardware=hardware, max_devices=eff_max_devices
+            )
+            if incompat_reason is not None:
+                if requested:
+                    raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
+                continue
+            key = slug
+            if (
+                tier == "light_perf"
+                and resolved["preset"] in ppu_recipe.LIGHT_PERF_PRESETS
+            ):
+                key += "-" + resolved["preset"].lower().replace("_", "-")
+            yield (
+                {
+                    "key": key,
+                    "policy_path": pol_path.relative_to(active_root).as_posix(),
+                    "recipe_path": rec_path.relative_to(active_root).as_posix(),
+                    "variant": resolved["variant"],
+                    "hardware": resolved["hardware"],
+                    "model_id": resolved["hf_model_id"],
+                    "golden_model_key": resolved["golden_model_key"],
+                    "ppu_count": int(resolved["ppu_count"]),
+                    "config_digest": resolved["config_digest"],
+                    **(
+                        {"preset": resolved["preset"]}
+                        if resolved["preset"] is not None
+                        else {}
+                    ),
+                },
+                resolved,
+            )
 
 
 def _normalize_repo_path(raw: str) -> str:
@@ -408,6 +380,7 @@ def _is_model_scoped_test_asset(path: str) -> bool:
     return (
         path.startswith(
             (
+                "recipes/models/",
                 "tests/ppu/recipes/",
                 "tests/ppu/policy/models/",
                 "tests/ppu/policy/probes/",
@@ -503,6 +476,105 @@ def is_asset_only_changed_files(changed_files) -> bool:
     return asset_only
 
 
+def select_capture_cases(resolved: dict, case_names: list) -> dict:
+    """Restrict a resolved forward command to an ordered subset of its cases."""
+    import ppu_recipe
+
+    cases = ppu_recipe.light_perf_cases(resolved)
+    selected = set(case_names)
+    if not selected or case_names != [name for name in cases if name in selected]:
+        raise ValueError("Expected a nonempty ordered subset of the preset cases")
+    if len(case_names) == len(cases):
+        return resolved
+    values = {cases[name] for name in selected}
+    argv = resolved["argv"]
+    filtered = [
+        entry
+        for entry in ppu_recipe._parse_flag_entries(argv[3:])
+        if entry[0] != "--case" or entry[1] in values
+    ]
+    digest = hashlib.sha256(
+        json.dumps([resolved["config_digest"], case_names]).encode()
+    ).hexdigest()
+    return {
+        **resolved,
+        "argv": argv[:3] + ppu_recipe._render_entries(filtered),
+        "config_digest": digest,
+    }
+
+
+def _capture_entries(runnable):
+    """Run base shapes first, then isolate long contexts by increasing batch."""
+    import ppu_recipe
+
+    jobs = []
+    for entry, resolved in runnable:
+        if resolved["preset"] not in ppu_recipe.LIGHT_PERF_PRESETS:
+            raise ValueError("Baseline capture requires scenario presets")
+        base = []
+        groups = []
+        for name, case in ppu_recipe.light_perf_cases(resolved).items():
+            if ppu_recipe.light_perf_max_prefix(case) < 128 * 1024:
+                base.append(name)
+            else:
+                # Each long shape gets its own process. Forward writes JSON only
+                # after the final case, so a later OOM would lose earlier samples.
+                batch = max(n for n, *_ in ppu_recipe._light_perf_requests(case))
+                groups.append((batch, [name], f"long-{len(groups) + 1}"))
+        if base:
+            groups.append((0, base, "base"))
+        for priority, names, suffix in groups:
+            job = {
+                **entry,
+                "key": f"{entry['key']}-{suffix}",
+                "capture_cases": ",".join(names),
+                "config_digest": select_capture_cases(resolved, names)["config_digest"],
+            }
+            jobs.append((priority, job))
+    return [job for _, job in sorted(jobs, key=lambda item: item[0])]
+
+
+def _light_perf_jobs(runnable, repo_root, *, capture_baseline):
+    """Keep individual commands in the catalog and group only the CI jobs."""
+    import ppu_recipe
+
+    jobs = []
+    # _recipe_entries emits one policy at a time in its declared preset order.
+    for path, entries in groupby(runnable, key=lambda pair: pair[0]["policy_path"]):
+        policy = ppu_recipe._load_yaml(_resolve_repo_file(repo_root, Path(path)))
+        if not policy["tiers"]["light_perf"].get("group_by_topology", False):
+            if capture_baseline:
+                jobs.extend(_capture_entries(entries))
+            else:
+                jobs.extend(entry for entry, _ in entries)
+            continue
+
+        groups = {}
+        for entry, resolved in entries:
+            topology = entry["preset"].partition("_")[0].lower()
+            key = (topology, entry["variant"], entry["hardware"], entry["ppu_count"])
+            groups.setdefault(key, []).append((entry, resolved))
+
+        for (topology, *_), members in groups.items():
+            job = members[0][0].copy()
+            del job["preset"]
+            cases = {
+                entry["preset"]: list(ppu_recipe.light_perf_cases(resolved))
+                for entry, resolved in members
+            }
+            digests = [entry["config_digest"] for entry, _ in members]
+            job.update(
+                key=f"{Path(path).stem}-{topology}",
+                presets=",".join(cases),
+                preset_cases=json.dumps(cases, separators=(",", ":")),
+                config_digest=hashlib.sha256(json.dumps(digests).encode()).hexdigest(),
+            )
+            jobs.append(job)
+    if len({job["key"] for job in jobs}) != len(jobs):
+        raise ValueError("Duplicate light_perf job key")
+    return jobs
+
+
 def build_recipe_matrix(
     models: str,
     tier: str = "fast_sanity",
@@ -512,6 +584,7 @@ def build_recipe_matrix(
     changed_files=None,
     include_all: bool = False,
     pr_default: bool = False,
+    capture_baseline: bool = False,
     repo_root=None,
 ) -> dict:
     """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
@@ -530,9 +603,21 @@ def build_recipe_matrix(
             repo_root=active_root,
         )
     )
+    if capture_baseline and (
+        tier != "light_perf" or not models.strip() or "," in models
+    ):
+        raise ValueError("Baseline capture requires one light_perf policy")
+    if tier == "light_perf":
+        if len({e["key"] for e, _ in runnable}) != len(runnable):
+            raise ValueError("Duplicate light_perf job key")
+        return {
+            "include": _light_perf_jobs(
+                runnable, active_root, capture_baseline=capture_baseline
+            )
+        }
     prune_for_pr = pr_default or changed_files is not None
     if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
-        return {"include": [entry for entry, _, _ in runnable]}
+        return {"include": [entry for entry, _ in runnable]}
 
     import ppu_recipe
 
@@ -540,7 +625,7 @@ def build_recipe_matrix(
     dp_ep_changed = not _DP_EP_FILES.isdisjoint(substantive)
 
     include = []
-    for entry, _, resolved in runnable:
+    for entry, resolved in runnable:
         pol_path = _resolve_repo_file(active_root, Path(entry["policy_path"]))
         pol_doc = ppu_recipe._load_yaml(pol_path)
         is_pr_default = pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
@@ -569,63 +654,12 @@ def build_recipe_matrix(
     return {"include": include}
 
 
-def _parallelism(flags: list) -> tuple:
-    from ppu_recipe import _parse_flag_entries
-
-    values = {name: value for name, value, _ in _parse_flag_entries(flags)}
-    return (
-        int(values.get("--tensor-parallel-size", "1") or ""),
-        int(values.get("--data-parallel-size", "1") or ""),
-        "--enable-expert-parallel" in values,
-    )
-
-
-def scheduled_legacy_accuracy_cases(selected: list) -> list:
-    """Keep legacy cases not covered by the scheduled default Recipe matrix."""
-    catalog = build_accuracy_matrix(json.loads(CATALOG.read_text()), "")["include"]
-    by_case = {entry["case_id"]: entry for entry in catalog}
-    replacements = {}
-    for recipe, case_ids, resolved in _recipe_entries("", "model_sanity"):
-        slug = recipe["key"]
-        for case_id in case_ids:
-            if case_id in replacements:
-                raise ValueError(
-                    f"legacy accuracy case {case_id!r} is claimed by "
-                    f"{replacements[case_id]!r} and {slug!r}"
-                )
-            if case_id not in by_case:
-                raise ValueError(
-                    f"recipe policy {slug!r} claims unknown legacy accuracy case {case_id!r}"
-                )
-            legacy = by_case[case_id]
-            # The evaluator uses the case's device count as TP when no command is supplied.
-            command = legacy["server_cmd"]
-            legacy_parallelism = (
-                _parallelism(command[3:])
-                if command
-                else (legacy["ppu_count"], 1, False)
-            )
-            if not (
-                resolved["hardware"] == "zhenwu_m890"
-                and legacy["board"] == "ZW-M890P"
-                and legacy["model_id"] == recipe["model_id"]
-                and legacy["model_key"] == recipe["golden_model_key"]
-                and legacy["ppu_count"] == recipe["ppu_count"]
-                and legacy_parallelism == _parallelism(resolved["flags"])
-            ):
-                raise ValueError(
-                    f"recipe policy {slug!r} does not match legacy accuracy case {case_id!r}"
-                )
-            replacements[case_id] = slug
-    return [
-        entry["case_id"] for entry in selected if entry["case_id"] not in replacements
-    ]
-
-
 def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
         pr_default = False
+        capture_baseline = False
+        hardware = "zhenwu_m890"
         changed_files = None
         repo_root = None
         positionals = []
@@ -635,9 +669,23 @@ def main(argv: list) -> int:
             if token == "--include-all":
                 include_all = True
                 idx += 1
+            elif token == "--capture-baseline":
+                capture_baseline = True
+                idx += 1
             elif token == "--pr-default":
                 pr_default = True
                 idx += 1
+            elif token == "--hardware":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--hardware requires a hardware target or 'all'")
+                target = argv[idx + 1]
+                if (
+                    target != "all"
+                    and target not in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
+                ):
+                    raise ValueError(f"unknown hardware target: {target!r}")
+                hardware = None if target == "all" else target
+                idx += 2
             elif token == "--changed-files-file":
                 if idx + 1 >= len(argv):
                     raise ValueError("--changed-files-file requires a file path")
@@ -662,9 +710,11 @@ def main(argv: list) -> int:
         recipe_matrix = build_recipe_matrix(
             models,
             tier=tier,
+            hardware=hardware,
             changed_files=changed_files,
             include_all=include_all,
             pr_default=pr_default,
+            capture_baseline=capture_baseline,
             repo_root=repo_root,
         )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")
@@ -672,9 +722,7 @@ def main(argv: list) -> int:
     models = argv[0] if argv else ""
     catalog = json.loads(CATALOG.read_text())
     matrix = build_matrix(catalog, models)
-    accuracy_matrix = build_accuracy_matrix(catalog, models)
     print(f"matrix={json.dumps(matrix, separators=(',', ':'))}")
-    print(f"accuracy_matrix={json.dumps(accuracy_matrix, separators=(',', ':'))}")
     return 0
 
 

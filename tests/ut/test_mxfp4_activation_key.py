@@ -36,23 +36,29 @@ def test_ppu_w4a16_conversion_no_longer_reads_removed_marlin_activation_env(
         "install._convert_gpt_oss_weight" if gpt_oss else "install._convert_weight",
         {
             "_ppu_backends": lambda kind: ("PPU",) if kind == "w4a16" else (),
-            "oracle": NS(Mxfp4MoeBackend=NS(MARLIN="marlin")),
+            "oracle": NS(
+                Mxfp4MoeBackend=NS(MARLIN="marlin"),
+                backend_to_kernel_cls=lambda backend: ["marlin_experts"],
+            ),
             "_upstream_convert_weight": original,
             "_upstream_convert_gpt_oss": original,
         },
     )
     inputs = tuple(object() for _ in range(7))
-    assert convert("PPU", *inputs) is result
-    assert calls[0][0][:8] == ("marlin", *inputs)
-    assert calls[0][1] == (
-        {}
-        if gpt_oss
-        else dict(
-            activation=None,
-            use_separated_a4w4=False,
-            activation_key=None,
-        )
-    )
+    activation = object()
+    if gpt_oss:
+        assert convert("PPU", *inputs, activation=activation) is result
+        assert calls == [
+            (("marlin", *inputs, None, None, None), dict(activation=activation))
+        ]
+    else:
+        assert convert("PPU", object(), *inputs) is result
+        assert calls == [
+            (
+                ("marlin", "marlin_experts", *inputs),
+                dict(activation_quant_key=None, requested_activation_key=None),
+            )
+        ]
 
 
 @pytest.mark.parametrize("backend", ["ppu", "batched_ppu"])
@@ -181,11 +187,8 @@ def test_real_wna16_converter_redirects_backend_and_keeps_eight_return_slots(
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("separated", [False, True])
 @pytest.mark.parametrize("with_key", [False, True])
-def test_non_ppu_converter_preserves_checkpoint_activation_and_layout(
-    separated, with_key
-):
+def test_non_ppu_converter_preserves_checkpoint_activation_and_layout(with_key):
     calls = []
     expected, activation, key = object(), object(), object() if with_key else None
     inputs = tuple(object() for _ in range(8))
@@ -206,18 +209,15 @@ def test_non_ppu_converter_preserves_checkpoint_activation_and_layout(
         convert(
             "HUMMING",
             *inputs,
-            activation=activation,
-            activation_key=key,
-            use_separated_a4w4=separated,
+            activation_quant_key=activation,
+            requested_activation_key=key,
         )
         is expected
     )
     assert calls == [
         (
             ("HUMMING", *inputs),
-            dict(
-                activation=activation, use_separated_a4w4=separated, activation_key=key
-            ),
+            dict(activation_quant_key=activation, requested_activation_key=key),
         )
     ]
 
@@ -239,7 +239,10 @@ def test_ppu_w4a4_converter_keeps_native_weight_conversion_with_activation_key()
             "_convert_ppu_weights": native,
         },
     )
-    assert convert("PPU", object(), *weights, activation_key=key) is expected
+    assert (
+        convert("PPU", object(), object(), *weights, activation_quant_key=key)
+        is expected
+    )
     assert calls == [weights]
 
 
@@ -252,9 +255,9 @@ def test_humming_converter_retains_checkpoint_key_unless_explicit_override(
     from types import ModuleType
 
     path = upstream_source_root / "vllm/model_executor/layers/fused_moe/oracle/mxfp4.py"
-    backend = NS(
-        CUTLASS_MXFP4_MXFP4="cutlass", DEEPGEMM_MXFP4="deepgemm", HUMMING="humming"
-    )
+    from enum import Enum
+
+    backend = function(path, "Mxfp4MoeBackend", {"Enum": Enum})
     key, schema = object(), object()
     key_calls, conversions, staged, order = [], [], [], []
     weights, transformed = (
@@ -292,28 +295,34 @@ def test_humming_converter_retains_checkpoint_key_unless_explicit_override(
         w13_weight_scale=object(),
         w2_weight_scale=object(),
     )
-    namespace = {
-        "Mxfp4MoeBackend": backend,
-        "kMxfp8Dynamic": object(),
-        "envs": NS(VLLM_HUMMING_INPUT_QUANT_CONFIG=override),
-        "current_platform": NS(is_rocm=lambda: False),
-        "B12X_BACKENDS": (),
-        "user_activation_override": lambda feature, config: (None, False),
-        "get_current_vllm_config": lambda: NS(),
-        "get_current_vllm_config_or_none": lambda: NS(),
-    }
-    for name in (
-        "_user_moe_activation_override",
-        "_user_moe_activation_override_is_set",
-        "_resolve_activation_key",
-        "_humming_input_schema",
-    ):
-        function(path, name, namespace)
+    module.humming_moe_input_schema = function(
+        path.parents[2] / "quantization/utils/humming/schema.py",
+        "humming_moe_input_schema",
+        {
+            "envs": NS(VLLM_HUMMING_INPUT_QUANT_CONFIG=override),
+            "quant_key_to_input_schema": to_schema,
+        },
+    )
+    prepare = function(
+        path.parent.parent / "experts/fused_humming_moe.py",
+        "HummingExpertsBase.prepare_mxfp4_weights",
+        {},
+    )
+    namespace = {"Mxfp4MoeBackend": backend}
+    warnings = []
+    namespace["_warn_on_humming_bf16_fallback"] = lambda *args: warnings.append(args)
     converter = function(path, "convert_weight_to_mxfp4_moe_kernel_format", namespace)
-    result = converter("humming", layer, *weights, activation_key=key)
+    result = converter(
+        backend.HUMMING,
+        NS(prepare_mxfp4_weights=prepare),
+        layer,
+        *weights,
+        activation_quant_key=key,
+    )
     assert result == (*transformed, None, None)
     assert staged == [(layer, weights)] and order == ["stage", "convert"]
     assert key_calls == ([] if override else [key])
+    assert warnings == [(layer, key)]
     assert conversions == [
         (
             layer,
@@ -348,7 +357,16 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
         / "vllm/model_executor/layers/quantization/compressed_tensors/compressed_tensors_moe/compressed_tensors_moe_w4a8_mxfp4.py"
     )
     node = definition(path, "CompressedTensorsW4A8Mxfp4MoEMethod")
-    namespace = {"Mxfp4MoEMethod": Mxfp4MoEMethod}
+    Mxfp4MoEMethod._select_backend = object()
+    Mxfp4MoEMethod.supports_eplb = object()
+
+    class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
+        pass
+
+    namespace = {
+        "Mxfp4MoEMethod": Mxfp4MoEMethod,
+        "PackedMxfp4MoEMethod": PackedMxfp4MoEMethod,
+    }
     module = ast.Module(
         body=[
             ast.ImportFrom(
@@ -360,7 +378,9 @@ def test_w4a8_checkpoint_method_retains_inherited_activation_state(
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     cls = namespace["CompressedTensorsW4A8Mxfp4MoEMethod"]
-    assert cls.__bases__ == (Mxfp4MoEMethod,)
+    assert cls.__bases__ == (PackedMxfp4MoEMethod,)
+    assert cls._select_backend is Mxfp4MoEMethod._select_backend
+    assert cls.supports_eplb is Mxfp4MoEMethod.supports_eplb
     method = cls(key)
     platform = ModuleType("vllm.platforms")
     platform.current_platform = NS(is_ppu=lambda: ppu)

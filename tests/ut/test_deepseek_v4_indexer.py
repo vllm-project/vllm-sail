@@ -28,7 +28,11 @@ def installed(monkeypatch, patch_utils_module):
     def module(name, **attrs):
         if name not in modules:
             result = types.ModuleType(name)
-            result.__path__ = []
+            result.__path__ = (
+                [str(ROOT.joinpath(*name.split(".")))]
+                if name.startswith("vllm_sail")
+                else []
+            )
             modules[name] = result
             monkeypatch.setitem(sys.modules, name, result)
             parent, _, leaf = name.rpartition(".")
@@ -47,10 +51,20 @@ def installed(monkeypatch, patch_utils_module):
     module("vllm.platforms", current_platform=platform)
     attention_cls = type("Attention", (), {})
     module(f"{BASE}.nvidia.flashmla", DeepseekV4FlashMLAAttention=attention_cls)
+
+    # The MoE init patch resolves its target class at import time.
+    class DeepseekV4MoE:
+        def __init__(self, config):
+            from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
+
+            self.expert_dtype = config.model_config.hf_config.expert_dtype
+            self.sail_expert_dtype = resolve_expert_dtype(config)
+
     module(
         f"{BASE}.nvidia.model",
-        DeepseekV4MoE=type("DeepseekV4MoE", (), {}),
+        DeepseekV4MLP=type("DeepseekV4MLP", (), {"forward": lambda self, x: x}),
         _select_dsv4_attn_cls=lambda _: attention_cls,
+        DeepseekV4MoE=DeepseekV4MoE,
     )
     module("vllm_sail.models.deepseek_v4.flashmla", DeepseekV4FlashMLAAttention=object)
     module(
@@ -130,6 +144,185 @@ def installed(monkeypatch, patch_utils_module):
     patched = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(patched)
     return platform, modules, calls, patched
+
+
+@pytest.mark.parametrize(
+    "backend,expert_dtype",
+    [
+        ("auto", "fp4"),
+        ("triton", "fp4"),
+        ("triton", "int8"),
+        ("deep_gemm_mega_moe", "int8"),
+    ],
+)
+def test_moe_init_only_applies_mega_moe_settings_for_selected_backend(
+    installed, monkeypatch, backend, expert_dtype
+):
+    from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
+
+    _, modules, _, _ = installed
+    monkeypatch.setenv("VLLM_SAIL_MEGA_MOE_MMA_TYPE", "int8xint8")
+    hf_config = types.SimpleNamespace(expert_dtype=expert_dtype)
+    config = types.SimpleNamespace(
+        kernel_config=types.SimpleNamespace(moe_backend=backend),
+        model_config=types.SimpleNamespace(
+            hf_config=hf_config, hf_text_config=hf_config
+        ),
+    )
+
+    moe = modules[f"{BASE}.nvidia.model"].DeepseekV4MoE(config)
+
+    assert moe.expert_dtype == (
+        "fp4" if backend == "deep_gemm_mega_moe" else expert_dtype
+    )
+    assert moe.sail_expert_dtype == expert_dtype
+    assert hf_config.expert_dtype == expert_dtype
+    hf_config.expert_dtype = "fp4"
+    assert resolve_expert_dtype(config) == "fp4"
+
+
+def test_moe_constructor_patch_is_defined_once():
+    path = ROOT / "vllm_sail/patch/enhancement/models/deepseek_v4.py"
+    tree = ast.parse(path.read_text())
+    assert (
+        sum(
+            isinstance(node, ast.FunctionDef) and node.name == "_deepseek_v4_moe_init"
+            for node in tree.body
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_moe_admission_restores_both_configs_even_on_failure(installed, raises):
+    _, _, _, patched = installed
+    hf = types.SimpleNamespace(expert_dtype="int8")
+    text = types.SimpleNamespace()
+    config = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(hf_config=hf, hf_text_config=text)
+    )
+
+    def construct():
+        with patched._expert_dtype_override(config, "fp4"):
+            assert hf.expert_dtype == text.expert_dtype == "fp4"
+            if raises:
+                raise RuntimeError("constructor failed")
+
+    if raises:
+        with pytest.raises(RuntimeError, match="constructor failed"):
+            construct()
+    else:
+        construct()
+    assert hf.expert_dtype == "int8"
+    assert not hasattr(text, "expert_dtype")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fused",
+        "shape_fallback",
+        "disabled",
+        "non_ppu",
+        "unshared",
+        "parallel",
+        "alpha",
+        "beta",
+        "native",
+        "key",
+    ],
+)
+def test_shared_expert_fusion_preserves_fallback_and_projection_metadata(
+    installed, monkeypatch, case
+):
+    platform, loaded, _, patched = installed
+    assert (
+        loaded[f"{BASE}.nvidia.model"].DeepseekV4MLP.forward
+        is patched.shared_expert_forward
+    )
+    platform.ppu = case != "non_ppu"
+    loaded["vllm_sail"].envs = types.SimpleNamespace(
+        VLLM_SAIL_FUSE_SHARED_SILU_FP8=case != "disabled"
+    )
+    calls = []
+    gate_up = types.SimpleNamespace(dtype="bf16")
+    quant = types.SimpleNamespace(shape=(32, 2304))
+    scale = object()
+    upper = object()
+
+    class Activation:
+        alpha = 2.0 if case == "alpha" else 1.0
+        beta = 1.0 if case == "beta" else 0.0
+        swiglu_limit = 10.0
+
+        def forward_cuda(self, value):
+            calls.append(("activation", value))
+            return "bf16-activation"
+
+        def __call__(self, value):
+            return self.forward_cuda(value)
+
+    act = Activation()
+    act._forward_method = object() if case == "native" else act.forward_cuda
+
+    class Down:
+        prefix = (
+            "other.down_proj" if case == "unshared" else "ffn.shared_experts.down_proj"
+        )
+        input_is_parallel = case != "parallel"
+        input_scale_ub = upper
+
+        def __call__(self, value):
+            calls.append(("down", value))
+            return "output", None
+
+    def row_quant(x, bound, **kwargs):
+        calls.append(("quant", x, bound, kwargs))
+        return quant, scale
+
+    def module(name, **attrs):
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    module("vllm.model_executor.layers.activation", SiluAndMulWithClamp=Activation)
+    module(
+        "vllm.model_executor.layers.fusion.quant_activation",
+        QuantizedActivation=lambda *args: args,
+        get_input_quant_key=lambda _: None if case == "key" else "token",
+    )
+    module(
+        "vllm.model_executor.layers.quantization.utils.quant_utils",
+        kFp8DynamicTokenSym="token",
+    )
+    module(
+        "vllm_sail._custom_ops",
+        can_row_quant=lambda x, **kw: case != "shape_fallback",
+        row_quant_fp8=row_quant,
+    )
+    model = types.SimpleNamespace(
+        down_proj=Down(),
+        act_fn=act,
+        gate_up_proj=lambda x: (calls.append(("gate", x)) or gate_up, None),
+    )
+    result = patched.shared_expert_forward(model, "input")
+    if case == "fused":
+        assert result == "output"
+        assert calls == [
+            ("gate", "input"),
+            ("quant", gate_up, upper, {"swiglu_limit": 10.0}),
+            ("down", (quant, scale, "bf16", (32, 2304), "token")),
+        ]
+    elif case == "shape_fallback":
+        assert result == "output"
+        assert calls == [
+            ("gate", "input"),
+            ("activation", gate_up),
+            ("down", "bf16-activation"),
+        ]
+    else:
+        assert result == "input"
+        assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -450,7 +643,13 @@ def test_query_wrapper_returns_int8_and_preserves_output_buffers(
             "sparse_attn_indexer_init",
             "model_executor/layers/sparse_attn_indexer",
             "SparseAttnIndexer.__init__",
-        )
+        ),
+        (
+            "models/deepseek_v4",
+            "shared_expert_forward",
+            "models/deepseek_v4/nvidia/model",
+            "DeepseekV4MLP.forward",
+        ),
     ],
 )
 def test_replacements_accept_upstream_keywords(

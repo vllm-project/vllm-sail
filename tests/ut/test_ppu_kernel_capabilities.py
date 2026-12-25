@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import sys
 import types
 from abc import abstractmethod
@@ -129,7 +130,16 @@ def test_optional_gate_consumer_inventory_matches_upstream(
                         assert alias.asname is None, "renamed alias needs rebinding"
                         discovered[alias.name].add(module)
             pending.extend(ast.iter_child_nodes(node))
-    assert discovered == {name: set(consumers) for name, consumers in inventory.items()}
+    expected = {name: set(consumers) for name, consumers in inventory.items()}
+    if patch_file == "import_gates.py":
+        kernels = source / "model_executor/kernels/linear"
+        layouts = {"scaled_mm", "fp8", "int8"}
+        for layout in layouts:
+            if not (kernels / layout / "humming.py").is_file():
+                expected["has_humming"].remove(
+                    f"vllm.model_executor.kernels.linear.{layout}.humming"
+                )
+    assert discovered == expected
 
 
 @pytest.mark.upstream_source
@@ -222,6 +232,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
             calls.append("norm_quant")
             return codes, None, normed
 
+        modules(
+            "vllm.models.qwen3_5.nvidia.ops.fused_allreduce_norm_quant",
+            fused_allreduce_gemma_rms_norm_quant=compute,
+        )
         forward = function(
             source / "models/qwen3_5/nvidia/model.py",
             "Qwen3_5RMSNorm.forward_fused",
@@ -229,7 +243,9 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
                 _norm_quant_key=lambda _: "fp8",
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
-                fused_allreduce_gemma_rms_norm_quant=compute,
+                kFp8Dynamic128Sym="block_fp8",
+                kInt8DynamicTokenSym="dynamic_int8",
+                __package__="vllm.models.qwen3_5.nvidia",
                 tensor_model_parallel_all_reduce=allreduce,
                 gemma_add_rms_norm_quant=norm_quant,
                 QuantizedActivation=ns,
@@ -422,6 +438,8 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
     if not hasattr(config, "enable_cutedsl_warmup"):
         config.enable_cutedsl_warmup = False
     config.enable_flashinfer_autotune = False
+    config.enable_triton_autotune = False
+    provider.startup_timing = ns(phase=contextlib.nullcontext)
 
     def registry_warmup():
         entered()
@@ -477,6 +495,7 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
 @pytest.mark.parametrize(
     "cute_consumer",
     [
+        "vllm.models.deepseek_v32.nvidia.glm53_decode",
         "vllm.models.deepseek_v4.common.ops.cache_utils",
         "vllm.models.glm5next.nvidia.sparse_indexer",
     ],
@@ -756,7 +775,7 @@ def test_warmup_excludes_cutedsl_only_on_ppu(
         registrations[SamplerKernel()] = [((), {})]
 
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=register_top_k_top_p_warmups,
     )
     worker = ns(
@@ -992,7 +1011,7 @@ def _run_ppu_warmup(modules, ppu, arch, registrations):
         VllmCuTeDSLJitKernel=type("VllmCuTeDSLJitKernel", (), {}),
     )
     modules(
-        "vllm.v1.sample.ops.topk_topp_sampler",
+        "vllm.v1.worker.gpu.sample.topk_topp_sampler",
         register_top_k_top_p_warmups=lambda: None,
     )
     worker = ns(
@@ -1059,6 +1078,9 @@ def test_fa_selection_and_fp8_contract(
         "vllm.v1.attention.backends.fa_utils",
         get_flash_attn_version=old,
         flash_attn_supports_kv_cache_dtype=old,
+        get_kv_quant_mode=lambda dtype: dtype,
+        KVQuantMode=types.SimpleNamespace(FP8_PER_TENSOR="fp8_e4m3"),
+        FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
         current_platform=platform,
         envs=types.SimpleNamespace(VLLM_BATCH_INVARIANT=False),
         logger=types.SimpleNamespace(
@@ -1278,9 +1300,10 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     load_patch("vllm_sail/patch/enhancement/deepep.py")
     assert consumer.maybe_make_prepare_finalize is provider.maybe_make_prepare_finalize
     moe = ns(
+        use_deepep_v2_kernels=False,
         moe_parallel_config=ns(
             use_all2all_kernels=False, use_passthrough_all2all=False, dp_size=1
-        )
+        ),
     )
     assert provider.maybe_make_prepare_finalize(moe, None) is None
     assert provider.maybe_make_prepare_finalize(
@@ -1309,7 +1332,8 @@ def test_deepep_factory_uses_bound_globals_and_quantized_protocol(
     assert provider.maybe_make_prepare_finalize(moe, None) == "original"
 
 
-def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
+@pytest.fixture
+def pla_prefill_resolver(modules):
     ns = types.SimpleNamespace
     platform = ns(ppu=True, is_ppu=lambda: platform.ppu)
     modules("vllm.platforms", current_platform=platform)
@@ -1321,6 +1345,13 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     )
     env = modules("vllm_sail.envs", VLLM_SAIL_USE_PLA=False)
     resolver = load_patch("vllm_sail/attention/pla_prefill.py")
+    return resolver, env, platform
+
+
+def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(
+    modules, pla_prefill_resolver
+):
+    resolver, env, platform = pla_prefill_resolver
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
     assert not resolver._resolved
 
@@ -1338,6 +1369,34 @@ def test_pla_prefill_resolution_remains_lazy_and_gate_is_live(modules):
     env.VLLM_SAIL_USE_PLA = True
     platform.ppu = False
     assert resolver.get_sail_cuda_pla_prefill_fwd() is None
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "pla-1.2"])
+def test_pla_prefill_preserves_dense_state_contract(
+    modules, pla_prefill_resolver, legacy
+):
+    resolver, env, _ = pla_prefill_resolver
+    env.VLLM_SAIL_USE_PLA = True
+    state = object()
+
+    def legacy_kernel(*, output_final_state):
+        return state if output_final_state else None
+
+    def kernel(*, output_final_state, is_inference=True):
+        # PLA 1.2 returns an empty tensor for both settings in inference mode.
+        if is_inference:
+            return ()
+        return legacy_kernel(output_final_state=output_final_state)
+
+    modules(
+        "pla.prefill.flashqla",
+        chunk_gated_delta_rule_fwd=legacy_kernel if legacy else kernel,
+    )
+    modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
+    fwd = resolver.get_sail_cuda_pla_prefill_fwd()
+    assert fwd(output_final_state=True) is state
+    assert fwd(output_final_state=False) is None
+    assert resolver.get_sail_cuda_pla_prefill_fwd() is fwd
 
 
 @pytest.mark.parametrize(
@@ -1368,6 +1427,7 @@ def test_fa_sink_combination_respects_ppu_fa3_and_fp8_gates(
         get_flash_attn_version=lambda **kw: version,
         is_quantized_kv_cache=lambda dtype: dtype == "fp8",
         flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+        FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
     load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
     result = Backend.supports_combination(
@@ -1460,6 +1520,9 @@ def test_real_fa_fp8_helper_preserves_q_and_v_dimensions_and_ppu_gate(
             is_device_capability_family=lambda family: arch == family,
         ),
         "get_flash_attn_version": selected,
+        "get_kv_quant_mode": lambda dtype: dtype,
+        "KVQuantMode": types.SimpleNamespace(FP8_PER_TENSOR="fp8_e4m3"),
+        "FA4_SM90_FP8_HEAD_SIZES": (64, 96, 128, 192, 256),
     }
     original = function(
         upstream_source_root / "vllm/v1/attention/backends/fa_utils.py",
@@ -1475,7 +1538,11 @@ def test_real_fa_fp8_helper_preserves_q_and_v_dimensions_and_ppu_gate(
     expected = (
         version == 3 and arch == 89
         if ppu
-        else version == 3 or (head_size in (None, 512) and head_size_v in (None, 512))
+        else version == 3
+        or (
+            head_size in (None, 64, 96, 128, 192, 256, 512)
+            and head_size_v in (None, head_size)
+        )
         if arch == 90
         else version == 4
     )
@@ -1527,7 +1594,13 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
     helper = function(
         "vllm_sail/patch/enhancement/attention/fa_utils.py",
         "flash_attn_supports_kv_cache_dtype",
-        {"current_platform": platform, "get_flash_attn_version": selected},
+        {
+            "current_platform": platform,
+            "get_flash_attn_version": selected,
+            "get_kv_quant_mode": lambda dtype: dtype,
+            "KVQuantMode": types.SimpleNamespace(FP8_PER_TENSOR="fp8"),
+            "FA4_SM90_FP8_HEAD_SIZES": (64, 96, 128, 192, 256),
+        },
     )
 
     class Backend:
@@ -1545,6 +1618,7 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         get_flash_attn_version=selected,
         is_quantized_kv_cache=lambda value: value == "fp8",
         flash_attn_supports_kv_cache_dtype=helper,
+        FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
     load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
     result = Backend.supports_combination(
@@ -1741,6 +1815,8 @@ def lut_b_source_contract(modules, upstream_source_root):
         activation="silu",
         has_hash_routing=False,
         require_decomposed_backend=False,
+        require_partial_expert_execution=False,
+        require_routing_replay_capture=False,
         routing_method="topk",
         router_logits_dtype=None,
         is_lora_enabled=False,
@@ -2283,25 +2359,56 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
     family = function(
         source / "platforms/interface.py", "Platform.is_device_capability_family", {}
     )
-    platform = ns(get_device_capability=lambda **kw: ns(to_int=lambda: capability))
+    platform = ns(
+        get_device_capability=lambda **kw: ns(to_int=lambda: capability),
+        is_ppu=lambda: True,
+    )
     platform.is_device_capability_family = lambda value: family(platform, value)
     platform.is_device_capability = lambda value: capability == value
 
     def forbidden(*args, **kwargs):
         pytest.fail("PPU 80/89 must not call the SM100 compute stub")
 
-    torch_boundary = ns(
-        bfloat16="bf16", ops=ns(_C=ns(qwen4_exp_hc_up_gate_mix=forbidden))
+    path = source / "models/qwen4_exp/nvidia/ops/hc.py"
+    shapes = next(
+        ast.literal_eval(n.value)
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.AnnAssign) and n.target.id == "SM100_DOWN_MIN_M"
     )
-    supported = function(
-        source / "models/qwen4_exp/nvidia/ops/hc.py",
-        "hc_up_gate_mix_supported",
-        {"torch": torch_boundary, "current_platform": platform},
+    namespace = {
+        "torch": ns(
+            bfloat16="bf16",
+            float16="fp16",
+            ops=ns(_C=ns(qwen4_exp_hc_up_gate_mix=forbidden)),
+        ),
+        "current_platform": platform,
+        "SM100_DOWN_MIN_M": shapes,
+    }
+    platform.has_device_capability = lambda arch: capability >= arch
+    tcgen05 = function(path, "hc_up_gate_mix_tcgen05_supported", namespace)
+    triton_supported = function(path, "hc_up_gate_mix_triton_supported", namespace)
+    small_supported = function(path, "hc_up_gate_mix_small_m_supported", namespace)
+    patch_name = "hc_up_gate_mix_small_m_supported"
+    patch_module = "vllm_sail/patch/enhancement/models/qwen4_exp_cutedsl.py"
+    gated_small_supported = function(
+        patch_module,
+        patch_name,
+        {
+            "current_platform": platform,
+            "PATCH_MARKER": "original",
+            "_PROVIDER": "vllm.models.qwen4_exp.nvidia.ops.hc",
+            "_NAME": patch_name,
+        },
     )
-    weight = ns(dtype="bf16", shape=(10240, 320))
-    assert not supported(weight, 4)
+    gated_small_supported.original = {
+        "vllm.models.qwen4_exp.nvidia.ops.hc." + patch_name: small_supported
+    }
+    weight = ns(dtype="bf16", ndim=2, shape=(10240, 320))
+    assert small_supported(weight, 4)
+    assert not gated_small_supported(weight, 4)
+    assert not tcgen05(weight, 4)
     platform.get_device_capability = lambda **kw: ns(to_int=lambda: 100)
-    assert supported(weight, 4)
+    assert tcgen05(weight, 4)
     platform.get_device_capability = lambda **kw: ns(to_int=lambda: capability)
     lowrank, gate, result = object(), object(), object()
     xn = ns(shape=(rows, 10240))
@@ -2322,22 +2429,31 @@ def test_qwen_hc_real_admission_avoids_compute_stub_and_keeps_linear_fallback(
         return result
 
     owner = ns(
-        _use_hc_up_gate_mix=supported(weight, 4),
+        _use_hc_up_gate_mix_small_m=gated_small_supported(weight, 4),
+        _use_hc_up_gate_mix_triton=triton_supported(weight, 4),
+        _use_hc_up_gate_mix_tcgen05=tcgen05(weight, 4),
         input_mix_weight_up=Linear(),
         hc_count=4,
     )
+
+    def triton_up(actual_lowrank, actual_xn, actual_weight):
+        assert actual_lowrank is lowrank and actual_xn is xn and actual_weight is weight
+        calls.append("triton")
+        return result
+
     up = function(
         source / "models/qwen4_exp/nvidia/hyperconnection.py",
         "GatedResidual._up_gate_mix",
         {
-            "MIN_FUSED_UP_M": 512,
+            "current_platform": platform,
             "ReplicatedLinear": Linear,
-            "hc_up_gate_mix": forbidden,
+            "hc_up_gate_mix_tcgen05": forbidden,
+            "hc_up_gate_mix_triton": triton_up,
             "hc_gate_mix": mix,
         },
     )
     assert up(owner, lowrank, xn) is result
-    assert calls == ["linear", "gate_mix"]
+    assert calls == (["triton"] if rows >= 32 else ["linear", "gate_mix"])
 
 
 @pytest.mark.upstream_source
@@ -2463,14 +2579,18 @@ def test_glm_mega_admission_is_consistent_for_preloaded_model_classes(
         MegaMoEActivation=object,
     )
     modules("vllm.models.glm5next.nvidia.mega_moe", Glm5NextMegaMoEExperts=object)
-    cls = type("Glm5NextMoE", (), {"_init_mega_moe_experts": original})
+    cls = type(
+        "Glm5NextMoE",
+        (),
+        {"_init_mega_moe_experts": original, "forward": lambda *args, **kwargs: None},
+    )
     model = modules("vllm.models.glm5next.common.model", Glm5NextMoE=cls)
     captured = model.Glm5NextMoE if preloaded else None
     patch_module = load_patch("vllm_sail/patch/enhancement/models/glm5_next.py")
     captured = captured if preloaded else model.Glm5NextMoE
     owner = captured()
     config = ns(parallel_config=ns(enable_expert_parallel=False))
-    expected = "SAIL MegaMoE only supports MXFP4" if ppu else "requires expert parallel"
+    expected = "requires expert parallel"
     with pytest.raises(NotImplementedError, match=expected):
         owner._init_mega_moe_experts(config, object(), object(), "model.layers.45.mlp")
     assert patch_module._upstream_init_mega_moe_experts is original

@@ -98,6 +98,13 @@ def test_public_registry_registers_once_only_on_ppu(monkeypatch, is_ppu):
             "V41Config", (), {"get_name": staticmethod(lambda: "deepseek_v41_fp8")}
         )
     }
+    modules["vllm_sail.models.inkling2.quant_config"] = {
+        "PPUInkling2MixedConfig": type(
+            "InklingConfig",
+            (),
+            {"get_name": staticmethod(lambda: "inkling2_ppu_mixed")},
+        )
+    }
     for name, attrs in modules.items():
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
@@ -117,6 +124,7 @@ def test_public_registry_registers_once_only_on_ppu(monkeypatch, is_ppu):
             "fp8-to-int8",
             "fp8-to-bf16",
             "bf16-to-int8",
+            "inkling2_ppu_mixed",
             "deepseek_v4_fp8",
             "deepseek_v41_fp8",
         ]
@@ -332,13 +340,15 @@ def test_upstream_model_config_resolution(
         OnlineQuantizationConfig=type("Online", (), {}),
     )
     verified = []
+    model_path = upstream_source_root / "vllm/config/model.py"
     verify = function(
-        upstream_source_root / "vllm/config/model.py",
+        model_path,
         "ModelConfig._verify_quantization",
         {
             "me_quant": registry,
             "cast": cast,
             "get_args": get_args,
+            "_quantizes_weights": function(model_path, "_quantizes_weights", {}),
             "current_platform": SimpleNamespace(verify_quantization=verified.append),
         },
     )

@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM baf1dbedbdfdd45ef1f77740c7a9752b520998c0; compiled tiers a.
+# Upstream vLLM 640494691105186c785f5d8839e9903379a0d2d1; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"
@@ -75,7 +75,7 @@ reason = "not declared in csrc/upstream/manifest.toml"
 [[op]]
 namespace = "_C_cache_ops"
 name = "cp_gather_and_upconvert_nvfp4_kv_cache"
-schema = "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? seq_starts=None) -> ()"
+schema = "cp_gather_and_upconvert_nvfp4_kv_cache(Tensor src_cache, Tensor! dst, Tensor block_table, Tensor workspace_starts, int batch_size, Tensor? seq_starts=None, str kv_cache_dtype=\"nvfp4_ds_mla\", Tensor? scale=None) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -218,6 +218,14 @@ reason = "not declared in csrc/upstream/manifest.toml"
 
 [[op]]
 namespace = "_C"
+name = "ergo_allreduce_norm"
+schema = "ergo_allreduce_norm(Tensor branch, Tensor? shared, Tensor? shared_scale, Tensor post_weight, Tensor branch_coef, Tensor residual_coef, Tensor residual, Tensor next_weight, float eps, Tensor! residual_out, Tensor! next_input, Tensor!? next_q, Tensor!? next_scale, Tensor!? next_scale_swizzled, int buffer_ptrs, Tensor! flags, int multicast_ptr, int local_ptr, int world, int rank, bool one_shot) -> ()"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
+
+[[op]]
+namespace = "_C"
 name = "fp32_router_gemm"
 schema = "fp32_router_gemm(Tensor! output, Tensor mat_a, Tensor mat_b) -> ()"
 kind = "compute"
@@ -283,7 +291,7 @@ reason = "SM100 tensor memory -- no PPU analogue; hand-written mma.sync / ldmatr
 [[op]]
 namespace = "_C"
 name = "fused_muse_spark_qknorm_rope_kv_insert"
-schema = "fused_muse_spark_qknorm_rope_kv_insert(Tensor! qkv, Tensor positions, int num_heads, int num_kv_heads, int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, Tensor? slot_mapping, Tensor!? kv_cache, int block_size, str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, Tensor!? q_fp8_out=None, Tensor? q_scale=None) -> ()"
+schema = "fused_muse_spark_qknorm_rope_kv_insert(Tensor! qkv, Tensor positions, int num_heads, int num_kv_heads, int head_dim, float eps, Tensor? cos_sin_cache, int rotary_dim, Tensor? slot_mapping, Tensor!? kv_cache, int block_size, str kv_cache_dtype, Tensor? k_scale=None, Tensor? v_scale=None, Tensor!? q_fp8_out=None, Tensor? q_scale=None, Tensor? q_weight=None, Tensor? k_weight=None) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -330,14 +338,6 @@ reason = "no PPU implementation"
 
 [[op]]
 namespace = "_C"
-name = "gptq_gemm"
-schema = "gptq_gemm(Tensor a, Tensor b_q_weight, Tensor b_gptq_qzeros, Tensor b_gptq_scales, bool use_exllama, bool use_v2_format, int bit) -> Tensor"
-kind = "compute"
-tier = "b"
-reason = "direct cuBLAS calls (map to acblas, or exclude)"
-
-[[op]]
-namespace = "_C"
 name = "gptq_marlin_repack"
 schema = "gptq_marlin_repack(Tensor b_q_weight, SymInt size_k, SymInt size_n, int num_bits) -> Tensor"
 kind = "compute"
@@ -350,7 +350,7 @@ name = "gptq_shuffle"
 schema = "gptq_shuffle(Tensor! q_weight, int bit) -> ()"
 kind = "compute"
 tier = "b"
-reason = "direct cuBLAS calls (map to acblas, or exclude)"
+reason = "no PPU implementation"
 
 [[op]]
 namespace = "_C"
@@ -379,7 +379,7 @@ reason = "not declared in csrc/upstream/manifest.toml"
 [[op]]
 namespace = "_C_cache_ops"
 name = "hisparse_invalidate_written_slots"
-schema = "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs,                                   Tensor request_state_indices,                                   Tensor req_id_per_token,                                   Tensor written_slots,                                   int num_state_rows,                                   int region_stride) -> ()"
+schema = "hisparse_invalidate_written_slots(Tensor device_global_indices_ptrs,                                   Tensor request_state_indices,                                   Tensor req_id_per_token,                                   Tensor written_slots,                                   int num_state_rows,                                   int hot_buffer_stride) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -387,7 +387,7 @@ reason = "not declared in csrc/upstream/manifest.toml"
 [[op]]
 namespace = "_C_cache_ops"
 name = "hisparse_resolve_residency"
-schema = "hisparse_resolve_residency(Tensor host_cache,                 Tensor! hot_cache,                 Tensor hot_block_table,                 Tensor global_indices,                 Tensor! hot_indices,                 Tensor! device_global_indices,                 Tensor! lru_slots,                 Tensor? request_state_indices,                 int region_stride,                 int max_union_rows,                 Tensor(a!)? stats=None,                 Tensor(b!)? attention_indices=None,                 int attention_block_stride=0,                 Tensor? request_ids=None,                 Tensor? source_block_table=None,                 int source_block_size=0,                 Tensor(c!)? valid_counts=None,                 Tensor(d!)? swap_host_physical_rows=None,                 Tensor(e!)? swap_device_physical_rows=None,                 Tensor(f!)? swap_counts=None,                 Tensor? resident_block_table=None,                 int resident_block_size=0,                 Tensor? num_valid_rows=None) -> ()"
+schema = "hisparse_resolve_residency(Tensor host_cache,                 Tensor! hot_cache,                 Tensor hot_block_table,                 Tensor global_indices,                 Tensor! hot_indices,                 Tensor! device_global_indices,                 Tensor! lru_slots,                 Tensor? request_state_indices,                 int hot_buffer_stride,                 int max_union_rows,                 Tensor(a!)? stats=None,                 Tensor(b!)? attention_indices=None,                 int attention_block_stride=0,                 Tensor? request_ids=None,                 Tensor? host_block_table=None,                 int host_block_size=0,                 Tensor(c!)? valid_counts=None,                 Tensor(d!)? swap_host_physical_rows=None,                 Tensor(e!)? swap_device_physical_rows=None,                 Tensor(f!)? swap_counts=None,                 Tensor? device_block_table=None,                 int device_block_size=0,                 Tensor? num_valid_rows=None) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"
@@ -716,6 +716,14 @@ reason = "not declared in csrc/upstream/manifest.toml"
 namespace = "_C"
 name = "sm100_cutlass_mla_get_workspace_size"
 schema = "sm100_cutlass_mla_get_workspace_size(int max_seq_len, int num_batches,                                     int sm_count, int num_kv_splits) -> int"
+kind = "compute"
+tier = "unclaimed"
+reason = "not declared in csrc/upstream/manifest.toml"
+
+[[op]]
+namespace = "_C"
+name = "top_k_per_row_decode_remap"
+schema = "top_k_per_row_decode_remap(Tensor logits, Tensor seq_lens, Tensor! indices, Tensor positions, int block) -> ()"
 kind = "compute"
 tier = "unclaimed"
 reason = "not declared in csrc/upstream/manifest.toml"

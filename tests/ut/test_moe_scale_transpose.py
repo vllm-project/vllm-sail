@@ -199,6 +199,38 @@ def test_real_per_tensor_config_refills_derived_storage(
         assert second.gemm1_alpha == alpha and second.gemm1_beta == beta
 
 
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("block_shape", [None, [128, 128]])
+def test_fp8_expert_preparation_preserves_channelwise_and_converts_blocks(
+    modules, upstream_source_root, block_shape
+):
+    oracle = upstream_source_root / "vllm/model_executor/layers/fused_moe/oracle/fp8.py"
+    convert = function(oracle, "convert_to_fp8_moe_kernel_format", {})
+    prepare = function(
+        "vllm_sail/model_executor/layers/fused_moe/deep_gemm_utils.py",
+        "prepare_ppu_fp8_weights",
+        {},
+    )
+    weights = tuple(object() for _ in range(4))
+    converted = tuple(object() for _ in range(4))
+    calls = []
+
+    def convert_blocks(*args):
+        calls.append(args)
+        return converted
+
+    modules(
+        "vllm.model_executor.layers.quantization.utils.fp8_utils",
+        prepare_fp8_moe_layer_for_deepgemm=convert_blocks,
+    )
+    layer = NS(weight_block_size=block_shape)
+    result = convert(NS(prepare_fp8_weights=prepare), layer, *weights, None, None)
+    if block_shape is None:
+        assert result == weights and not calls
+    else:
+        assert result is converted and calls == [(*weights, tuple(block_shape))]
+
+
 @pytest.mark.requires_runtime
 @pytest.mark.upstream_source
 @pytest.mark.parametrize(
@@ -259,6 +291,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
     modules(
         "vllm.model_executor.layers.quantization.utils.humming",
         stage_moe_weights_for_humming=stage,
+        humming_moe_input_schema=lambda key: key,
         convert_to_humming_moe_kernel_format=convert,
     )
     oracle = (
@@ -267,27 +300,25 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
     enum_name = "Fp8MoeBackend" if kind == "fp8" else "Mxfp4MoeBackend"
     backend = function(oracle, enum_name, {"Enum": Enum})
     if kind == "fp8":
-        original_namespace = {
-            "torch": torch,
-            "Fp8MoeBackend": backend,
-            "move_parameter": move,
-            "set_kernel_parameter": set_kernel,
-        }
-        function(oracle, "_humming_fp8_weight_schema", original_namespace)
-        original = function(
-            oracle, "convert_to_fp8_moe_kernel_format", original_namespace
+        experts = oracle.parent.parent / "experts/fused_humming_moe.py"
+        namespace = {"torch": torch}
+        function(experts, "_humming_fp8_weight_schema", namespace)
+        prepare = function(experts, "HummingExpertsBase.prepare_fp8_weights", namespace)
+        experts_cls = NS(prepare_fp8_weights=prepare)
+        modules(
+            "vllm.model_executor.utils",
+            move_parameter=move,
+            set_kernel_parameter=set_kernel,
         )
-        adapt = function(
-            "vllm_sail/registry/moe_backends/fp8.py",
-            "convert_to_fp8_moe_kernel_format",
-            {
-                "_upstream_convert": original,
-                "Fp8MoeBackend": NS(
-                    PPU_DEEPGEMM=object(), BATCHED_PPU_DEEPGEMM=object()
-                ),
-            },
-        )
+        adapt = function(oracle, "convert_to_fp8_moe_kernel_format", {})
     else:
+        experts_cls = NS(
+            prepare_mxfp4_weights=function(
+                oracle.parent.parent / "experts/fused_humming_moe.py",
+                "HummingExpertsBase.prepare_mxfp4_weights",
+                {},
+            )
+        )
         original = function(
             oracle,
             "convert_weight_to_mxfp4_moe_kernel_format",
@@ -295,7 +326,7 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
                 "current_platform": NS(is_rocm=lambda: False),
                 "B12X_BACKENDS": (),
                 "Mxfp4MoeBackend": backend,
-                "_humming_input_schema": lambda key: key,
+                "_warn_on_humming_bf16_fallback": lambda layer, key: None,
             },
         )
         adapt = function(
@@ -308,10 +339,14 @@ def test_humming_delegation_stages_canonical_parameters_and_preserves_loader_ali
         canonical[:] = [torch.full(shape, float(multiplier)) for shape in shapes]
         if kind == "fp8":
             inputs = canonical[4:] if with_inputs else [None, None]
-            result = adapt(backend.HUMMING, layer, *canonical[:4], *inputs)
+            result = adapt(experts_cls, layer, *canonical[:4], *inputs)
         else:
             result = adapt(
-                backend.HUMMING, layer, *canonical[:4], activation_key=activation
+                backend.HUMMING,
+                experts_cls,
+                layer,
+                *canonical[:4],
+                activation_quant_key=activation,
             )
             assert result[4:] == (None, None)
         for name in names:

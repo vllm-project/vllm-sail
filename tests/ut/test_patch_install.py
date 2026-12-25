@@ -10,11 +10,22 @@ the patches took effect. This module is that assertion for us.
 
 from __future__ import annotations
 
+import importlib
 import sys
 
 import pytest
 
 import vllm_sail.patch as patch_pkg
+
+_INTEGER_KV_PATCH_TARGETS = (
+    ("vllm.models.deepseek_v41.attention", "DeepseekV4SWACache.bind_kv_cache"),
+    (
+        "vllm.models.deepseek_v41.attention",
+        "DeepseekV4Attention._fused_qnorm_rope_kv_insert",
+    ),
+    ("vllm.models.deepseek_v41.attention", "DeepseekV4Attention.forward_kv"),
+    ("vllm.models.deepseek_v41.nvidia.dspark", "_insert_context_kv"),
+)
 
 
 def test_importing_the_package_has_no_side_effects() -> None:
@@ -132,6 +143,67 @@ def test_patches_actually_land(installed_patches) -> None:
     assert getattr(import_utils.has_cutedsl, PATCH_MARKER, None) is not None
     assert getattr(import_utils.has_humming, PATCH_MARKER, None) is not None
     assert getattr(CustomOp.dispatch_forward, PATCH_MARKER, None) is not None
+
+
+@pytest.mark.requires_runtime
+@pytest.mark.parametrize("module_name,attribute_path", _INTEGER_KV_PATCH_TARGETS)
+def test_integer_kv_patches_actually_land(
+    installed_patches, module_name, attribute_path
+) -> None:
+    """Verify live replacements capture the upstream implementations."""
+    from vllm_sail.patch.utils import PATCH_MARKER
+
+    target = f"{module_name}.{attribute_path}"
+    records = [record for record in installed_patches if record.target == target]
+    assert len(records) == 1, target
+    record = records[0]
+    assert record.original_source is not None, target
+
+    replacement = importlib.import_module(module_name)
+    for attribute in attribute_path.split("."):
+        replacement = getattr(replacement, attribute)
+    originals = getattr(replacement, PATCH_MARKER, {})
+    assert target in originals, target
+    assert originals[target] is not None, target
+
+
+@pytest.mark.requires_runtime
+def test_sparse_topk_topp_histogram_patch(installed_patches) -> None:
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
+
+    from vllm_sail.patch.performance import topk_topp_sparse_histogram
+    from vllm_sail.patch.utils import original_of
+
+    target = "vllm.v1.worker.gpu.sample.topk_topp_triton._histogram"
+    records = [record for record in installed_patches if record.target == target]
+    config = (topk_topp_triton.BINS, topk_topp_triton.ROUNDS, topk_topp_triton.WARPS)
+    on_m890 = (
+        current_platform.is_ppu() and current_platform.get_device_capability() == (8, 9)
+    )
+    if not on_m890 or config != (8192, 4, 16):
+        assert not records
+        assert topk_topp_triton._histogram is not topk_topp_sparse_histogram._histogram
+        return
+
+    assert len(records) == 1
+    replacement = topk_topp_triton._histogram
+    assert replacement is topk_topp_sparse_histogram._histogram
+    assert original_of(replacement, target) is not replacement
+    with pytest.raises(RuntimeError, match="already patched"):
+        topk_topp_sparse_histogram.install()
+
+
+@pytest.mark.requires_runtime
+def test_mega_gate_uses_upstream_wrapper(installed_patches) -> None:
+    """MegaGate routing must use the upstream wrapper without a SAIL override."""
+    from vllm.utils import deep_gemm
+
+    assert deep_gemm.bf16_mega_gate.__module__ == "vllm.utils.deep_gemm"
+    assert not any(
+        record.target == "vllm.utils.deep_gemm.bf16_mega_gate"
+        for record in installed_patches
+    )
 
 
 @pytest.mark.requires_runtime

@@ -104,8 +104,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
       "int num_heads_k, int num_heads_v, int head_dim, float eps, "
-      "Tensor q_weight, Tensor k_weight, Tensor cos_sin_cache, "
-      "bool is_neox, Tensor position_ids, "
+      "Tensor q_weight, Tensor k_weight, Tensor? cos_sin_cache, "
+      "bool is_neox, Tensor? position_ids, "
       "int forced_token_heads_per_warp=-1) -> ()");
 
   // q_head_padded is the padded Q head count of the returned tensor, or 0 to
@@ -232,13 +232,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK
 #endif
 
 #ifdef VLLM_ENABLE_BEAM_KERNELS
+#endif
+
+#ifdef VLLM_ENABLE_ERGO_KERNELS
 #endif
 
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
@@ -265,6 +268,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "top_k_per_row_decode(Tensor logits, int next_n, "
       "Tensor seq_lens, Tensor! indices, "
       "int numRows, int stride0, int stride1, int topK) -> ()");
+
+#ifdef USE_ROCM
+#endif
 
   ops.def(
       "persistent_topk(Tensor logits, Tensor lengths, Tensor! output, "
@@ -468,6 +474,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
 
 #ifdef VLLM_ENABLE_BEAM_KERNELS
 #endif
+#ifdef VLLM_ENABLE_ERGO_KERNELS
+#endif
 #ifdef VLLM_ENABLE_INKLING2_KERNELS
 #endif
 
@@ -479,6 +487,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
            TORCH_BOX(&apply_repetition_penalties_));
   ops.impl("top_k_per_row_prefill", TORCH_BOX(&top_k_per_row_prefill));
   ops.impl("top_k_per_row_decode", TORCH_BOX(&top_k_per_row_decode));
+#ifdef USE_ROCM
+#endif
   ops.impl("persistent_topk", TORCH_BOX(&persistent_topk));
 #ifdef VLLM_ENABLE_COOPERATIVE_TOPK
 #endif
@@ -594,10 +604,6 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_cache_ops, ops) {
       "                             Tensor? kv_scales=None,"
       "                             str kv_cache_dtype='auto') -> ()");
 
-#ifndef USE_ROCM
-
-#endif  // !USE_ROCM
-
   // Rotate Q and K, then write to kv cache for MLA
   ops.def(
       "concat_and_cache_mla_rope_fused("
@@ -672,9 +678,6 @@ STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CUDA, ops) {
   ops.impl("concat_and_cache_mla", TORCH_BOX(&concat_and_cache_mla));
   ops.impl("concat_and_cache_mla_grouped",
            TORCH_BOX(&concat_and_cache_mla_grouped));
-
-#ifndef USE_ROCM
-#endif  // !USE_ROCM
   ops.impl("concat_and_cache_mla_rope_fused",
            TORCH_BOX(&concat_and_cache_mla_rope_fused));
   ops.impl("convert_fp8", TORCH_BOX(&convert_fp8));

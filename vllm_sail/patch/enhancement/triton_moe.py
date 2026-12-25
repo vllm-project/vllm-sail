@@ -151,10 +151,26 @@ def invoke_fused_moe_triton_kernel(
     # `tl.aiu_load` below is a PPU Triton-fork builtin, so the block-ptr path it
     # gates must never be compiled on NVIDIA. has_device_capability() is a >=
     # test and would match sm_90+, so is_ppu() is required on top of it.
+    # PPU 1.7 is excluded as well: the V900 SDK compiler (2.3.0-483ca6) cannot
+    # select the AIU load it lowers to ("Cannot select ...
+    # VMEM_AIU_LD_TSM_KP_PREF") and aborts, so 1.7 takes the plain block-ptr
+    # tl.load, which produces bit-identical results.
+    # The probe lives in a torch-backed module, and the CPU test contract
+    # requires this path to run without torch: an environment where the probe
+    # cannot load cannot host a V900 device, so fail closed to "not 1.7"
+    # (same import-time discipline as the other PPU probes).
+    try:
+        from vllm_sail.utils.deep_gemm import is_ppu_17
+
+        _aiu_load_ok = not is_ppu_17()
+    except ImportError:
+        _aiu_load_ok = True
+
     even_Ks = (
         B.size(2) % BLOCK_SIZE_K == 0
         and current_platform.is_ppu()
         and current_platform.has_device_capability((8, 9))
+        and _aiu_load_ok
     )
 
     # PPU MODIFICATION: end
@@ -198,7 +214,9 @@ def invoke_fused_moe_triton_kernel(
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         per_channel_quant=per_channel_quant,
-        per_out_ch_quant=per_channel_quant if per_out_ch_quant is None else per_out_ch_quant,
+        per_out_ch_quant=per_channel_quant
+        if per_out_ch_quant is None
+        else per_out_ch_quant,
         naive_block_assignment=(sorted_token_ids is None),
         HAS_BIAS=HAS_BIAS,
         BLOCK_SIZE_K=BLOCK_SIZE_K,
@@ -1023,7 +1041,7 @@ def apply(
     workspace2: torch.Tensor,
     expert_tokens_meta: mk.ExpertTokensMetadata | None,
     apply_router_weight_on_input: bool,
-):
+) -> UnfinalizedMoEOutput | None:
     # Check constraints.
     if self.quant_config.use_int4_w4a16:
         assert hidden_states.size(-1) // 2 == w1.size(2), "Hidden size mismatch"
@@ -1109,9 +1127,10 @@ def apply(
     intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
 
     hooked = self._uses_post_gemm2_hook(num_tokens)
-    if hooked and (apply_router_weight_on_input or self._lora_context is not None):
+    defer = (hooked or self.defer_finalize) and num_tokens > 0
+    if defer and (apply_router_weight_on_input or self._lora_context is not None):
         raise NotImplementedError(
-            "post_gemm2_hook needs unweighted GEMM2 rows; it supports neither "
+            "Deferred finalize needs unweighted GEMM2 rows; it supports neither "
             "router weights on the input nor LoRA."
         )
 
@@ -1119,18 +1138,17 @@ def apply(
     # time instead of launching `off_experts == -1` GEMM blocks that only
     # write zeros; the pad-aware `moe_sum` below skips the same slots.
     # Their rows in the workspace caches are then never written, so every
-    # consumer of those caches must be row-local: a dynamic per-tensor
-    # scale for the second GEMM's activation would take its amax over the
-    # untouched rows, and LoRA aligns the full `topk_ids` itself.
+    # consumer of those caches must be row-local: LoRA aligns with the same
+    # `expert_map`, and a dynamic per-tensor scale is masked to the
+    # routed rows below. Keeping every slot in the alignment is what makes
+    # the `off_experts == -1` blocks zero-fill the cache rows they own.
     a2_scale_is_global = (
         self.quant_dtype is not None
         and a2_scale is None
         and self.block_shape is None
         and (not self.per_act_token_quant or self.quantization_emulation)
     )
-    skip_invalid = (
-        expert_map is not None and self._lora_context is None and not a2_scale_is_global
-    )
+    skip_invalid = expert_map is not None and not a2_scale_is_global
 
     # Include fused shared-expert rows while preserving EP remapping.
     num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
@@ -1165,6 +1183,7 @@ def apply(
     num_tokens_post_padded_lora = None
     token_lora_mapping = None
     lora_context = self._lora_context
+    aux_stream = lora_context and lora_context.aux_stream_for(num_tokens)
     if lora_unquantized_hidden_states is not None:
         lora_x = lora_unquantized_hidden_states
     elif (
@@ -1223,7 +1242,7 @@ def apply(
             # PPU MODIFICATION: end
         )
 
-    if lora_context is not None and lora_context.aux_stream is not None:
+    if lora_context is not None and aux_stream is not None:
         # add_inputs=False: kernel overwrites lora_delta_w13. zeros (not
         # empty) so untouched rows -- e.g. blocks where every program
         # early-exits because lora_id<0 -- stay at zero and the trailing
@@ -1251,7 +1270,7 @@ def apply(
             _lora_w13_fn,
             lora_context.events[0],
             lora_context.events[1],
-            lora_context.aux_stream,
+            aux_stream,
         )
         (
             sorted_token_ids_lora,
@@ -1367,7 +1386,7 @@ def apply(
             sorted_token_ids,
             expert_ids,
             num_tokens_post_padded,
-            not hooked
+            not defer
             and self._apply_router_weight_in_gemm2(apply_router_weight_on_input),
             1,
             # PPU MODIFICATION: begin
@@ -1387,7 +1406,7 @@ def apply(
             # PPU MODIFICATION: end
         )
 
-    if lora_context is not None and lora_context.aux_stream is not None:
+    if lora_context is not None and aux_stream is not None:
         lora_delta_w2 = torch.zeros_like(intermediate_cache3)
 
         def _lora_w2_fn():
@@ -1413,7 +1432,7 @@ def apply(
             _lora_w2_fn,
             lora_context.events[2],
             lora_context.events[3],
-            lora_context.aux_stream,
+            aux_stream,
         )
         intermediate_cache3.add_(lora_delta_w2)
     else:
@@ -1434,17 +1453,18 @@ def apply(
                 top_k_num=top_k_num,
             )
 
-    if hooked:
-        self._run_post_gemm2_hook(
-            route_major_moe_output(
-                intermediate_cache3, topk_weights, topk_ids, expert_map
-            ),
-            output,
+    if defer:
+        routed = route_major_moe_output(
+            intermediate_cache3, topk_weights, topk_ids, expert_map
         )
+        if not hooked:
+            return routed
+        self._run_post_gemm2_hook(routed, output)
     else:
         self._finalize_expert_output(
             intermediate_cache3, output, topk_ids, expert_map
         )
+    return None
 
 
 _install(_experts, "apply", apply, target_name="TritonExperts.apply")

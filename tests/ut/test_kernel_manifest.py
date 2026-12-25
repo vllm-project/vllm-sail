@@ -410,8 +410,12 @@ def test_topk_real_header_overlay_preserves_launch_arguments_and_kernel_body(
     unit.parent.mkdir()
     unit.write_text(translated)
     replacements = shipped.replace_text[_TOPK_HEADER]
-    assert len(replacements) == 9
-    assert all(translated.count(before) == 1 for before in replacements)
+    # PPU MODIFICATION: the rules for this header are order-dependent (the
+    # PDL gate rules anchor on text that earlier rules insert), so neither a
+    # fixed rule count nor "every anchor already present in the translated
+    # text" holds. Exercise the production helper, which verifies exactly one
+    # match before each edit, and validate the manifest-order replay through
+    # the reverse-restore round trip below.
     porting._replace_text([unit], tmp_path, {_TOPK_HEADER: replacements})
     adapted = unit.read_text()
     restored = adapted
@@ -423,7 +427,10 @@ def test_topk_real_header_overlay_preserves_launch_arguments_and_kernel_body(
         r"(?m)^[ \t]*#if([^\n]*)\n[ \t]*hggc(?:GridDependencySynchronize|TriggerProgrammaticLaunchCompletion)\(\);",
         adapted,
     )
-    assert len(guards) == 5 and all("!defined(__HGGCCC__)" in guard for guard in guards)
+    assert len(guards) == 5 and all(
+        "!defined(__HGGCCC__)" in guard and "VLLM_SAIL_PDL_AVAILABLE" in guard
+        for guard in guards
+    )
     ordinary = re.findall(r"kernel<<<(.*?)>>>\((.*?)\);", adapted, re.S)
     extended = re.findall(
         r"hggcLaunchKernelEx\(&config, kernel,(.*?)\);", adapted, re.S
@@ -592,7 +599,6 @@ def test_sm100_hc_exclusion_and_marlin_schemas_follow_real_bindings(
         "rms_norm_per_block_quant",
         "silu_and_mul_per_block_quant",
         "fused_qk_norm_rope",
-        "fused_deepseek_v4_kv_rope_insert",
     ],
 )
 def test_model_kernel_dependencies_are_compiled_and_bound(shipped, op):

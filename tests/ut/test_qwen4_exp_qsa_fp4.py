@@ -102,6 +102,7 @@ def test_mxfp4_row_geometry(mxfp4):
     assert mxfp4.MXFP4_ROW_BYTES == 68
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape, match",
     [
@@ -110,7 +111,6 @@ def test_mxfp4_row_geometry(mxfp4):
         ((1, 100, 1, 68), "multiple of 64"),
     ],
 )
-@pytest.mark.requires_runtime
 def test_check_qsa_fp4_cache_layout_rejects_a_layout_it_cannot_address(
     mxfp4, shape, match
 ):
@@ -121,8 +121,8 @@ def test_check_qsa_fp4_cache_layout_rejects_a_layout_it_cannot_address(
         mxfp4.check_qsa_fp4_cache_layout(cache)
 
 
-@pytest.mark.parametrize("block_rows", [64, 448])
 @pytest.mark.requires_runtime
+@pytest.mark.parametrize("block_rows", [64, 448])
 def test_check_qsa_fp4_cache_layout_returns_the_block_as_the_page(mxfp4, block_rows):
     """One framework block is one page, so the page row count is the block's own.
 
@@ -135,12 +135,12 @@ def test_check_qsa_fp4_cache_layout_returns_the_block_as_the_page(mxfp4, block_r
     assert mxfp4.check_qsa_fp4_cache_layout(cache) == block_rows
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize("block_rows", [64, 256])
 @pytest.mark.parametrize("bound_view", [False, True], ids=["allocated", "bound"])
 @pytest.mark.parametrize(
     "pitch_pad, offset", [(0, 0), (4096, 128)], ids=["tight", "padded"]
 )
-@pytest.mark.requires_runtime
 def test_gather_qsa_fp4_keys_reads_the_planar_block(
     mxfp4, block_rows, bound_view, pitch_pad, offset
 ):
@@ -215,11 +215,11 @@ def test_gather_qsa_fp4_keys_reads_the_planar_block(
         assert torch.equal(k_values[slot].view(torch.uint8), want)
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape",
     [(2, 64, 2, 68), (2, 64, 1, 128)],
 )
-@pytest.mark.requires_runtime
 def test_gather_qsa_fp4_keys_rejects_a_shape_it_cannot_address(mxfp4, shape):
     import torch
 
@@ -277,8 +277,8 @@ def test_fp4_avg_logits_call_shape(monkeypatch):
 
     ``clean_logits`` is not a parameter of the FP4 average entry points, so it
     must not be forwarded; ``max_seqlen_k`` is mandatory and must be the caller's
-    real bound; and the logits must not come back bf16, which is the FP4 entry
-    points' own default.
+    real bound; and an omitted ``logits_dtype`` must not be forwarded either, so
+    the FP4 entry points' own bf16 default applies.
     """
     torch = pytest.importorskip("torch")
     pytest.importorskip("vllm", reason="requires vLLM")
@@ -299,12 +299,16 @@ def test_fp4_avg_logits_call_shape(monkeypatch):
     assert args == (q, kv, ks, ke)
     assert "clean_logits" not in kwargs
     assert kwargs["max_seqlen_k"] == 96
-    assert kwargs["logits_dtype"] is torch.float32
+    assert "logits_dtype" not in kwargs
     assert "q_scale" not in kwargs
 
     calls.clear()
     deep_gemm.fp4_mqa_avg_logits(q, kv, ks, ke, 96, q_scale="scale")
     assert calls[0][1]["q_scale"] == "scale"
+
+    calls.clear()
+    deep_gemm.fp4_mqa_avg_logits(q, kv, ks, ke, 96, logits_dtype=torch.float32)
+    assert calls[0][1]["logits_dtype"] is torch.float32
 
 
 @pytest.mark.requires_runtime
@@ -414,6 +418,7 @@ def _gate(patch_module, ppu_15: bool):
     return mock.patch.object(patch_module, "is_ppu_15", return_value=ppu_15)
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "wrapper, upstream, fp4",
     [
@@ -435,7 +440,6 @@ def _gate(patch_module, ppu_15: bool):
         ),
     ],
 )
-@pytest.mark.requires_runtime
 def test_scoring_wrappers_delegate_on_the_chip_generation(
     qsa_fp4_patch, wrapper, upstream, fp4, monkeypatch
 ):
@@ -589,10 +593,15 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
                 hf_text_config=SimpleNamespace(indexer_compress_ratio=4)
             )
         )
-        with mock.patch.object(
-            qsa_fp4_patch, "get_current_vllm_config", lambda: config
+        with (
+            mock.patch.object(
+                qsa_fp4_patch, "get_current_vllm_config_or_none", lambda: config
+            ),
+            mock.patch.object(
+                qsa_fp4_patch, "_upstream_block_sizes", return_value=[MultipleOf(512)]
+            ),
         ):
-            assert block_sizes(None) == [MultipleOf(64 * 4)]
+            assert block_sizes(None) == [MultipleOf(512)]
     with _gate(qsa_fp4_patch, False):
         assert block_sizes(compressed) == [MultipleOf(1)]
 

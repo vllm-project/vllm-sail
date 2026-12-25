@@ -10,6 +10,7 @@ pytestmark = pytest.mark.requires_runtime
 
 def test_moe_warmup_reads_converted_scales(monkeypatch):
     torch = pytest.importorskip("torch")
+    pytest.importorskip("vllm")
     import vllm.utils.import_utils as vllm_import_utils
 
     # The optional Humming package in the PPU test image predates vLLM's
