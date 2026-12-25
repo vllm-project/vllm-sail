@@ -129,7 +129,8 @@ def mega_mhc(*args: Any, **kwargs: Any) -> None:
             scope="global",
         )
         # PPU MODIFICATION: begin
-        if hasattr(kwargs.get("fn"), "_sail_attention"):
+        fn = kwargs.get("fn")
+        if hasattr(fn, "_sail_attention") or hasattr(fn, "_sail_expert"):
             from vllm_sail.models.deepseek_v41.mhc_outputs import emit
 
             emit(kwargs)
