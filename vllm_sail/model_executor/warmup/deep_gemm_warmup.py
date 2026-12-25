@@ -76,22 +76,34 @@ def _get_local_rank_and_size() -> tuple[int, int]:
     try:
         world = get_world_group()
         local_rank = world.local_rank
+        world_size = world.world_size
         # NOTE: assume even node layout
         node_count = get_node_count()
-        if node_count > 0 and world.world_size % node_count == 0:
-            _LOCAL_RANK_INFO = (local_rank, world.world_size // node_count)
+        if (
+            isinstance(local_rank, int)
+            and isinstance(world_size, int)
+            and isinstance(node_count, int)
+            and node_count > 0
+            and world_size > 0
+            and world_size % node_count == 0
+        ):
+            local_world_size = world_size // node_count
+            if 0 <= local_rank < local_world_size:
+                _LOCAL_RANK_INFO = (local_rank, local_world_size)
+                return _LOCAL_RANK_INFO
     except Exception:
-        _LOCAL_RANK_INFO = (0, 1)
-    return _LOCAL_RANK_INFO
+        pass
+    # Retry discovery on later calls if the distributed state is not ready.
+    return (0, 1)
 
 
 def _shard_m_values_chunked(m_values: list[int]) -> list[int]:
     rank, world_size = _get_local_rank_and_size()
-    if world_size <= 1 or not m_values:
+    if world_size <= 1 or not m_values or not (0 <= rank < world_size):
         return m_values
-    chunk = int(len(m_values) // world_size)
-    start = rank * chunk
-    end = min(len(m_values), start + chunk)
+    base, rem = divmod(len(m_values), world_size)
+    start = rank * base + min(rank, rem)
+    end = start + base + (1 if rank < rem else 0)
     return m_values[start:end]
 
 
