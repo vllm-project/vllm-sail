@@ -71,3 +71,35 @@ def test_exact_verification_rows(rows):
     ):
         assert not verify_rows(NS(**(vars(swa) | change)), rows)
     assert not verify_rows(swa, rows + 1)
+
+
+@pytest.mark.parametrize("rows", [128, 256, 512, 1024, 2048])
+def test_short_prefill_tail_only(rows):
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=rows // 128,
+        num_prefill_tokens=rows,
+        num_decodes=0,
+        num_decode_tokens=0,
+    )
+    assert shared_schedule("tail", rows, swa) == ("full" if rows <= 512 else None)
+    swa.num_decodes = 1
+    assert shared_schedule("tail", rows, swa) is None
+
+
+@pytest.mark.parametrize("requests", [8, 16, 32, 64, 128, 256])
+def test_three_row_draft_only(requests):
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    swa = NS(
+        num_prefills=0,
+        num_prefill_tokens=0,
+        num_decodes=requests,
+        num_decode_tokens=3 * requests,
+    )
+    assert shared_schedule("draft", 3 * requests, swa) == (
+        "full" if requests in (32, 64) else None
+    )
+    swa.num_prefills = 1
+    assert shared_schedule("draft", 3 * requests, swa) is None

@@ -77,3 +77,45 @@ def verification_batch(layer, rows):
     return isinstance(metadata, dict) and verify_rows(
         metadata.get(layer.swa_cache_layer.prefix), rows
     )
+
+
+def overlap_role(config, prefix):
+    role = flash_role(config)
+    if role is None or not prefix:
+        return None
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    layer = extract_layer_index(prefix)
+    if role == "prefill" and 20 <= layer < 40:
+        return "tail"
+    if role == "verify" and 40 <= layer < 43:
+        return "draft"
+    if role == "verify" and layer < 40:
+        return "target"
+    return None
+
+
+def shared_schedule(role, rows, swa):
+    """A bounded replay tail has 128 live rows for each active request."""
+    if not role or swa is None or getattr(swa, "pcp_partitioned", False):
+        return None
+    if role == "tail":
+        if (
+            rows in (128, 256, 512)
+            and swa.num_prefills * 128 == rows
+            and swa.num_prefill_tokens == rows
+            and not swa.num_decode_tokens
+            and not swa.num_decodes
+        ):
+            return "full"
+    if (
+        role == "draft"
+        and rows in (96, 192)
+        and not swa.num_prefills
+        and not swa.num_prefill_tokens
+    ):
+        if swa.num_decodes * 3 == rows and swa.num_decode_tokens == rows:
+            return "full"
+    if role == "target" and rows == 1024 and verify_rows(swa, rows):
+        return "up"
+    return None

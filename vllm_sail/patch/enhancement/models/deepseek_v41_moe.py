@@ -82,13 +82,43 @@ def _init(self, vllm_config, *args, **kwargs):
     prefix = args[0] if args else kwargs.get("prefix", "")
     verify = _target_verify(vllm_config, prefix)
     self._sail_decode_width = 4 if verify else 1
-    self._sail_shared_stream = _overlap_stream(self, vllm_config, verify)
+    from vllm_sail.models.deepseek_v41.flash_dispatch import overlap_role
+
+    self._sail_role = overlap_role(vllm_config, prefix)
+    draft = (
+        self._sail_role == "draft"
+        and envs.VLLM_SAIL_DSPARK_SHARED_OVERLAP
+        and not self.use_mega_gate
+    )
+    self._sail_shared_stream = _overlap_stream(self, vllm_config, verify or draft)
     # PPU MODIFICATION: end
     if self._sail_shared_stream is not None:
         self._sail_shared_limit = envs.VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_MAX_TOKENS
 
 
 # PPU MODIFICATION: begin
+def _schedule(layer, rows):
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+    from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+    from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
+
+    role = getattr(layer, "_sail_role", None)
+    if not role or layer.use_mega_gate or not is_forward_context_available():
+        return None
+    ctx = get_forward_context()
+    if not isinstance(ctx.attn_metadata, dict):
+        return None
+    if role == "tail":
+        replay = getattr(layer, "_sail_replay", None)
+        batch = getattr(replay, "replay_batch", None)
+        if batch is None or batch.forward_context.attn_metadata is not ctx.attn_metadata:
+            return None
+    for item in ctx.attn_metadata.values():
+        if isinstance(item, DeepseekSparseSWAMetadata):
+            return shared_schedule(role, rows, item)
+    return None
+
+
 def _decode_only(width):
     # PPU MODIFICATION: end
     from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -120,21 +150,28 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     original = getattr(_forward, PATCH_MARKER)[f"{_MODULE}.DeepseekV4MoE.forward"]
     stream = self._sail_shared_stream
     # PPU MODIFICATION: begin
+    schedule = _schedule(self, hidden_states.shape[0]) if stream is not None else None
+    if schedule == "up":
+        schedule = None
+    # PPU MODIFICATION: end
+    # PPU MODIFICATION: begin
     # GateLinear computes its own logits during fixed-width DSpark verification.
     # Keep the original fallback for other batches or missing MegaGate inputs.
     # PPU MODIFICATION: end
     if (
         stream is None
-        or not 16 < hidden_states.shape[0] <= self._sail_shared_limit
+        or (schedule is None and not 16 < hidden_states.shape[0] <= self._sail_shared_limit)
+        or (self._sail_role == "draft" and schedule is None)
         # PPU MODIFICATION: begin
         or (
-            mega_gate_metadata is None
+            schedule is None
+            and mega_gate_metadata is None
             and (self.use_mega_gate or self._sail_decode_width != 4)
         )
         # PPU MODIFICATION: end
         or (getattr(self.gate, "bias_vl", None) is not None and input_ids is None)
         # PPU MODIFICATION: begin
-        or not _decode_only(self._sail_decode_width)
+        or (schedule is None and not _decode_only(self._sail_decode_width))
         # PPU MODIFICATION: end
     ):
         return original(self, hidden_states, input_ids, mega_gate_metadata)
