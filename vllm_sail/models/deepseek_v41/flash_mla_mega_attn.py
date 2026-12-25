@@ -843,6 +843,62 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
 
+    def _indexer_cls(self, k_cache):
+        base = super()._indexer_cls(k_cache)
+        if not self._nvfp4_kv or not ppu_envs.VLLM_SAIL_OPT_PER_TOKEN_FP8:
+            return base
+        from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+
+        from .joint_query import FlashIndexer
+
+        return FlashIndexer if base is DeepseekV4Indexer else base
+
+    def _wq_b_proj(self, qr, qr_scale=None):
+        if getattr(self, "_sail_joint_weights", None) is not None:
+            from .joint_query import ProjectedQueries
+
+            if isinstance(qr, ProjectedQueries):
+                return qr.main
+        return super()._wq_b_proj(qr, qr_scale)
+
+    def _prepare_and_attn(
+        self,
+        hidden_states,
+        qr,
+        kv,
+        qr_scale,
+        kv_score,
+        indexer_weights,
+        positions,
+        attn_out,
+    ):
+        params = getattr(self, "_sail_joint_weights", None)
+        if (
+            params is not None
+            and qr_scale is None
+            and isinstance(qr, torch.Tensor)
+            and qr.dtype == torch.bfloat16
+            and qr.ndim == 2
+            and qr.shape[1] == 1280
+            and qr.is_contiguous()
+            and qr.device == params[1].device
+        ):
+            from .flash_dispatch import verification_batch
+            from .joint_query import project_queries
+
+            if verification_batch(self, qr.shape[0]):
+                qr = project_queries(params, qr)
+        return super()._prepare_and_attn(
+            hidden_states,
+            qr,
+            kv,
+            qr_scale,
+            kv_score,
+            indexer_weights,
+            positions,
+            attn_out,
+        )
+
     def _forward_projected_mqa(self, q, kv, positions, output: torch.Tensor) -> None:
         """Keep the WO-A result, not FlashMLA's temporary pair, live across graph breaks."""
         from vllm.forward_context import get_forward_context
@@ -965,6 +1021,19 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # baseline V4.1 class hardcodes).
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
+        self._sail_joint_weights = None
+        self._sail_flash_role = None
+        if (
+            self._nvfp4_kv
+            and not self._direct_int_kv
+            and getattr(ppu_envs, "VLLM_SAIL_OPT_PER_TOKEN_FP8", False)
+            and getattr(self, "layer_id", 40) < 40
+            and current_platform.is_ppu()
+            and current_platform.is_device_capability(89)
+        ):
+            from .flash_dispatch import flash_role
+
+            self._sail_flash_role = flash_role(config)
         if self._direct_int_kv:
             if self.kv_cache_dtype != "fp8_ds_mla" or not self.kv_mxfp8:
                 raise ValueError(
@@ -1198,6 +1267,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     ) -> None:
         """Select the projection after the linear loaders finalize wo_a."""
         self._uses_channelwise_o_proj = False
+        if getattr(self, "_sail_flash_role", None) == "verify":
+            from .joint_query import joint_weights
+
+            self._sail_joint_weights = joint_weights(self)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
         rows = self.n_local_groups * self.o_lora_rank
