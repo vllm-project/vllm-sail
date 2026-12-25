@@ -100,11 +100,14 @@ def mhc_sdk(tmp_path, monkeypatch):
 )
 def test_split_mhc_fp8_rounding(mhc_sdk, monkeypatch, opt_in, policy):
     root, sdk = mhc_sdk
-    sdk.mega_mhc = lambda *, y_fp8=None, y_token_sf=None: None
+    sdk.mega_mhc = (
+        lambda *, y_fp8=None, y_token_sf=None, y_fp4=None, y_fp4_sf=None: None
+    )
     monkeypatch.setattr(abi, "envs", NS(VLLM_SAIL_DSV41_MHC_FP8=opt_in))
     if policy != "no_kernel":
         (root / "ppu0015_mega_mhc.cuh").write_text(
             "void store_token_fp8(){compute_token_fp8_scale(a.y_fp8);}"
+            "void store_fp4(){write(a.y_fp4,a.y_fp4_sf);}"
         )
     if policy != "no_common":
         scale = {
@@ -116,3 +119,27 @@ def test_split_mhc_fp8_rounding(mhc_sdk, monkeypatch, opt_in, policy):
         )
     assert abi.mhc_token_scales() is (policy == "exact")
     assert abi.legacy_mhc_scales() is (opt_in and policy == "legacy")
+    assert abi.mhc_fp4_output() is (policy not in ("no_kernel", "no_common"))
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(
+    "missing", [None, "data", "scale", "data_arg", "scale_arg", "cache"]
+)
+def test_mhc_fp4_independent_of_token_fp8(mhc_sdk, monkeypatch, split, missing):
+    root, sdk = mhc_sdk
+    sdk.mega_mhc = lambda *, y_fp4=None, y_fp4_sf=None: None
+    if missing == "data_arg":
+        sdk.mega_mhc = lambda *, y_fp4_sf=None: None
+    if missing == "scale_arg":
+        sdk.mega_mhc = lambda *, y_fp4=None: None
+    if missing == "cache":
+        monkeypatch.setenv("DG_JIT_DISABLE_SHORTCUT_CACHE", "0")
+    kernel = "ppu0015_mega_mhc.cuh" if split else "ppu_mega_mhc.cuh"
+    if split:
+        (root / "ppu0015_mega_mhc_common.cuh").write_text("struct Args {};")
+    data = "a.y_fp4;" if missing != "data" else ""
+    scale = "a.y_fp4_sf;" if missing != "scale" else ""
+    (root / kernel).write_text(f"void store(){{{data}{scale}}}")
+    assert not abi.mhc_token_scales()
+    assert abi.mhc_fp4_output() is (missing is None)
