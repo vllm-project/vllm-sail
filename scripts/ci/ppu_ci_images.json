@@ -1,5 +1,4 @@
 {
   "schema": 1,
-  "build_image": "download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b",
   "runtime_image": "download.t-head.cn/docker_test/vllm:latest-20261218-a87754f-source"
 }

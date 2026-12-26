@@ -8145,7 +8145,10 @@ def _require_retested_gates(
             # Resolving the SDK alone does not count as a wheel build.
             if gate in missing and leaf != "Resolve SDK build image":
                 missing.remove(gate)
-        if len(jobs) < 100 or page * 100 >= data.get("total_count", math.inf):
+        total_count = data.get("total_count")
+        if len(jobs) < 100 or (
+            isinstance(total_count, int) and page * 100 >= total_count
+        ):
             break
         page += 1
     if missing:

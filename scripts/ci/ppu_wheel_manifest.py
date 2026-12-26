@@ -40,6 +40,7 @@ UPSTREAM_BUILD_INPUTS = (
     ".github/workflows/_ppu-build.yaml",
     "requirements/build.txt",
     "scripts/ci/build_ppu_wheels.sh",
+    "scripts/ci/ppu_build_image.json",
     "scripts/ci/ppu_image_stack.py",
 )
 NATIVE_INPUTS = (

@@ -616,6 +616,7 @@ def test_checked_in_inventory_selection_on_bare_cpu():
     assert reuse.selection(modules, "pr", [code]) == (sorted(important), [])
     assert reuse.selection(modules, "all", []) == (sorted(p.stem for p in paths), [])
     for image_file in (
+        "scripts/ci/ppu_build_image.json",
         "scripts/ci/ppu_ci_images.json",
         "scripts/ci/ppu_recipe_default_image.lock.json",
         "scripts/ci/ppu_pr_image.py",

@@ -5742,7 +5742,9 @@ def run_discovery(tmp_path, monkeypatch):
                 raise urllib.error.HTTPError(
                     request.full_url, 503, "Unavailable", {}, None
                 )
-            page = {"total_count": len(rows), field: rows[start : start + 100]}
+            # A null jobs total must still advance past a full first page.
+            total = None if field == "jobs" else len(rows)
+            page = {"total_count": total, field: rows[start : start + 100]}
             return io.BytesIO(json.dumps(page).encode())
 
         monkeypatch.setattr(post_merge.urllib.request, "urlopen", urlopen)

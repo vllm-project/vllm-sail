@@ -19,6 +19,7 @@ from urllib.request import (
 )
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("ppu_ci_images.json")
+BUILD_CONFIG_PATH = DEFAULT_CONFIG_PATH.with_name("ppu_build_image.json")
 MAX_REPO_LENGTH = 255
 _REPO_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
 _DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -118,18 +119,32 @@ def load_ci_images(path: Path = DEFAULT_CONFIG_PATH) -> dict:
 
 
 def _parse_config(raw: object) -> dict:
-    # Older release branches and PRs can still supply runtime-only configs.
-    keys = {"schema", "runtime_image"}
-    if not isinstance(raw, dict) or set(raw) not in (keys, keys | {"build_image"}):
-        raise ValueError("Invalid keys in ppu_ci_images.json")
+    if not isinstance(raw, dict) or set(raw) != {"schema", "runtime_image"}:
+        raise ValueError(
+            "ppu_ci_images.json must contain exact keys: schema, runtime_image"
+        )
     if raw["schema"] != 1 or isinstance(raw["schema"], bool):
         raise ValueError("ppu_ci_images.json schema must be integer 1")
-    validate_runtime_image(raw["runtime_image"])
-    if "build_image" in raw:
-        image = validate_runtime_image(raw["build_image"])
-        if not image.startswith("download.t-head.cn/docker_release/pytorch@sha256:"):
-            raise ValueError("Expected a digest-pinned SDK build image")
-    return dict(raw)
+    runtime_image = validate_runtime_image(raw["runtime_image"])
+    return {"schema": 1, "runtime_image": runtime_image}
+
+
+def load_build_image(path: Path = BUILD_CONFIG_PATH) -> str:
+    """Load the pinned SDK independently of PR runtime image selection."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"schema", "build_image"}
+        or type(raw["schema"]) is not int
+        or raw["schema"] != 1
+    ):
+        raise ValueError("Invalid SDK image config")
+    image = raw["build_image"]
+    if not isinstance(image, str) or not re.fullmatch(
+        r"download\.t-head\.cn/docker_release/pytorch@sha256:[0-9a-f]{64}", image
+    ):
+        raise ValueError("Expected a digest-pinned SDK build image")
+    return image
 
 
 def _image_repo(image: str) -> str:
@@ -301,8 +316,7 @@ def _main(argv=None) -> int:
     parser.add_argument(
         "--config",
         type=Path,
-        default=DEFAULT_CONFIG_PATH,
-        help="Path to ppu_ci_images.json",
+        help="Override the config path for the selected image mode",
     )
     parser.add_argument(
         "--github-output",
@@ -324,14 +338,15 @@ def _main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     with _stage("trusted-config"):
-        config = load_ci_images(args.config)
         if args.build_image:
             if not args.github_output or args.github_env or args.print_runtime_image:
                 raise ValueError(
                     "Build image selection requires only a step output file"
                 )
-            _append_kv(args.github_output, "build_image", config["build_image"])
+            image = load_build_image(args.config or BUILD_CONFIG_PATH)
+            _append_kv(args.github_output, "build_image", image)
             return 0
+        config = load_ci_images(args.config or DEFAULT_CONFIG_PATH)
     if args.recipe_image or args.resolve_image:
         if (
             args.github_output is None

@@ -32,6 +32,34 @@ def isolate_image_environment(monkeypatch):
     monkeypatch.setattr(images, "build_opener", no_network)
 
 
+def test_build_image_rejects_invalid_config_without_output(tmp_path, capsys):
+    path = tmp_path / "sdk.json"
+    out = tmp_path / "output"
+    args = ["--build-image", "--config", str(path), "--github-output", str(out)]
+    sdk = images.load_build_image()
+    for payload in (
+        CONFIG,
+        {**CONFIG, "build_image": sdk},
+        {"schema": True, "build_image": sdk},
+        {"schema": 2, "build_image": sdk},
+        {"schema": 1, "build_image": None},
+        {
+            "schema": 1,
+            "build_image": "download.t-head.cn/docker_release/pytorch:latest",
+        },
+        {"schema": 1, "build_image": "other.example/sdk@" + DIGEST},
+        {"schema": 1, "build_image": sdk + "\nOUTPUT=bad"},
+    ):
+        path.write_text(json.dumps(payload))
+        assert images.main(args) != 0
+        assert not out.exists()
+        assert sdk not in capsys.readouterr().err
+    alternate = sdk.split("@")[0] + "@" + DIGEST
+    path.write_text(json.dumps({"schema": 1, "build_image": alternate}))
+    assert images.main(args) == 0
+    assert out.read_text() == f"build_image={alternate}\n"
+
+
 @pytest.fixture
 def pr_image(monkeypatch):
     from tests.ut.test_ppu_ci_command import (

@@ -69,7 +69,7 @@ def make_donor(
 
 
 def make_native_source(directory: Path) -> Path:
-    for relative in manifest.NATIVE_INPUTS:
+    for relative in set(manifest.NATIVE_INPUTS).union(manifest.UPSTREAM_BUILD_INPUTS):
         relative = {
             "cmake": "cmake/fixture.cmake",
             "csrc": "csrc/fixture.hg",
@@ -150,6 +150,13 @@ def test_vllm_fingerprint_tracks_upstream_build_inputs(tmp_path: Path) -> None:
         )
         != original
     )
+    sdk = source / "scripts/ci/ppu_build_image.json"
+    original_sdk = sdk.read_bytes()
+    sdk.write_text("changed SDK config\n")
+    assert (
+        manifest.vllm_build_fingerprint(source, commit=commit, image=image) != original
+    )
+    sdk.write_bytes(original_sdk)
     (source / "requirements/build.txt").write_text("changed build requirements\n")
     assert (
         manifest.vllm_build_fingerprint(source, commit=commit, image=image) != original

@@ -2987,6 +2987,7 @@ def donor_artifact(
         "upstream_only_with_history",
         "upstream_only_nightly_reused",
         "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
     ],
 )
 def test_shared_selector_prioritizes_nightly_then_cold_history(
@@ -3062,13 +3063,17 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
             "scripts/ci/ppu_ci_images.py",
             *UPSTREAM_BUILD_INPUTS,
         )
+        changed_input = {
+            "upstream_pin_mismatch": pin,
+            "upstream_sdk_mismatch": "scripts/ci/ppu_build_image.json",
+        }.get(nightly_result)
         base.extend(tree_entry(path) for path in (pin, *extra_inputs))
         candidate_files = [
             tree_entry("csrc/kernel.cu", oid=CHANGED),
-            tree_entry(
-                pin, oid=CHANGED if nightly_result.endswith("mismatch") else BLOB
+            *(
+                tree_entry(path, oid=CHANGED if path == changed_input else BLOB)
+                for path in (pin, *extra_inputs)
             ),
-            *(tree_entry(path) for path in extra_inputs),
         ]
     add_tree(
         gh, newer_source, tree_payload([tree_entry("csrc/kernel.cu", oid=CHANGED)])
@@ -3116,7 +3121,11 @@ def test_shared_selector_prioritizes_nightly_then_cold_history(
         expected = {"upstream": (555, SHA)}
     elif historical_upstream_only:
         expected = {1: (553, OLD), "upstream": (555, SHA)}
-    elif nightly_result in {"upstream_pin_mismatch", "upstream_only_nightly_reused"}:
+    elif nightly_result in {
+        "upstream_pin_mismatch",
+        "upstream_sdk_mismatch",
+        "upstream_only_nightly_reused",
+    }:
         expected = {}
     else:
         expected = {1: (553, OLD)}
@@ -4180,6 +4189,8 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     assert not mod.plan.skip_ppu(["tests/ut/test_unlisted.py"])
     assert not neutral("vllm_sail/platform.py")
     assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
+    assert "scripts/ci/ppu_build_image.json" in mod.REUSE_LAUNCHERS
+    assert "scripts/ci/ppu_build_image.json" in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])

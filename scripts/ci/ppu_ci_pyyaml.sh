@@ -5,10 +5,10 @@ set -euo pipefail
 cd /
 package=PyYAML==6.0.3
 python_bin=python3
+sudo_cmd=()
+if (( EUID != 0 )); then sudo_cmd=(/usr/bin/sudo -n -H); fi
 
 install_system_yaml() {
-    local sudo_cmd=()
-    if (( EUID != 0 )); then sudo_cmd=(/usr/bin/sudo -n -H); fi
     if python3 -I -m pip --version >/dev/null 2>&1; then
         "${sudo_cmd[@]}" python3 -I -m pip install --quiet --no-cache-dir \
             --break-system-packages "$package"
