@@ -12,14 +12,14 @@ PPU, no split needed, unaddressable layout) and the force-split arithmetic
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 pytestmark = pytest.mark.requires_runtime
 
 torch = pytest.importorskip("torch", reason="requires torch")
 pytest.importorskip("vllm", reason="requires vLLM")
-
-from vllm.platforms import current_platform  # noqa: E402
 
 import vllm_sail  # noqa: E402,F401  (installs the plugin hooks)
 from vllm_sail.patch.enhancement.attention import (  # noqa: E402
@@ -120,8 +120,9 @@ def _packed_cache(
 
 @pytest.fixture
 def ppu_platform(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self: True)
-    return None
+    monkeypatch.setattr(
+        plugin, "current_platform", SimpleNamespace(is_ppu=lambda: True)
+    )
 
 
 def test_self_addressed_spec_delegates_to_upstream(ppu_platform, monkeypatch) -> None:
@@ -135,7 +136,9 @@ def test_self_addressed_spec_delegates_to_upstream(ppu_platform, monkeypatch) ->
 
 
 def test_non_ppu_keeps_upstreams_guard(monkeypatch) -> None:
-    monkeypatch.setattr(type(current_platform), "is_ppu", lambda self: False)
+    monkeypatch.setattr(
+        plugin, "current_platform", SimpleNamespace(is_ppu=lambda: False)
+    )
     _stub_upstream_guard(monkeypatch)
     spec = _FakeSpec(kernel_rows=64, block_size=256, tokens_per_state=1)
     group = _FakeGroup(spec)

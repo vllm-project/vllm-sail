@@ -290,6 +290,9 @@ def test_fp4_avg_logits_call_shape(monkeypatch):
         calls.append((args, kwargs))
         return "logits"
 
+    # The recorder stands in for the resolved SDK symbol. Re-running lazy
+    # resolution on a host with DeepGEMM would overwrite it.
+    monkeypatch.setattr(deep_gemm, "_deep_gemm_initialized", True)
     monkeypatch.setattr(deep_gemm, "_fp4_mqa_avg_logits_impl", recorder)
     assert deep_gemm.has_fp4_mqa_avg_logits()
 
@@ -560,7 +563,7 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
     import torch
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerBackend
     from vllm.v1.attention.backend import MultipleOf
-    from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 
     block_sizes = QSAIndexerBackend.get_supported_kernel_block_sizes
     compressed = MLAAttentionSpec(
@@ -570,11 +573,12 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    raw = CircularBufferSpec(
+    raw = AttentionSpec(
         block_size=8,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.bfloat16,
+        head_size_v=0,
     )
 
     with _gate(qsa_fp4_patch, True):
