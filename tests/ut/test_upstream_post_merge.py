@@ -9020,6 +9020,28 @@ exec {sys.executable} -S "$@"
     assert copy_infra_payload["status"] == "infra_error"
     assert copy_infra_payload["stage"] == "wheel_build"
 
+    # Timeout during SAIL dev.txt install must tag plugin_registration/none (not wheel_build),
+    # while timeout during vLLM common.txt install keeps wheel_build/VLLM_TARGET_DEVICE=empty.
+    for target_req, exp_stage, exp_sig, exp_public in (
+        ("dev.txt", "plugin_registration", "none", False),
+        ("common.txt", "wheel_build", "VLLM_TARGET_DEVICE=empty", True),
+    ):
+        out_timeout = tmp_path / f"deps-timeout-{target_req}.json"
+        with monkeypatch.context() as mp:
+
+            def _timeout_on_req(cmd, *, cwd, env, timeout_sec, _target=target_req):
+                if any(_target in str(arg) for arg in cmd):
+                    raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=timeout_sec)
+                return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+            mp.setattr(post_merge, "_run_pip_install_with_retry", _timeout_on_req)
+            assert install_deps(output_json=out_timeout) == 2
+        timeout_payload = _read_json(out_timeout)
+        assert timeout_payload["status"] == "infra_error"
+        assert timeout_payload["stage"] == exp_stage
+        assert timeout_payload["target_signature"] == exp_sig
+        assert timeout_payload["is_public_plugin_interface"] is exp_public
+
     pub_copy_infra = tmp_path / "pub-copy-infra"
     assert (
         _cli_call(
@@ -9510,6 +9532,34 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert rc_fail == 2
         assert not check_calls
         assert _read_json(fail_out)["status"] == "infra_error"
+
+        # Timeout during SAIL wheel pip install must tag plugin_registration/none (not wheel_build).
+        def _timeout_sail_install(cmd, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            if str(sail_whl) in cmd_list:
+                raise subprocess.TimeoutExpired(cmd=cmd_list, timeout=900)
+            return _fake_probe_exec(cmd, **kwargs)
+
+        mp.setattr(post_merge.subprocess, "run", _timeout_sail_install)
+        timeout_out = tmp_path / "timeout-sail-wheel.json"
+        check_calls.clear()
+        rc_timeout = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            sail_wheels_dir=sail_wheels,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=timeout_out,
+            python_exe=sys.executable,
+        )
+        assert rc_timeout == 2
+        assert not check_calls
+        timeout_payload = _read_json(timeout_out)
+        assert timeout_payload["status"] == "infra_error"
+        assert timeout_payload["stage"] == "plugin_registration"
+        assert timeout_payload["target_signature"] == "none"
+        assert timeout_payload["is_public_plugin_interface"] is False
 
 
 @pytest.mark.parametrize(
