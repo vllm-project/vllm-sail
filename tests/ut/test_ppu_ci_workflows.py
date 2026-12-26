@@ -473,6 +473,7 @@ def test_pr_image_selection_follows_authorization_on_the_trusted_checkout(name):
         job = jobs["select"]
         assert job["needs"] == "validate"
         checkout, image, candidate = job["steps"][:3]
+        assert checkout["with"]["sparse-checkout"] == "scripts/ci"
         assert candidate["with"]["ref"] == "${{ inputs.head_sha }}"
     else:
         job = validate
@@ -2604,18 +2605,18 @@ def test_accuracy_nightly_routes_selected_models(
     if error:
         assert result.returncode != 0 and error in result.stderr
         assert not output.exists()
-        assert expression(
+        assert not expression(
             jobs["notify-summary"]["if"],
             {
                 "github.repository": "vllm-project/vllm-sail",
                 "github.ref": "refs/heads/main",
                 "github.event_name": event,
                 "inputs.models": models,
-                **NIGHTLY_ACTORS,
+                **(NIGHTLY_ACTORS if event == "workflow_dispatch" else {}),
                 "needs.select.result": "failure",
                 "needs.select.outputs.full_run": "true",
             },
-        ) == (event == "schedule")
+        )
         return
     assert result.returncode == 0, result.stderr
     values = read_github_file(output)
@@ -2636,13 +2637,15 @@ def test_accuracy_nightly_routes_selected_models(
     context.update(
         {
             "inputs.models": models,
-            **NIGHTLY_ACTORS,
+            **(NIGHTLY_ACTORS if event == "workflow_dispatch" else {}),
             "needs.select.outputs.full_run": values.get("full_run", ""),
         }
     )
     full_selection = recipe_slugs == ""
     assert values["full_run"] == str(full_selection).lower()
-    assert bool(expression(jobs["notify-summary"]["if"], context)) == full_selection
+    assert bool(expression(jobs["notify-summary"]["if"], context)) == (
+        event == "workflow_dispatch" and full_selection
+    )
     assert "accuracy" not in jobs
     light_perf = jobs["recipe-light-perf"]
     assert (
@@ -2816,28 +2819,21 @@ def test_pr_nightly_allows_time_for_the_mount_probe():
     assert "execution_timeout_minutes" not in probe["with"]
 
 
-@pytest.mark.parametrize(
-    ("event", "disabled", "selection", "expected"),
-    [
-        ("schedule", "false", "failure", True),
-        ("schedule", "true", "failure", False),
-        ("workflow_dispatch", "false", "skipped", False),
-        ("workflow_dispatch", "false", "success", False),
-    ],
-)
-def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
-    event, disabled, selection, expected
-):
+@pytest.mark.parametrize("disabled", ["false", "true"])
+@pytest.mark.parametrize("selection", ["success", "failure", "skipped"])
+def test_scheduled_nightly_never_notifies(disabled, selection):
     notify = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]
     context = {
         "github.repository": "vllm-project/vllm-sail",
         "github.ref": "refs/heads/main",
-        "github.event_name": event,
+        "github.event_name": "schedule",
+        "github.actor": "maintainer",
+        "github.triggering_actor": "maintainer",
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
-        **NIGHTLY_ACTORS,
         "needs.select.result": selection,
+        "needs.select.outputs.full_run": "true",
     }
-    assert bool(expression(notify["if"], context)) == expected
+    assert not expression(notify["if"], context)
 
 
 @pytest.mark.parametrize(
@@ -2854,16 +2850,15 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
         ("someone/vllm-sail", "refs/heads/releases/v0.34.0", False),
     ],
 )
-@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
 def test_accuracy_nightly_notification_requires_official_repo_and_branch(
-    repository, ref, expected, event
+    repository, ref, expected
 ):
     notify = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]
     context = {
         **NIGHTLY_ACTORS,
         "github.repository": repository,
         "github.ref": ref,
-        "github.event_name": event,
+        "github.event_name": "workflow_dispatch",
         "needs.select.result": "success",
         "needs.select.outputs.full_run": "true",
     }
@@ -2902,11 +2897,8 @@ def test_nightly_notification_requires_bot_even_on_reruns(
     assert not expression(
         condition, {**context, "needs.select.outputs.full_run": "false"}
     )
-    context["github.event_name"] = "schedule"
-    assert bool(expression(condition, context)) == expected
-    assert not expression(
-        condition, {**context, "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "true"}
-    )
+    del context["needs.select.outputs.full_run"]
+    assert not expression(condition, context)
 
 
 @pytest.mark.parametrize(

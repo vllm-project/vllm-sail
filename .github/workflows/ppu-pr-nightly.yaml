@@ -78,6 +78,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
           persist-credentials: false
       - name: Select the verified PR runtime image
         id: image

@@ -76,6 +76,29 @@ def test_invalid_or_disabled_case_never_reaches_build(case, enabled, error):
         resolve_cases(ROOT, case, enabled)
 
 
+def test_trusted_selector_accepts_only_retired_metadata_on_older_candidates(tmp_path):
+    policy = Path("tests/ppu/policy/models/glm-5.3.yaml")
+    doc = yaml.safe_load((ROOT / policy).read_text())
+    for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, target)
+    path = tmp_path / policy
+    path.parent.mkdir(parents=True)
+    doc["replaces_legacy_cases"] = ["glm-5.3-mxfp4-tp4"]
+    path.write_text(yaml.safe_dump(doc))
+
+    expected = resolve_cases(ROOT, "glm-5.3", True)
+    assert resolve_cases(tmp_path, "glm-5.3", True) == expected
+    assert resolve_cases(tmp_path, "all", True) == expected
+    assert yaml.safe_load(path.read_text()) == doc
+
+    doc["unknown_policy_key"] = True
+    path.write_text(yaml.safe_dump(doc))
+    with pytest.raises(Rejected, match="Recipe policy selection failed"):
+        resolve_cases(tmp_path, "glm-5.3", True)
+
+
 def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tmp_path):
     selector_dir = tmp_path / "scripts/ci"
     selector_dir.mkdir(parents=True)

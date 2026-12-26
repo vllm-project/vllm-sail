@@ -169,15 +169,10 @@ class NotifySummaryTest(unittest.TestCase):
         self.assertNotIn("inputs.notify", condition)
         for actor in ("github.actor", "github.triggering_actor"):
             self.assertIn(f"{actor} == 't-head-pr-security-bot[bot]'", condition)
-        self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && "
-            "needs.select.result == 'success' && needs.select.outputs.full_run == 'true')",
-            condition,
-        )
-        self.assertIn(
-            "(github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||",
-            condition,
-        )
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", condition)
+        self.assertNotIn("schedule", condition)
+        self.assertIn("needs.select.result == 'success' &&", condition)
+        self.assertIn("needs.select.outputs.full_run == 'true'", condition)
 
     def test_hmac_signature_encodes_query_and_replaces_stale_signature(self):
         url = "https://example.test/hooks?key=alpha%2Bbeta&timestamp=old&sign=old"

@@ -632,11 +632,11 @@ jobs:
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/releases/')) &&
+      github.event_name == 'workflow_dispatch' &&
       github.actor == 't-head-pr-security-bot[bot]' &&
       github.triggering_actor == 't-head-pr-security-bot[bot]' &&
-      ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' &&
-        needs.select.result == 'success' && needs.select.outputs.full_run == 'true'))
+      needs.select.result == 'success' &&
+      needs.select.outputs.full_run == 'true'
     runs-on: sail-cluster
     container:
       image: ghcr.io/actions/actions-runner:latest

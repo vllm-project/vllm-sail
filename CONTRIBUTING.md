@@ -310,8 +310,8 @@ version. Set `PPU_NIGHTLY_SCHEDULE_DISABLED=true` to turn off cron dispatches.
 
 Only `t-head-pr-security-bot[bot]` can trigger DingTalk notifications on
 `main` and `releases/*`. Dispatches require a successful full selection.
-Human dispatches and human reruns never notify. The legacy `notify` input is
-accepted and ignored.
+Scheduled runs, human dispatches and human reruns never notify. The legacy
+`notify` input is accepted and ignored.
 
 Use `gh workflow run ppu-accuracy-nightly.yaml --ref <branch>` to select the
 workflow and runtime version. For a prebuilt image, pass `skip_wheel_build=true`

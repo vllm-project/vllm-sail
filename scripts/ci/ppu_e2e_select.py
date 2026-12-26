@@ -217,7 +217,10 @@ def _recipe_entries(
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
-        if tier == "fast_sanity" and active_root.resolve() != REPO_ROOT.resolve():
+        if (
+            tier in {"fast_sanity", "model_sanity"}
+            and active_root.resolve() != REPO_ROOT.resolve()
+        ):
             # The trusted selector reads policy data from older PR checkouts.
             # Ignore retired scheduling metadata, not other unknown keys.
             pol_doc.pop("replaces_legacy_cases", None)
