@@ -214,11 +214,7 @@ def _recipe_entries(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
     selected_keys = requested if requested else list(by_slug)
-    overrides = (
-        ppu_recipe.model_sanity_overrides()
-        if tier == "model_sanity" and active_root.resolve() != REPO_ROOT.resolve()
-        else {}
-    )
+    overrides = ppu_recipe.model_sanity_overrides() if tier == "model_sanity" else {}
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)

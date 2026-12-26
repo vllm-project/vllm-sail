@@ -1763,7 +1763,7 @@ def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path):
     policy = Path(f"tests/ppu/policy/models/{slug}.yaml")
     doc = yaml.safe_load((ROOT / policy).read_text())
     tier = doc["tiers"]["model_sanity"]
-    tier.pop("scheduling")
+    tier.pop("scheduling", None)
     for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / path, tmp_path / path)
@@ -1780,6 +1780,14 @@ def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path):
     candidate = selected()
     assert candidate["priority"] == 2
     assert candidate["recipe_timeout_minutes"] == 110
+    tier["scheduling"] = {
+        "priority": 3,
+        "queue_timeout_minutes": 130,
+        "execution_timeout_minutes": 200,
+        "recipe_timeout_minutes": 180,
+    }
+    candidate = selected()
+    assert {key: candidate[key] for key in tier["scheduling"]} == tier["scheduling"]
 
 
 def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:

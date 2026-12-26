@@ -3635,7 +3635,9 @@ def test_nightly_model_timeouts_and_legacy_schedules(tmp_path):
     (tmp_path / ".ppu-bootstrap").symlink_to(ROOT, target_is_directory=True)
     output = tmp_path / "schedules"
     run_shell(
-        find_step(jobs["select"]["steps"], id="schedules")["run"],
+        find_step(jobs["select"]["steps"], id="schedules")["run"].replace(
+            "python3 -I", f'"{sys.executable}" -I', 1
+        ),
         cwd=tmp_path,
         output=output,
         check=True,
