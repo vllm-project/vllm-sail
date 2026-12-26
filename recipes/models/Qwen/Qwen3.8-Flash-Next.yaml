@@ -200,11 +200,10 @@ presets:
       HGGC_EMBEDDED_COPY_THRESHOLD: "0x10000"
       VLLM_ENGINE_READY_TIMEOUT_S: "6000"
 notes: >-
-  Default baseline matches the qwen3.8-flash-next-tp4 catalog entry (TP4 on 4
+  The qwen3.8-flash-next policy uses the default baseline (TP4 on 4
   Zhenwu M890 cards with qwen3_xml tool-call and qwen3 reasoning parsers, MTP
   speculative decoding with 3 draft tokens, and the ppu-deep-gemm MoE
-  backend). Static catalog entries add M890 BF16/FP8, Zhenwu 810E W8A8
-  INT8/BF16 (TP8), and prefill/decode slots. Prefix caching is injected by the
-  executor from the test policy. Preset dp_ep_low_latency matches
-  qwen3.8-flash-next-dp-ep on 8 Zhenwu M890 cards with DP8 and expert
-  parallelism.
+  backend). The qwen3.8-flash-next-dp8-ep policy selects dp_ep_low_latency
+  on 8 Zhenwu M890 cards with DP8 and expert parallelism. On Zhenwu 810E,
+  qwen3.8-flash-next-810e selects bf16_810e with the prefill preset (TP8).
+  The executor injects prefix caching from the test policy.

@@ -75,6 +75,7 @@ presets:
       - --max-num-seqs
       - "32"
 notes: >-
-  Portable BF16 serving recipe across Zhenwu M890 (TP2 fast_sanity baseline,
-  plus 1-card TP1 post-merge probe variant) and Zhenwu 810E (TP1,
-  max_num_seqs=512, PIECEWISE CUDA graph via hardware_overrides.zhenwu_810e).
+  Zhenwu M890 uses BF16 TP2 for fast_sanity and a separate CI-only TP1
+  probe variant. On Zhenwu 810E, the BF16 TP1 baseline uses PIECEWISE
+  CUDA graphs and --max-num-seqs 512. The qwen3.8-27b-810e policy selects
+  prefill for both sanity tiers, overriding --max-num-seqs to 32.

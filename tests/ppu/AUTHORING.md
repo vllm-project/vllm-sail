@@ -12,6 +12,7 @@ CI matrix and full serving preset catalog, see [README.md](README.md).
 | `recipes/manifest.yaml` | Schema manifest | Declares `schema_version`, `serving_schema`, and `bundle_schema` (aligned with `vllm-project/recipes`) |
 | `tests/ppu/policy/models/<slug>.yaml` | CI execution policy | Which variant/preset/hardware runs in PR `fast_sanity` or Nightly `model_sanity`, dummy/layer rules, GSM8K & micro-E2E stages |
 | `tests/ppu/policy/datasets/<id>.yaml` | Evaluation dataset contract | Dataset version, few-shot count, filters, and expected sample count |
+| `tests/e2e/models/_golden/accuracy_<key>_<chip>.json` | Reviewed accuracy reference | Checkpoint, board, dataset, generation settings, score and tolerance |
 | `tests/ppu/README.md` | Hand-authored entry | Wiki matrix and local rendering instructions |
 
 Every serving parameter belongs in exactly one place: the model's recipe YAML.
@@ -24,7 +25,8 @@ created outside `recipes/models/**/*.yaml`.
 
 ## 2. Recipe Boundaries (What Must Never Appear in Recipes)
 
-A serving recipe describes **only** how to launch `vllm serve` for a public model.
+A serving preset describes how to launch `vllm serve` for a public model.
+Light Perf presets carry a separate `vllm bench forward` command and its cases.
 `scripts/ci/ppu_recipe.py validate --all` fails closed on the following violations:
 
 - **No policy-owned runtime or auth flags**: Never hardcode `--api-key`,
@@ -37,8 +39,8 @@ A serving recipe describes **only** how to launch `vllm serve` for a public mode
   example, `--gpu-memory-utilization` must be strictly in `(0.0, 1.0]` (never `0`),
   and `--reasoning-parser` / `--tool-call-parser` must match upstream vLLM parsers
   for the model family.
-- **No client workload settings**: Do not put input/output sequence lengths (ISL/OSL),
-  concurrency lists, prompt counts, or sampling/dataset parameters in recipes.
+- **No client workload settings in serving presets**: Do not put input/output sequence lengths (ISL/OSL),
+  concurrency lists, prompt counts, or sampling/dataset parameters in serve arguments.
 - **No runtime-mode, auth, or host-specific environment variables**: Variables such as
   `HF_HOME`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `CUDA_VISIBLE_DEVICES`,
   `VLLM_API_KEY`, `VLLM_SERVER_DEV_MODE`, or `VLLM_USE_MODELSCOPE` are forbidden in
@@ -85,8 +87,34 @@ hardware-specific quantized precisions:
 
 ## 4. Standard Preset Slot Vocabulary & Topology Placeholders
 
-Use the canonical preset slot names below so serving layouts stay uniform across
-models and frameworks:
+Keep common launch settings in `model.base_args` and `model.base_env`. Use
+`variants` for checkpoint identity and precision, and `hardware_overrides`
+for board-specific defaults. A preset describes a deployment scenario.
+Omitting the preset resolves the selected variant's baseline on that board,
+including its default features. There is no implicit `prefill` selection.
+For example, Qwen3.8-27B on Zhenwu 810E uses `--max-num-seqs 512` at baseline
+and `32` under the policy's explicit `prefill` preset.
+
+Use the exact, case-sensitive slot names below. `default` is a variant
+name. Neither `base` nor `default` is a preset. The policy filename, stage
+ID and documentation label never select a preset.
+
+| Consumer | Selection | Effective launch |
+| --- | --- | --- |
+| Standalone recipe | Omit `--preset` or name one declared slot | Baseline or selected slot for the variant and hardware |
+| `tiers.fast_sanity` | Optional `preset` | One server. Omitted or null means baseline. |
+| `tiers.model_sanity.stages[]` | Optional `preset` on each of `sanity`, `evalscope`, `bench` | All three select the same name or all use baseline. Even compatible aliases are different names. |
+| `tiers.light_perf` | Exactly one of `presets`, `preset`, legacy `groups` | Ordered, unique forward benchmarks or legacy grouped cases. A named selection must include a benchmark command. |
+
+When resolving a sanity policy, an explicit CLI `--preset` overrides its
+selection for that launch. Light Perf restricts it to the policy list.
+Neither sanity tier accepts a forward command. PD roles belong to the
+static catalog and cannot be launched by the single-node sanity runner.
+
+Choose slots by workload. Read the resolved flags for the actual TP, DP, EP,
+cache and speculative decoding settings. For example, GLM-5.3 uses TP8 with
+MTP for `decode`, while DeepSeek-V4.1-Flash on M890 uses DP8+EP with
+`dspark`.
 
 | Slot | Topology `kind` | Purpose | Required Placeholders / Rules |
 | --- | --- | --- | --- |
@@ -100,12 +128,19 @@ Formal PPU PR preflight uses the base branch's trusted selector to read PR
 recipes. A new preset slot must land in the trusted selector before a recipe
 can use it.
 
-Specialized single-node slots already in use by existing recipes (`dp_ep_low_latency`,
-`prefill_long`, `eval_longctx`, `decode_nographs`, `tp8`) remain accepted for
-compatibility; prefer the canonical four-scenario vocabulary above for new models.
-Only declare `prefill_long` or `eval_longctx` when the preset introduces actual
-long-context serving overrides distinct from the variant baseline and `prefill`
-slot—empty or no-op placeholder declarations are rejected by validation.
+Keep existing specialized slots when policies depend on them.
+
+- `dp_ep_low_latency` selects single-node low-latency DP+EP. On DeepSeek-V4-Flash
+  M890 it shares the `decode` launch through YAML anchors. Keep the alias
+  `ci_only` so the public bundle lists the deployment once and the
+  `deepseek-v4-flash-dp-ep` policy keeps its name. On Qwen3.8-Flash-Next the
+  slot is a separate deployment. Never rewrite names across models.
+- `tp8` selects a dedicated TP8 layout, such as MiniMax-M3 INT8 serving.
+- `decode_nographs` covers eager decode. The DeepSeek 810E eager presets
+  can run Fast Sanity but cannot serve the graph-enabled Model Sanity stages.
+- `prefill_long` and `eval_longctx` target long prefill and long-context
+  evaluation. Each must change serving settings relative to both the
+  variant baseline and `prefill`.
 
 ### Light Perf
 
@@ -156,13 +191,20 @@ settings, selected features, the preset, the preset's matching
 `hardware_overrides` entry, and the preset's matching `variant_overrides` entry,
 in that order. Policy runtime switches are applied last.
 
-- Preset overrides are keyed by hardware ID or variant name. Their keys must
-  respect the preset's `hardware` and `variants` selectors. Within an override,
+- A preset applies to each compatible variant and board unless narrowed by
+  `hardware` or a non-empty, unique `variants` list. An override changes an
+  existing target. It cannot add one. For example, an 810E-only preset on
+  Qwen3.8-27B cannot override the M890-only `tp1` variant, even when
+  `variants` is omitted. Within an override,
   use `topology`, `tp`, `select`, `args`, `env`, `remove_args`, or
-  `json_args`. For example, an MXFP4-only PD override can pin `--block-size 256`.
-  `json_args` deep-merges recognized JSON options, including `--kernel-config`
-  and `--speculative-config`.
-- The same preset precedence applies to `select.features` before applying
+  `json_args`. Each layer removes bare flag names, applies `tp`, deep-merges
+  `json_args` (for example `--kernel-config`), then applies `args`. Later flags
+  replace earlier values, including entire JSON values and inverse booleans.
+  Declare TP at most once per layer, using `tp` or `--tensor-parallel-size`.
+  Environment keys merge individually. A new topology replaces the entire
+  previous one.
+- List each `ppu.default_features` name once. The same preset precedence
+  applies to `select.features` before applying
   the selected feature arguments. `false` disables a feature. `true` enables it
   with its default mode (or first mode if no default is declared). A non-empty
   string selects a named mode, such as `spec_decoding: dspark`.
@@ -218,13 +260,53 @@ CI runners. Promotion follows three tiers:
    the matching checkpoint is available to CI. Keep `multi_node`,
    `multi_node_ep`, and `pd_disagg` presets static-only until CI supports
    those topologies.
-3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
-   Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
-   mainline checkpoint (quantized or `bf16`, with a reviewed golden under
-   `tests/e2e/models/_golden/`). An 810E trial without a reviewed golden can
-   produce a candidate from a successful full-dataset evaluation, but the
-   accuracy gate stays failing until a human reviews and promotes it. Do **not**
-   duplicate Nightly GSM8K runs for serving-parameter tuning presets.
+3. **Tier 3 — Nightly `model_sanity` (Full GSM8K and micro-E2E)**
+   Start with one policy per ready checkpoint and board. Reserve additional
+   policies for independent execution paths, such as TP4 and DP8+EP in
+   `qwen3.8-flash-next` and `qwen3.8-flash-next-dp8-ep`. Explain the coverage
+   gap and extra device count and runtime in the PR. Each policy starts a
+   server and repeats the full evaluation and benchmark. Keep tuning-only
+   presets out of Nightly.
+
+### Model Sanity policy and golden
+
+Within one policy, use one stage of each kind with `cache: enabled` for prefix
+caching. All three stages share a server, so select the same preset or omit
+it on all three. The policy filename stem is the CI slug. The runner looks
+up stages by `kind`.
+
+- `sanity` sends `probe.prompt`. Specify `expected_substring` to check the
+  answer, and optional `seed`, `temperature` and `max_tokens` for generation.
+- `evalscope` requires a versioned dataset such as `gsm8k@2026-11`, an integer
+  `seed`, a positive integer `eval_batch_size` and a non-empty `generation`
+  mapping. Supported sampling keys are `temperature`, `top_p`, `top_k`,
+  `min_p`, `max_tokens`, `seed`, `presence_penalty`, `frequency_penalty`
+  and `repetition_penalty`.
+  Omit `limit` or use `null` for the full dataset. A positive limit is for
+  diagnostics.
+- `bench` runs `vllm_bench` with `client_random` input. Set positive integer
+  input and output lengths, a cache mode and distinct positive integer
+  `concurrencies`. Both `warmup_count_by_concurrency` and
+  `request_count_by_concurrency` need one positive count per point. The
+  optional `input.range_ratio` defaults to zero and must be in `[0, 1)`.
+
+Policies sharing a `golden_model_key` on one board family must use the same
+main model checkpoint (both `hf_model_id` and the effective `assets.model`
+key for offline weights), effective `--revision`, GSM8K dataset version,
+sample selection, evaluation seed, batch size, generation settings and
+accuracy gate. The evaluation seed is the one on the `evalscope` stage.
+The probe and server have independent seeds. Device count,
+parallelism, MTP or other speculative decoding, KV cache settings and graph
+capture settings can vary across valid deployments. The golden's `serving`
+block records the original run. Use separate goldens for different board
+families.
+
+The formal golden must match the model key and dataset sampling settings.
+The validator also compares versioned dataset IDs and recorded filters
+when available. With a formal golden, `accuracy_gate.method` is
+`golden_band` and `golden_band_abs` must match the golden's absolute band
+in `tolerance.abs`. Without one, a qualifying full run can emit a
+pending-review candidate. Accuracy stays failing until review and promotion.
 
 ## 6. Reference Exemplar & Local Verification
 

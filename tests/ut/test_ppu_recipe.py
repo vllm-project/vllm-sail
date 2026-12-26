@@ -1766,6 +1766,334 @@ def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("sanity", "probe", None),
+        ("sanity", "probe.prompt", " "),
+        ("sanity", "probe.expected_substring", 42),
+        ("sanity", "probe.max_tokens", False),
+        ("sanity", "probe.temperature", -0.1),
+        ("sanity", "probe.seed", "42"),
+        ("evalscope", "dataset", None),
+        ("evalscope", "seed", True),
+        ("evalscope", "limit", 0),
+        ("evalscope", "eval_batch_size", 0),
+        ("evalscope", "eval_batch_size", True),
+        ("evalscope", "generation", []),
+        ("evalscope", "generation", {"temperatur": 1.0}),
+        ("evalscope", "generation.max_tokens", 1.5),
+        ("evalscope", "generation.temperature", float("nan")),
+        ("evalscope", "generation.top_p", 0),
+        ("evalscope", "generation.top_k", "20"),
+        ("evalscope", "generation.min_p", 1.1),
+        ("evalscope", "generation.presence_penalty", 3),
+        ("evalscope", "generation.repetition_penalty", 0),
+        ("bench", "input.input_length", 0),
+        ("bench", "input.output_length", "512"),
+        ("bench", "input.source", "unknown"),
+        ("bench", "engine", "unknown"),
+        ("bench", "concurrencies", []),
+        ("bench", "concurrencies", [1, 1]),
+        ("bench", "concurrencies", [True, 16]),
+        ("bench", "request_count_by_concurrency", {1: 8}),
+        ("bench", "request_count_by_concurrency", {1: 8, 16: 32, "16": 1}),
+        ("bench", "request_count_by_concurrency", {1: False, 16: 32}),
+        ("bench", "warmup_count_by_concurrency", {True: 2, 16: 8}),
+        ("bench", "warmup_count_by_concurrency", {1: 2, 16: 0}),
+        ("bench", "warmup_count_by_concurrency", {1: 2, 16: 8, 32: 8}),
+    ],
+)
+def test_model_sanity_invalid_stage_parameter(kind, field, value):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    target = next(stage for stage in stages if stage["kind"] == kind)
+    *parents, key = field.split(".")
+    for parent in parents:
+        target = target[parent]
+    target[key] = value
+    with pytest.raises(ppu_recipe.ValidationError, match=key):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+def test_model_sanity_requires_eval_batch_size(tmp_path):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    _check_invalid_mutation(
+        policy,
+        tmp_path / "missing-batch.yaml",
+        lambda d: d["tiers"]["model_sanity"]["stages"][1].pop("eval_batch_size"),
+        "eval_batch_size",
+    )
+
+
+def test_null_tiers_rejected_before_golden_lookup(tmp_path):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    path = tmp_path / "bad-policy.yaml"
+    _write_yaml(path, {**policy, "tiers": None})
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=r"bad-policy.yaml.tiers.*mapping"
+    ):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("hf_model_id", "Example/Other"),
+        ("--revision", "other"),
+        ("seed", 43),
+        ("eval_batch_size", 16),
+        ("generation", {"temperature": 0.5}),
+        ("limit", 10),
+    ],
+)
+def test_validate_shared_golden_policies(tmp_path, monkeypatch, field, value):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    second_recipe = recipe.with_name("other.yaml")
+    other = _write_decode_sanity_peer(tmp_path, policy, second_recipe)
+    doc = ppu_recipe._load_yaml(other)
+    stages = doc["tiers"]["model_sanity"]["stages"]
+    stages[0]["probe"]["seed"] = 7
+    stages[1]["limit"] = 1319
+    doc["accuracy_gate"].pop("save_per_question")
+    _write_yaml(other, doc)
+    # TP4 prefill vs TP8 decode with MTP, different KV, graphs and server seed.
+    model = _make_serving_recipe(
+        ppu_recipe._load_yaml(recipe),
+        "decode",
+        "--kv-cache-dtype=fp8",
+        "--compilation-config",
+        '{"cudagraph_mode":"FULL_DECODE_ONLY"}',
+        "--seed=7",
+    )
+    _write_yaml(second_recipe, model)
+    ppu_recipe.validate_paths([policy, other], vllm_parser_mode="skip")
+
+    if field == "hf_model_id":
+        model["variants"]["default"][field] = value
+    elif field == "--revision":
+        model["presets"]["decode"]["variant_overrides"] = {
+            "default": {"args": [f"--revision={value}"]}
+        }
+    else:
+        stages[1][field] = value
+    _write_yaml(second_recipe, model)
+    _write_yaml(other, doc)
+    for paths in ([policy, other], [second_recipe, other]):
+        with pytest.raises(ppu_recipe.ValidationError, match=field) as exc:
+            ppu_recipe.validate_paths(paths, vllm_parser_mode="skip")
+        assert policy.name in str(exc.value) and other.name in str(exc.value)
+
+
+def _write_decode_sanity_peer(root, policy, recipe):
+    other = policy.with_name("other.yaml")
+    doc = ppu_recipe._load_yaml(policy)
+    doc["recipe"] = recipe.relative_to(root).as_posix()
+    for stage in doc["tiers"]["model_sanity"]["stages"]:
+        stage["preset"] = "decode"
+    _write_yaml(other, doc)
+    return other
+
+
+@pytest.mark.parametrize("inherit_asset", [False, True])
+def test_shared_golden_checks_effective_offline_asset(
+    tmp_path, monkeypatch, inherit_asset
+):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    other_recipe = recipe.with_name("other.yaml")
+    other = _write_decode_sanity_peer(tmp_path, policy, other_recipe)
+    model = ppu_recipe._load_yaml(recipe)
+    variant = model["variants"]["default"]
+    original = variant["assets"]["model"]
+    model["ppu"]["assets"]["model"] = "other-weights"
+    _write_yaml(other_recipe, model)
+    # The variant still selects the same asset despite a different default.
+    paths = ppu_recipe._discover_default_paths()
+    ppu_recipe.validate_paths(paths, vllm_parser_mode="skip")
+
+    if inherit_asset:
+        del variant["assets"]
+    else:
+        variant["assets"]["model"] = "other-weights"
+        model["ppu"]["assets"]["model"] = original
+    _write_yaml(other_recipe, model)
+    assets = tmp_path / "assets.yaml"
+    _write_yaml(assets, {original: "/weights/a", "other-weights": "/weights/b"})
+    first, second = [
+        ppu_recipe.resolve_recipe(
+            path,
+            policy_path=pol,
+            tier="model_sanity",
+            assets_map_path=assets,
+            base_env={},
+        )
+        for path, pol in ((recipe, policy), (other_recipe, other))
+    ]
+    assert first["hf_model_id"] == second["hf_model_id"]
+    assert first["golden_model_key"] == second["golden_model_key"]
+    assert (first["resolved_model"], second["resolved_model"]) == (
+        "/weights/a",
+        "/weights/b",
+    )
+    for inputs in ([other], [other_recipe, other], paths):
+        with pytest.raises(ppu_recipe.ValidationError, match=r"assets\.model") as exc:
+            ppu_recipe.validate_paths(inputs, vllm_parser_mode="skip")
+        assert policy.name in str(exc.value) and other.name in str(exc.value)
+
+
+def test_shared_golden_uses_revision_after_removals(tmp_path, monkeypatch):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    _write_decode_sanity_peer(tmp_path, policy, recipe)
+    model = ppu_recipe._load_yaml(recipe)
+    model["model"]["base_args"].extend(["--revision", "pinned"])
+    model["presets"]["decode"]["remove_args"] = ["--revision"]
+    _write_yaml(recipe, model)
+    with pytest.raises(ppu_recipe.ValidationError, match="--revision"):
+        ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
+    model["presets"]["prefill"]["remove_args"] = ["--revision"]
+    _write_yaml(recipe, model)
+    ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
+
+
+def test_shared_golden_is_board_scoped(tmp_path):
+    path = POLICY_DIR / "models/qwen3.8-27b-810e.yaml"
+    other_board = ppu_recipe._load_yaml(path)
+    other_board["hardware"] = "zhenwu_m890"
+    del other_board["tiers"]["fast_sanity"]
+    for stage in other_board["tiers"]["model_sanity"]["stages"]:
+        stage.pop("preset")
+        if stage["kind"] == "evalscope":
+            stage["eval_batch_size"] = 128
+    other = tmp_path / "m890.yaml"
+    _write_yaml(other, other_board)
+    ppu_recipe.validate_paths([path, other], vllm_parser_mode="skip")
+
+
+def test_runner_rejects_peer_drift_before_launch(tmp_path, monkeypatch):
+    _, policy = _write_recipe_repo(tmp_path, monkeypatch, full_catalog=True)
+    path = policy.with_name("qwen3.8-flash-next-dp8-ep.yaml")
+    doc = ppu_recipe._load_yaml(path)
+    stages = doc["tiers"]["model_sanity"]["stages"]
+    stages[1]["seed"] = 43
+    stages.append(stages.pop(1))
+    _write_yaml(path, doc)
+    launch = Mock(side_effect=AssertionError("server should not start"))
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", launch)
+    with pytest.raises(ppu_recipe.ValidationError, match=r"stages\[2\].*seed") as exc:
+        ppu_recipe_runner.run_model_sanity(
+            recipe_path=tmp_path / doc["recipe"],
+            policy_path=path,
+            results_dir=tmp_path / "results",
+            parser_mode="skip",
+        )
+    assert "qwen3.8-flash-next.yaml" in str(exc.value)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("checkpoint_tail", "Example/Other"),
+        ("generation", {"top_p": 0.5}),
+        ("model", "other"),
+        ("dataset", None),
+        ("dataset.dataset_id", "gsm8k@other"),
+        ("dataset.subset_list", ["other"]),
+        ("dataset.few_shot_num", 99),
+        ("dataset.few_shot_random", True),
+        ("dataset.num_expected", 100),
+        ("dataset.filters", {}),
+    ],
+)
+def test_validate_single_policy_against_formal_golden(
+    tmp_path, monkeypatch, field, value
+):
+    recipe, policy = _write_recipe_repo(tmp_path, monkeypatch)
+    key = ppu_recipe.resolve_recipe(recipe)["golden_model_key"]
+    golden = tmp_path / GOLDENS.relative_to(ROOT) / f"accuracy_{key}_890p.json"
+    golden.parent.mkdir(parents=True)
+    record = json.loads((GOLDENS / golden.name).read_text())
+    if field.startswith("dataset."):
+        record["dataset"][field.split(".")[1]] = value
+    else:
+        record[field] = value
+    golden.write_text(json.dumps(record))
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=field.removesuffix("_tail")
+    ) as exc:
+        ppu_recipe.validate_paths([policy], vllm_parser_mode="skip")
+    assert policy.name in str(exc.value) and golden.name in str(exc.value)
+
+
+def test_model_sanity_accuracy_gate_keys_without_golden(tmp_path, monkeypatch):
+    _, path = _write_recipe_repo(tmp_path, monkeypatch)
+    policy = ppu_recipe._load_yaml(path)
+    policy["accuracy_gate"]["save_per_quesiton"] = False
+    _write_yaml(path, policy)
+    with pytest.raises(
+        ppu_recipe.ValidationError, match="accuracy_gate.*save_per_quesiton"
+    ):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    del policy["accuracy_gate"]
+    _write_yaml(path, policy)
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+
+def test_model_sanity_runner_defaults_and_string_count_keys():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    sanity, evaluation, bench = policy["tiers"]["model_sanity"]["stages"]
+    sanity["probe"] = {"prompt": "Hello"}
+    evaluation.pop("limit")
+    bench["input"].pop("range_ratio")
+    bench["request_count_by_concurrency"] = {"1": 8, "16": 32}
+    bench["warmup_count_by_concurrency"] = {1: 2, "16": 8}
+    ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+def test_model_sanity_golden_band_matches_formal_golden(tmp_path, monkeypatch):
+    recipe, path = _write_recipe_repo(tmp_path, monkeypatch)
+    policy = ppu_recipe._load_yaml(path)
+    policy["accuracy_gate"]["golden_band_abs"] = 0.88
+    _write_yaml(path, policy)
+    # A first run can still collect a candidate without a committed golden.
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    key = ppu_recipe.resolve_recipe(recipe)["golden_model_key"]
+    golden = tmp_path / GOLDENS.relative_to(ROOT) / f"accuracy_{key}_890p.json"
+    golden.parent.mkdir(parents=True)
+    shutil.copyfile(GOLDENS / golden.name, golden)
+    ppu_recipe.validate_policy_structure(
+        policy, context="test policy", base_dir=tmp_path
+    )
+    with pytest.raises(ppu_recipe.ValidationError, match="golden_band_abs"):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+    record = json.loads(golden.read_text())
+    record["tolerance"]["abs"] = 0.88
+    golden.write_text(json.dumps(record))
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+    record["tolerance"]["mode"] = "lower_bound"
+    golden.write_text(json.dumps(record))
+    with pytest.raises(ppu_recipe.ValidationError, match="tolerance"):
+        ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+    # Older records inherit the runner's default band.
+    record.pop("tolerance")
+    golden.write_text(json.dumps(record))
+    shutil.copyfile(POLICY_DIR / "models/glm-5.3.yaml", path)
+    ppu_recipe.validate_paths([path], vllm_parser_mode="skip")
+
+
+@pytest.mark.parametrize("band", [True, -0.01, float("inf"), "0.02", 0.88])
+def test_model_sanity_checks_variant_and_board_golden(tmp_path, band):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/qwen3.8-flash-next-810e.yaml")
+    _check_invalid_mutation(
+        policy,
+        tmp_path / "bad-band.yaml",
+        lambda d: d["accuracy_gate"].update(golden_band_abs=band),
+        "golden_band_abs",
+    )
+
+
 def test_validate_flags_with_parser_rejects_bad_flag_and_type() -> None:
     parser = _sample_vllm_parser()
     with pytest.raises(ppu_recipe.ValidationError, match="unknown vLLM serve flag"):
@@ -1964,14 +2292,15 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
         assert accuracy_gate.check_generation_config(
             golden, evaluation["generation"]
         ) == (True, None)
-        assert golden["dataset"]["num_expected"] == 1319
-        # The recorded Flash run predates FP8 KV and the DeepSeek parsers.
-        # Preserve its measured serving metadata when the launch flags change.
+        dataset = ppu_recipe_runner._resolve_dataset_spec(evaluation["dataset"])
+        assert dataset["id"] == "gsm8k" and dataset["num_expected"] == 1319
+        for key in ("subset_list", "few_shot_num", "few_shot_random", "num_expected"):
+            assert golden["dataset"][key] == dataset[key]
+        # The golden records the original launch. Check the current schedule separately.
+        assert row["ppu_count"] == resolved["ppu_count"]
+        assert row["config_digest"] == resolved["config_digest"]
         if row["key"] == "deepseek-v4-flash-810e":
             assert row["preset"] == "prefill"
-            assert row["ppu_count"] == golden["serving"]["ppu_count"] == 8
-        else:
-            assert golden["serving"]["config_digest"] == row["config_digest"]
         if row["key"] == "step-5-preview-810e":
             assert row["preset"] == "prefill"
             flags = _flag_values(resolved["flags"])
@@ -4581,6 +4910,161 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     )["include"]
     assert [item["key"] for item in selected_810e] == ["glm-5.3-810e"]
     assert selected_810e[0]["ppu_count"] == 16
+
+
+@pytest.mark.parametrize(
+    "settings,field",
+    [
+        ({"variants": ["tp1", "tp1"]}, "variants"),
+        ({"hardware": "zhenwu_810e", "variant_overrides": {"tp1": {}}}, "tp1"),
+        ({"variants": ["tp1"], "hardware_overrides": {"zhenwu_810e": {}}}, "810e"),
+        ({"tp": 1, "args": ["--tensor-parallel-size=2"]}, "tp"),
+        ({"args": ["--revision"]}, "--revision"),
+        ({"args": ["--revision="]}, "--revision"),
+        ({"args": ["--revision", "   "]}, "--revision"),
+        (
+            {"args": ["--tensor-parallel-size", "2", "--tensor-parallel-size=1"]},
+            "tensor-parallel-size",
+        ),
+        ({"remove_args": ["--max-model-len=16384"]}, "remove_args"),
+    ],
+)
+def test_preset_scope_and_override_errors(settings, field):
+    doc = ppu_recipe._load_yaml(RECIPES_DIR / "Qwen/Qwen3.8-27B.yaml")
+    doc["presets"]["decode"] = settings
+    with pytest.raises(ppu_recipe.ValidationError, match=rf"presets.decode.*{field}"):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        "model.base_args",
+        "variants.default.extra_args",
+        "hardware_overrides.zhenwu_m890.extra_args",
+        "features.reasoning.args",
+        "features.spec_decoding.modes.mtp.args",
+    ],
+)
+def test_tp_may_override_across_layers_but_not_repeat_within_one(tmp_path, layer):
+    doc = ppu_recipe._load_yaml(GLM_RECIPE)
+    doc["variants"]["default"]["extra_args"] = ["--tensor-parallel-size=2"]
+    doc["features"]["reasoning"]["args"].append("--tensor-parallel-size=4")
+    doc["features"]["spec_decoding"]["modes"]["mtp"]["args"].append(
+        "--tensor-parallel-size=2"
+    )
+    doc["hardware_overrides"]["zhenwu_m890"]["extra_args"] = [
+        "--tensor-parallel-size=4"
+    ]
+    path = tmp_path / "recipe.yaml"
+    _write_yaml(path, doc)
+    resolved = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    flags = resolved["flags"]
+    assert flags.count("--tensor-parallel-size") == 1
+    assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
+    args = doc
+    for key in layer.split("."):
+        args = args[key]
+    args.extend(["--tensor-parallel-size", "8"])
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=rf"{layer}.*duplicate --tensor-parallel-size"
+    ):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+def test_preset_feature_and_argument_precedence(tmp_path):
+    doc = ppu_recipe._load_yaml(RECIPES_DIR / "Qwen/Qwen3.8-27B.yaml")
+    doc["features"] = {
+        "budget": {
+            "modes": {
+                "small": {"args": ["--max-num-seqs", "16"]},
+                "large": {"args": ["--max-num-seqs", "64"]},
+            }
+        }
+    }
+    doc["ppu"]["default_features"] = ["budget"]
+    doc["presets"]["decode"] = {
+        "variants": ["default"],
+        "select": {"features": {"budget": False}},
+        "hardware_overrides": {
+            "zhenwu_810e": {
+                "tp": 1,
+                "select": {"features": {"budget": True}},
+            }
+        },
+        "variant_overrides": {
+            "default": {
+                "tp": 2,
+                "select": {"features": {"budget": "large"}},
+            }
+        },
+    }
+    path = tmp_path / "qwen.yaml"
+    _write_yaml(path, doc)
+    base = ppu_recipe.resolve_recipe(path, hardware="zhenwu_810e")
+    decode = ppu_recipe.resolve_recipe(path, hardware="zhenwu_810e", preset="decode")
+    assert base["preset"] is None and base["ppu_count"] == 1
+    assert _flag_values(base["flags"])["--max-num-seqs"] == "16"
+    assert decode["ppu_count"] == 2
+    assert _flag_values(decode["flags"])["--max-num-seqs"] == "64"
+    doc["ppu"]["default_features"] *= 2
+    with pytest.raises(ppu_recipe.ValidationError, match="default_features"):
+        ppu_recipe.validate_serving_recipe_structure(doc, context="recipe")
+
+
+@pytest.mark.parametrize(
+    "tier,index,preset,error",
+    [
+        ("fast_sanity", None, [], "must be"),
+        ("fast_sanity", None, "base", "unknown preset"),
+        ("fast_sanity", None, "prefill", "targets hardware"),
+        ("model_sanity", 1, "unknown", "unknown preset"),
+        ("model_sanity", 2, "prefill", "targets hardware"),
+    ],
+)
+def test_policy_preset_diagnostic(tier, index, preset, error):
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/qwen3.8-27b-810e.yaml")
+    policy["hardware"] = "zhenwu_m890"
+    policy["tiers"]["fast_sanity"].pop("preset")
+    for stage in policy["tiers"]["model_sanity"]["stages"]:
+        stage.pop("preset")
+    target = policy["tiers"][tier]
+    location = rf"policy.tiers.{tier}"
+    if index is not None:
+        target = target["stages"][index]
+        location += rf".stages\[{index}\]"
+    target["preset"] = preset
+    with pytest.raises(
+        ppu_recipe.ValidationError, match=location + ".preset.*" + error
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_light_perf_preset_diagnostic():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/deepseek-v4.1-flash.yaml")
+    policy["tiers"]["light_perf"]["presets"][1] = "prefill"
+    policy["tiers"]["light_perf"].pop("group_by_topology", None)
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"tiers.light_perf.presets\[1\].*requires a vllm bench forward preset",
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_fast_probe_requires_runner_inputs():
+    policy = ppu_recipe._load_yaml(POLICY_DIR / "models/glm-5.3.yaml")
+    policy["tiers"]["fast_sanity"]["probe"].pop("prompt")
+    with pytest.raises(ppu_recipe.ValidationError, match="fast_sanity.probe.*prompt"):
+        ppu_recipe.validate_policy_structure(policy, context="policy")
+
+
+def test_m890_policy_alias_keeps_the_decode_launch():
+    path = RECIPES_DIR / "deepseek-ai/DeepSeek-V4-Flash.yaml"
+    alias = ppu_recipe.resolve_recipe(path, preset="dp_ep_low_latency", base_env={})
+    decode = ppu_recipe.resolve_recipe(path, preset="decode", base_env={})
+    for key in ("argv", "server_env", "runtime_env", "topology", "enabled_features"):
+        assert alias[key] == decode[key], key
+    assert alias["preset"] != decode["preset"]
 
 
 def test_model_sanity_rejects_mismatched_stage_presets() -> None:
