@@ -15,23 +15,35 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
     }
 
     if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
-        [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
+        [[ "${MODEL_ID:-}" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || {
+            echo 'Invalid mount probe input' >&2
+            exit 2
+        }
         model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
     fi
 
     # Only the trusted probe has the full read-only dataset mount. It emits
     # the extra checkpoint path, if needed, into the private worker log.
     if [[ "$mode" == recipe-mount-probe ]]; then
-        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
+            echo 'Invalid mount probe input' >&2
+            exit 2
+        }
         rev=''
         catalog_only=false
         if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
             echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
             exit 2
         fi
-        revision_pattern='^([0-9a-f]{40}|local-ci-[0-9]{8})$'
-        if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
-            [[ "$rev" =~ $revision_pattern ]] &&
+        # Local Hub snapshots may use a single-component alias instead of a SHA.
+        { IFS= read -r rev < "$model_cache/refs/main" || true; } 2>/dev/null
+        rev="${rev#"${rev%%[![:space:]]*}"}"
+        rev="${rev%"${rev##*[![:space:]]}"}"
+        valid_revision=false
+        if [[ "$rev" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && "$rev" != *..* ]]; then
+            valid_revision=true
+        fi
+        if [[ "$valid_revision" == true ]] &&
             snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
             if [[ "${TIER:-}" == fast_sanity ]]; then
@@ -86,7 +98,7 @@ PY
         else
             if [[ -z "$rev" ]]; then
                 echo 'Mount probe found a missing or empty HF cache ref' >&2
-            elif [[ ! "$rev" =~ $revision_pattern ]]; then
+            elif [[ "$valid_revision" != true ]]; then
                 echo 'Mount probe found an unsupported revision in the HF cache' >&2
             else
                 echo 'Mount probe found an unavailable snapshot in the HF cache' >&2
