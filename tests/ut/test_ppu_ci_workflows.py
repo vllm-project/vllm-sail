@@ -6593,6 +6593,9 @@ def test_k8s_host_helpers_use_isolated_trusted_checkout(tmp_path, name, job_id, 
             for s in checkouts(job)
             if s["with"].get("path") == "${{ steps.runtime.outputs.trusted_host_rel }}"
         )
+        assert checkout["uses"] == (
+            "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+        )
         if name != "_ppu-recipe-fast-sanity.yaml":
             assert checkout["if"] == "github.event_name == 'pull_request'"
             assert (
@@ -7378,6 +7381,45 @@ def test_recipe_fast_sanity_publish_fails_closed_when_artifact_collection_fails(
         assert f"Recipe sanity: {exp_status}\n" in summary_md
         assert f"failure_reason: {exp_reason}\n" in summary_md
         assert f"Recipe sanity: {exp_status}" in publish_res.stdout
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        None,
+        {"containerStatuses": None},
+        {"containerStatuses": [{"name": "worker", "imageID": 42}]},
+    ],
+)
+def test_recipe_collector_preserves_artifacts_with_malformed_pod_status(
+    tmp_path, status
+):
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    collect = find_step(steps, id="collect")
+    logs, artifacts = tmp_path / "logs", tmp_path / "artifacts"
+    nonce = "a" * 32
+    files = {"results/summary.json": b"{}\n", "provenance.json": b"{}\n"}
+    write_monitor_log(logs, encode_artifact_bundle(files, nonce)[1])
+    (logs / "job-1/pod-status.json").write_text(json.dumps({"status": status}))
+    run_shell(
+        collect["run"],
+        env={
+            **os.environ,
+            "TRUSTED_DIR": str(ROOT),
+            "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+            "TIER": collect["env"]["TIER"],
+            "ART_NONCE": nonce,
+            "LOG_DIR": str(logs),
+            "JOB_NAME": "job-1",
+            "PPU_CI_ARTIFACT_DIR": str(artifacts),
+            "WORKER_OUTCOME": "success",
+        },
+        strict=True,
+        check=True,
+    )
+    for name, content in files.items():
+        assert (artifacts / name).read_bytes() == content
+    assert not list(artifacts.glob("runtime-image-*.txt"))
 
 
 def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(

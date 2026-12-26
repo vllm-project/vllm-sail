@@ -287,15 +287,20 @@ def _write_recipe_logs(extracted):
         pod_doc = json.loads(pod_status_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if not isinstance(pod_doc, dict):
+    status = pod_doc.get("status") if isinstance(pod_doc, dict) else None
+    if not isinstance(status, dict):
         return
-
-    statuses = pod_doc.get("status", {}).get("containerStatuses", [])
+    statuses = status.get("containerStatuses")
+    if not isinstance(statuses, list):
+        return
     image_id = next(
         (
             c["imageID"].strip()
             for c in statuses
-            if isinstance(c, dict) and c.get("name") == "worker" and c.get("imageID")
+            if isinstance(c, dict)
+            and c.get("name") == "worker"
+            and isinstance(c.get("imageID"), str)
+            and c["imageID"]
         ),
         "",
     )
