@@ -71,6 +71,10 @@ if TYPE_CHECKING:
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
+    VLLM_SAIL_QSA_INDEXER_SHARDQ: bool = False
+    VLLM_SAIL_QSA_INDEXER_SHARDQ_MIN_TOKENS: int = 4096
+    VLLM_SAIL_QSA_ATTN_SHARDQ: bool = False
+    VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS: int = 4096
     VLLM_SAIL_STEP5_DSA_SCORES: str = "v0"
     VLLM_SAIL_STEP5_DSA_SCORE_MAX_BYTES: int = 1 << 30
     VLLM_SAIL_STEP5_DSA_SCORE_DECODE: str = "v0"
@@ -571,6 +575,59 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         description=(
             "Select the Qwen4Exp QSA sparse-attention kernel (`cuda` selects "
             "FA3's QSA path when supported)."
+        ),
+    ),
+    # Qwen4Exp QSA indexer prefill row sharding. The replicated indexer scores
+    # every prefill row on every TP rank; this opt-in splits the rows into
+    # zigzag windows across the TP group and all-gathers the selected block
+    # indices, leaving decode, cache updates and attention untouched.
+    _bool_spec(
+        "VLLM_SAIL_QSA_INDEXER_SHARDQ",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Shard the Qwen4Exp QSA indexer's prefill block selection across "
+            "the TP group (zigzag row windows, all-gathered indices). Applies "
+            "only to prefill steps with at least "
+            "VLLM_SAIL_QSA_INDEXER_SHARDQ_MIN_TOKENS rows and no prefill/decode "
+            "context parallelism; default OFF (opt-in)."
+        ),
+    ),
+    _positive_int_spec(
+        "VLLM_SAIL_QSA_INDEXER_SHARDQ_MIN_TOKENS",
+        section="Backend selection",
+        default=4096,
+        description=(
+            "Minimum packed prefill rows in a step before "
+            "VLLM_SAIL_QSA_INDEXER_SHARDQ shards the indexer selection; "
+            "shorter steps keep the unsharded scorer."
+        ),
+    ),
+    # Qwen4Exp QSA attention token sharding on the FA3 path. TP replicates each
+    # KV head across world/num_kv_heads ranks; this opt-in splits the query
+    # rows zigzag within each KV-head group and exchanges Q+gate and the gated
+    # output with two all-to-alls, halving the per-rank KV walk.
+    _bool_spec(
+        "VLLM_SAIL_QSA_ATTN_SHARDQ",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Shard the Qwen4Exp QSA FA3 attention's query tokens within each "
+            "KV-head group (zigzag row windows, all-to-all Q+gate and output "
+            "exchange). Applies only to FA3-dispatched steps with at least "
+            "VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS query rows, replicated KV "
+            "heads, and no context/pipeline parallelism or CUDA graph capture; "
+            "default OFF (opt-in)."
+        ),
+    ),
+    _positive_int_spec(
+        "VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS",
+        section="Backend selection",
+        default=4096,
+        description=(
+            "Minimum query rows in a step before VLLM_SAIL_QSA_ATTN_SHARDQ "
+            "shards the FA3 attention tokens; shorter steps keep the "
+            "unsharded kernel."
         ),
     ),
     # Sparse-MQA (DSA) prefill kernel, model-independent: upstream routes every

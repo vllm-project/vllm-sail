@@ -80,9 +80,7 @@ def dsa_patch(monkeypatch, patch_utils_module):
     )
     monkeypatch.setitem(sys.modules, "vllm_sail.patch.utils", patch_utils_module)
 
-    spec = importlib.util.spec_from_file_location(
-        "_test_kimi_k3_dsa_front_end", MODULE
-    )
+    spec = importlib.util.spec_from_file_location("_test_kimi_k3_dsa_front_end", MODULE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return NS(
@@ -227,12 +225,14 @@ def test_delegates_to_upstream_off_ppu(dsa_patch):
 
 
 @pytest.mark.parametrize("prefill", [False, True])
-def test_attention_op_receives_the_strided_column_slice(dsa_patch, monkeypatch, prefill):
+def test_attention_op_receives_the_strided_column_slice(
+    dsa_patch, monkeypatch, prefill
+):
     """The packed GEMM's column slice reaches the attention op uncopied."""
     torch, result, seen = _run(dsa_patch, monkeypatch, prefill=prefill)
     assert not dsa_patch.calls
 
-    (q, kv_c_normed, k_pe, output, layer_name), = seen["op"]
+    ((q, kv_c_normed, k_pe, output, layer_name),) = seen["op"]
     assert q.shape == (T, HEADS, QK)
     assert not q.is_contiguous()
     assert q.stride() == (GEMM2_N, QK, 1)
@@ -289,9 +289,7 @@ def test_body_never_copies_the_query():
         for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "_fused_attention_ppu"
     )
-    calls = [
-        ast.unparse(node) for node in ast.walk(body) if isinstance(node, ast.Call)
-    ]
+    calls = [ast.unparse(node) for node in ast.walk(body) if isinstance(node, ast.Call)]
     assert not [call for call in calls if "contiguous" in call]
     names = {node.id for node in ast.walk(body) if isinstance(node, ast.Name)}
     assert "has_prefills" not in names
