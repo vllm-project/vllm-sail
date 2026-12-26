@@ -1758,12 +1758,12 @@ def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
     ] == [(0, 210, 120, 110), (1, 120, 210, 195), (1, 120, 210, 195)]
 
 
-def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path):
-    slug = "minimax-m3-810e"
+@pytest.mark.parametrize("slug", ["minimax-m3-810e", "minimax-m3.1-flash-810e"])
+def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path, slug):
     policy = Path(f"tests/ppu/policy/models/{slug}.yaml")
     doc = yaml.safe_load((ROOT / policy).read_text())
     tier = doc["tiers"]["model_sanity"]
-    tier.pop("scheduling", None)
+    trusted_schedule = tier.pop("scheduling")
     for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / path, tmp_path / path)
@@ -1775,7 +1775,8 @@ def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path):
             slug, "model_sanity", hardware=None, repo_root=tmp_path
         )["include"][0]
 
-    assert selected()["recipe_timeout_minutes"] == 195
+    legacy = selected()
+    assert {key: legacy[key] for key in trusted_schedule} == trusted_schedule
     tier["scheduling"] = {"priority": 2}
     candidate = selected()
     assert candidate["priority"] == 2
@@ -2773,6 +2774,9 @@ def test_recipe_workflows_follow_security_and_shell_contracts() -> None:
         == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
     )
     script = CI_DIR / "ppu_e2e_recipe_sanity.sh"
+    entrypoint = script.read_text()
+    assert '--max-devices "${PPU_CI_DEVICE_COUNT}"' in entrypoint
+    assert '--variant "${VARIANT}"' in entrypoint
     res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
