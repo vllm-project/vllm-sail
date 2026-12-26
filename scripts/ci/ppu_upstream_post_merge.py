@@ -6601,9 +6601,11 @@ import importlib.abc
 import importlib.machinery
 import sys
 from enum import Enum
+from functools import cache
 from types import SimpleNamespace
 
-_TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml"})
+_HGML_TARGET = "vllm_sail.native.hgml"
+_TARGETS = frozenset({"vllm.third_party.pynvml", "pynvml", _HGML_TARGET})
 _TRITON_IMPORTING_TARGET = "vllm.triton_utils.importing"
 _COMPANION_TOP_LEVEL = frozenset({"torchvision", "torchaudio"})
 _TORCHVISION_TRANSFORMS_MODULES = frozenset({
@@ -6624,7 +6626,29 @@ class _InterpolationMode(Enum):
     LANCZOS = "lanczos"
 
 
-class _NvmlStubLoader(importlib.abc.Loader):
+def _install_hgml_fallback(module):
+    # PPUPlatform binds get_hgml by value. Keep device discovery lazy and
+    # supply only the metadata needed by FLA's import-time Hopper check.
+    get_hgml = module.get_hgml
+
+    @cache
+    def probe_hgml():
+        try:
+            devices = get_hgml()
+            if devices.count():
+                return devices
+        except module.HgmlError:
+            pass
+        return SimpleNamespace(
+            count=lambda: 1,
+            name=lambda index: "PPU-CPU-Probe",
+            capability=lambda index: (8, 9),
+        )
+
+    module.get_hgml = probe_hgml
+
+
+class _DeviceManagementLoader(importlib.abc.Loader):
     def __init__(self, orig_loader):
         self._orig_loader = orig_loader
 
@@ -6634,6 +6658,9 @@ class _NvmlStubLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self._orig_loader.exec_module(module)
+        if module.__name__ == _HGML_TARGET:
+            _install_hgml_fallback(module)
+            return
         try:
             module.nvmlInit()
         except Exception:
@@ -6720,7 +6747,7 @@ class _NvmlFallbackFinder(importlib.abc.MetaPathFinder):
                     loader_cls = (
                         _TritonImportingStubLoader
                         if fullname == _TRITON_IMPORTING_TARGET
-                        else _NvmlStubLoader
+                        else _DeviceManagementLoader
                     )
                     spec.loader = loader_cls(spec.loader)
                     return spec
@@ -6734,7 +6761,6 @@ class _CompanionStubLoader(importlib.abc.Loader):
         return None
 
     def exec_module(self, module):
-        module.__path__ = []
         module.__cpu_stub__ = True
         if module.__name__ in _COMPANION_TOP_LEVEL:
             module.__version__ = "0.0.0+cpu-stub"
@@ -6748,6 +6774,12 @@ class _AbsentCompanionFinder(importlib.abc.MetaPathFinder):
         self._active = set()
 
     def find_spec(self, fullname, path, target=None):
+        # Upstream #77128 renamed the side-effect import in platforms.cuda.
+        # Run after normal finders and only for SAIL's empty-target bootstrap.
+        if fullname == "vllm._C" and getattr(
+            sys.modules.get("vllm._C_stable_libtorch"), "__vllm_sail_empty_shim__", False
+        ):
+            return importlib.machinery.ModuleSpec(fullname, _CompanionStubLoader())
         top = fullname.split(".", 1)[0]
         if top not in _COMPANION_TOP_LEVEL or top in self._active:
             return None
