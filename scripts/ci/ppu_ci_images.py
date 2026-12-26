@@ -232,13 +232,15 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
 def select_recipe_image(config: dict, environ=None) -> dict:
     """Select a digest, resolving mutable tags against the trusted repository.
 
-    As in the host workflow, main uses checked-in config and the release can
-    use its runner-specific default. A repository override is only relevant
+    Only v0.34.0 has a runner-specific default. All other releases use
+    checked-in config like main. A repository override is only relevant
     to an explicit tag or digest; neither can expand the repository allowlist.
     """
     env = os.environ if environ is None else environ
     version = env.get("PPU_CI_RUNTIME_VERSION", "")
-    if version not in ("", "main", "v0.34.0"):
+    if version not in ("", "main") and not re.fullmatch(
+        r"v[0-9]+\.[0-9]+\.[0-9]+", version
+    ):
         raise ValueError("Unsupported runtime version")
     trusted_image = validate_runtime_image(config["runtime_image"])
     allowed_repo = _image_repo(trusted_image)

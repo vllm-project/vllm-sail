@@ -478,7 +478,10 @@ def test_pr_image_selection_follows_authorization_on_the_trusted_checkout(name):
         job = jobs["select"]
         assert job["needs"] == "validate"
         checkout, image, candidate = job["steps"][:3]
-        assert checkout["with"]["sparse-checkout"] == "scripts/ci"
+        assert checkout["with"]["sparse-checkout"].splitlines() == [
+            "scripts/ci",
+            "tests/ppu/policy/models",
+        ]
         assert candidate["with"]["ref"] == "${{ inputs.head_sha }}"
     else:
         job = validate
@@ -2269,7 +2272,6 @@ def test_missing_launcher_cannot_silently_disable_module_execution(
         "recipes/models",
         "tests/ppu/policy/models",
         "selector dispatch",
-        "runtime dispatch",
     ],
 )
 def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missing):
@@ -2284,7 +2286,6 @@ def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missi
         "ppu_recipe_runner.py",
         "ppu_recipe_retention.py",
         "ppu_e2e_select.py",
-        "ppu_runtime_container.sh",
     ):
         relative = Path("scripts/ci") / script
         if str(relative) == missing:
@@ -2292,8 +2293,6 @@ def test_recipe_capability_probes_candidate_checkout(build_jobs, tmp_path, missi
         candidate = (ROOT / relative).read_text()
         if script == "ppu_e2e_select.py" and missing == "selector dispatch":
             candidate = '# A future version may support "--recipes"\n'
-        if script == "ppu_runtime_container.sh" and missing == "runtime dispatch":
-            candidate = "# An older runtime with no recipe-sanity mode.\n"
         (tmp_path / relative).write_text(candidate)
 
     output = tmp_path / "github-output"
@@ -2707,6 +2706,9 @@ def test_accuracy_nightly_routes_selected_models(
     assert "accuracy" not in recipe["needs"]
     assert bool(expression(recipe["if"], context)) == (recipe_slugs is not None)
     assert recipe["with"]["models"] == "${{ needs.select.outputs.recipe_models }}"
+    assert (
+        recipe["with"]["nightly_matrix"] == "${{ needs.select.outputs.recipe_matrix }}"
+    )
 
     lane_810e = jobs["recipe-model-sanity-810e"]
     assert lane_810e["uses"] == recipe["uses"]
@@ -2717,37 +2719,10 @@ def test_accuracy_nightly_routes_selected_models(
         **recipe["with"],
         "hardware": "zhenwu_810e",
         "models": "${{ needs.select.outputs.recipe_810e_models }}",
+        "nightly_matrix": "${{ needs.select.outputs.recipe_810e_matrix }}",
     }
     assert "recipe-model-sanity-810e" in jobs["notify-summary"]["needs"]
-    entries_810e = json.loads(values["recipe_810e_matrix"])["include"]
-    keys_810e = [entry["key"] for entry in entries_810e]
-    if recipe_slugs == "":
-        assert len(keys_810e) == 8
-        assert keys_810e[:2] == ["minimax-m3-810e", "minimax-m3.1-flash-810e"]
-    elif "minimax-m3.1-flash-810e" in models:
-        assert keys_810e == [
-            "minimax-m3.1-flash-810e",
-            "minimax-m3-810e",
-            "qwen3.8-27b-810e",
-        ]
-    elif models == "recipe:qwen3.8-27b-810e":
-        assert keys_810e == ["qwen3.8-27b-810e"]
-    else:
-        assert keys_810e == []
-    assert all(entry["hardware"] == "zhenwu_810e" for entry in entries_810e)
     assert values.get("recipe_models", "") == (recipe_slugs or "")
-
-    lane_810e = jobs["recipe-model-sanity-810e"]
-    assert lane_810e["uses"] == recipe["uses"]
-    assert lane_810e["secrets"] == recipe["secrets"]
-    assert lane_810e["needs"] == ["build", "select", "resolve-image"]
-    assert "selected_matrix" not in lane_810e["with"]
-    assert lane_810e["with"] == {
-        **recipe["with"],
-        "hardware": "zhenwu_810e",
-        "models": "${{ needs.select.outputs.recipe_810e_models }}",
-    }
-    assert "recipe-model-sanity-810e" in jobs["notify-summary"]["needs"]
     payload = values["recipe_810e_matrix"]
     entries = json.loads(payload)["include"]
     keys = [entry["key"] for entry in entries]
@@ -2786,6 +2761,7 @@ def test_accuracy_nightly_routes_selected_models(
             **os.environ,
             "HARDWARE": "zhenwu_810e",
             "MODELS": values["recipe_810e_models"],
+            "NIGHTLY_MATRIX": payload,
             "SELECTED_MATRIX": "",
             "PR_MODE": "false",
             "TIER": "model_sanity",
@@ -3048,6 +3024,9 @@ def test_accuracy_nightly_notification_passes_targets_json_secret():
     assert ensure["if"] == "steps.configured.outputs.enabled == 'true'"
     assert not ensure.get("env")
     send = find_step(steps, name="Send one Markdown notification")
+    assert (
+        send["env"]["NOTIFY_NIGHTLY_VERSION"] == "${{ needs.select.outputs.version }}"
+    )
     assert (
         configured["env"]["PPU_CI_NOTIFY_TARGETS_JSON"]
         == "${{ secrets.PPU_CI_NOTIFY_TARGETS_JSON }}"
@@ -3484,9 +3463,31 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     # Workflow-level concurrency.group cannot reference env.* in GitHub Actions.
     assert "env." not in group_expr
     assert concurrency["queue"] == "max"
+
+    def check_route(context, version):
+        step = find_step(select_steps, id="version")
+        assert step["env"]["TARGET_REF"] == "${{ inputs.target_ref }}"
+        result = run_shell(
+            step["run"],
+            env={
+                **os.environ,
+                "TARGET_REF": context.get("inputs.target_ref", ""),
+                "GITHUB_REF": context["github.ref"],
+                "GITHUB_STEP_SUMMARY": os.devnull,
+            },
+            output="/dev/stdout",
+            strict=True,
+            check=True,
+        )
+        assert result.stdout == f"version={version}\n"
+        queue = "main" if version == "main" else f"refs/heads/releases/{version}"
+        assert expression(group_expr, context) == f"accuracy-nightly-{queue}"
+
     for ref, version in (
         ("refs/heads/main", "main"),
         ("refs/heads/releases/v0.34.0", "v0.34.0"),
+        ("refs/heads/releases/v0.35.0", "v0.35.0"),
+        ("refs/heads/releases/v12.100.3", "v12.100.3"),
     ):
         for event in ("workflow_dispatch", "schedule"):
             context = {
@@ -3496,8 +3497,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
                 "github.run_attempt": "1",
                 "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "",
             }
-            assert expression(group_expr, context) == f"accuracy-nightly-{version}"
-            assert expression(wf["env"]["NIGHTLY_VERSION"], context) == version
+            check_route(context, version)
             dispatch = jobs["dispatch-release"]
             assert "-f notify=" not in dispatch["steps"][0]["run"]
             assert bool(expression(dispatch["if"], context)) is (
@@ -3510,7 +3510,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
                     == "accuracy-nightly-disabled-schedule-42"
                 )
             else:
-                assert expression(group_expr, context) == f"accuracy-nightly-{version}"
+                check_route(context, version)
             assert not expression(dispatch["if"], context)
     for workflow_ref, target, version in (
         ("refs/heads/main", "releases/v0.34.0", "v0.34.0"),
@@ -3519,6 +3519,10 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         ("refs/heads/releases/v0.34.0", "refs/heads/main", "main"),
         ("refs/heads/releases/v0.34.0", "v0.34.0", "v0.34.0"),
         ("refs/heads/releases/v0.34.0", "a" * 40, "v0.34.0"),
+        ("refs/heads/releases/v0.35.0", "b" * 40, "v0.35.0"),
+        ("refs/heads/releases/v0.36.0", "refs/tags/v0.35.0", "v0.36.0"),
+        ("refs/heads/releases/v0.35.0", "releases/v0.36.0", "v0.36.0"),
+        ("refs/heads/main", "refs/heads/releases/v0.36.0", "v0.36.0"),
         ("refs/heads/main", "a" * 40, "main"),
     ):
         override_ctx = {
@@ -3527,8 +3531,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
             "inputs.target_ref": target,
             "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "",
         }
-        assert expression(wf["env"]["NIGHTLY_VERSION"], override_ctx) == version
-        assert expression(group_expr, override_ctx) == f"accuracy-nightly-{version}"
+        check_route(override_ctx, version)
     dev_ctx = {
         "github.event_name": "workflow_dispatch",
         "github.ref_type": "branch",
@@ -3555,10 +3558,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         "github.ref": "refs/heads/releases/v0.35.0",
         "github.ref_name": "releases/v0.35.0",
     }
-    assert (
-        expression(group_expr, release_dev_ctx)
-        == "accuracy-nightly-dev-releases/v0.35.0"
-    )
+    check_route(release_dev_ctx, "v0.35.0")
     tag_ctx = {
         "github.event_name": "workflow_dispatch",
         "github.ref_type": "tag",
@@ -3570,16 +3570,15 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     assert expression(group_expr, tag_ctx) == "accuracy-nightly-main"
     assert (
         expression(group_expr, {**tag_ctx, "inputs.target_ref": "releases/v0.34.0"})
-        == "accuracy-nightly-v0.34.0"
+        == "accuracy-nightly-refs/heads/releases/v0.34.0"
     )
     for target, expected_group in (
-        ("releases/v0.34.0", "accuracy-nightly-v0.34.0"),
+        ("releases/v0.34.0", "accuracy-nightly-refs/heads/releases/v0.34.0"),
         ("main", "accuracy-nightly-main"),
     ):
         dev_override_ctx = {**dev_ctx, "inputs.target_ref": target}
         assert expression(group_expr, dev_override_ctx) == expected_group
     assert dispatch["permissions"] == {"actions": "write"}
-    assert "--ref releases/v0.34.0" in dispatch["steps"][0]["run"]
     for consumer in (
         "recipe-light-perf",
         "recipe-model-sanity",
@@ -3593,6 +3592,70 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         pin_step["env"]["PPU_CI_RUNTIME_VERSION"]
         == "${{ needs.select.outputs.version }}"
     )
+
+
+def test_nightly_release_fanout_validates_before_dispatch():
+    step = workflow("ppu-accuracy-nightly.yaml")["jobs"]["dispatch-release"]["steps"][0]
+    branches = step["env"]["RELEASE_BRANCHES"]
+
+    def dispatch(value):
+        return run_shell(
+            'gh() { echo "$*"; }\n' + step["run"],
+            env={
+                **os.environ,
+                "RELEASE_BRANCHES": expression(
+                    branches, {"vars.PPU_NIGHTLY_RELEASE_BRANCHES": value}
+                ),
+                "GITHUB_REPOSITORY": "org/repo",
+                "MODELS": "recipe:all",
+            },
+            strict=True,
+        )
+
+    prefix = "workflow run ppu-accuracy-nightly.yaml --repo org/repo --ref releases/"
+    assert dispatch("").stdout == f"{prefix}v0.34.0 -f models=recipe:all\n"
+    result = dispatch("releases/v0.36.0, releases/v0.35.0\nreleases/v0.36.0")
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == [
+        f"{prefix}v0.{minor}.0 -f models=recipe:all" for minor in (36, 35)
+    ]
+    for invalid in (
+        "main",
+        "releases/v0.36.0-rc",
+        "--help",
+        "$(id)",
+        "releases/v1x2x3",
+    ):
+        result = dispatch(f"releases/v0.34.0,{invalid}")
+        assert result.returncode and not result.stdout
+
+
+def test_nightly_model_timeouts_and_legacy_schedules(tmp_path):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    (tmp_path / ".ppu-bootstrap").symlink_to(ROOT, target_is_directory=True)
+    output = tmp_path / "schedules"
+    run_shell(
+        find_step(jobs["select"]["steps"], id="schedules")["run"],
+        cwd=tmp_path,
+        output=output,
+        check=True,
+    )
+    overrides = json.loads(read_github_file(output)["overrides"])
+    leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    worker = find_step(leaf["steps"], id="recipe")
+    for row, light_perf, expected in (
+        ({}, False, (210, 120, 110)),
+        ({}, True, (210, 120, "")),
+        (overrides["minimax-m3-810e"], False, (120, 210, 195)),
+        (overrides["minimax-m3.1-flash-810e"], False, (120, 210, 195)),
+    ):
+        context = {f"matrix.model.{key}": value for key, value in row.items()}
+        context["inputs.light_perf"] = light_perf
+        assert (
+            expression(worker["with"]["timeout_minutes"], context),
+            expression(worker["with"]["execution_timeout_minutes"], context),
+            expression(worker["env"]["SAIL_K8S_RECIPE_TIMEOUT_MINUTES"], context),
+        ) == expected
 
 
 def test_nightly_public_summary_exports_safe_image_digest_and_versions(tmp_path):
@@ -5167,7 +5230,11 @@ def test_selector_bootstrap_uses_workflow_revision():
         checkout = find_step(steps, id="bootstrap-checkout")
         assert checkout["with"]["ref"] == "${{ github.sha }}"
         assert checkout["with"]["persist-credentials"] is False
-        assert checkout["with"]["sparse-checkout"] == helper
+        files = checkout["with"]["sparse-checkout"].splitlines()
+        assert helper in files
+        if filename == "ppu-accuracy-nightly.yaml":
+            assert "scripts/ci/ppu_recipe.py" in files
+            assert "tests/ppu/policy/models" in files
         install = find_step(steps, name="Install Recipe selector dependency")
         assert install["run"] == f"bash {checkout['with']['path']}/{helper}"
         assert install.get("if") == checkout.get("if")

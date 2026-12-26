@@ -1721,6 +1721,67 @@ def test_validate_rejects_unknown_keys_bad_env_json_and_leaks(tmp_path: Path) ->
     )
 
 
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        None,
+        {"priority": True},
+        {"priority": -1},
+        {"recipe_timeout_minutes": 0},
+        {"recipe_timeout_minutes": 120},
+        {"execution_timeout_minutes": 121},
+        {"queue_timeout_minutes": "210"},
+        {"typo": 1},
+    ],
+)
+def test_invalid_model_sanity_schedule(schedule):
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["model_sanity"]["scheduling"] = schedule
+    with pytest.raises(ppu_recipe.ValidationError, match="scheduling"):
+        ppu_recipe.validate_policy_structure(policy, context="fixture")
+
+
+def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
+    keys = ["qwen3.8-27b-810e", "minimax-m3-810e", "minimax-m3.1-flash-810e"]
+    rows = ppu_e2e_select.build_recipe_matrix(
+        ",".join(keys), "model_sanity", hardware="zhenwu_810e"
+    )["include"]
+    assert [row["key"] for row in rows] == keys
+    assert [
+        (
+            row["priority"],
+            row["queue_timeout_minutes"],
+            row["execution_timeout_minutes"],
+            row["recipe_timeout_minutes"],
+        )
+        for row in rows
+    ] == [(0, 210, 120, 110), (1, 120, 210, 195), (1, 120, 210, 195)]
+
+
+def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path):
+    slug = "minimax-m3-810e"
+    policy = Path(f"tests/ppu/policy/models/{slug}.yaml")
+    doc = yaml.safe_load((ROOT / policy).read_text())
+    tier = doc["tiers"]["model_sanity"]
+    tier.pop("scheduling")
+    for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, tmp_path / path)
+    (tmp_path / policy).parent.mkdir(parents=True)
+
+    def selected():
+        (tmp_path / policy).write_text(yaml.safe_dump(doc))
+        return ppu_e2e_select.build_recipe_matrix(
+            slug, "model_sanity", hardware=None, repo_root=tmp_path
+        )["include"][0]
+
+    assert selected()["recipe_timeout_minutes"] == 195
+    tier["scheduling"] = {"priority": 2}
+    candidate = selected()
+    assert candidate["priority"] == 2
+    assert candidate["recipe_timeout_minutes"] == 110
+
+
 def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:
     base_pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
 

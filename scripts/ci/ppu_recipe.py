@@ -5445,6 +5445,50 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
             names.add(name)
 
 
+MODEL_SANITY_DEFAULTS = {
+    "priority": 0,
+    "queue_timeout_minutes": 210,
+    "execution_timeout_minutes": 120,
+    "recipe_timeout_minutes": 110,
+}
+
+
+def model_sanity_schedule(tier: dict[str, Any], *, context: str) -> dict[str, int]:
+    """Higher priority runs first. Leave time for pod cleanup and artifact upload."""
+    schedule = MODEL_SANITY_DEFAULTS | _check_keys(
+        tier.get("scheduling", {}),
+        allowed=set(MODEL_SANITY_DEFAULTS),
+        context=f"{context}.scheduling",
+    )
+    for key, value in schedule.items():
+        minimum = 0 if key == "priority" else 1
+        if type(value) is not int or not minimum <= value <= 999:
+            raise ValidationError(
+                f"{context}.scheduling.{key} must be an integer in [{minimum}, 999]"
+            )
+    execution = schedule["execution_timeout_minutes"]
+    if schedule["recipe_timeout_minutes"] >= execution:
+        raise ValidationError(
+            f"{context}.scheduling.recipe_timeout_minutes must be below execution_timeout_minutes"
+        )
+    if schedule["queue_timeout_minutes"] + execution > 330:
+        raise ValidationError(
+            f"{context}.scheduling: queue and execution cannot exceed 330 minutes combined"
+        )
+    return schedule
+
+
+def model_sanity_overrides() -> dict[str, dict[str, int]]:
+    """Schedules from the workflow ref for older checkouts without this metadata."""
+    overrides = {}
+    for path in (DEFAULT_POLICY_ROOT / "models").glob("*.yaml"):
+        policy = _load_yaml(path)
+        tier = policy.get("tiers", {}).get("model_sanity", {})
+        if "scheduling" in tier:
+            overrides[path.stem] = model_sanity_schedule(tier, context=str(path))
+    return overrides
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -5687,10 +5731,11 @@ def validate_policy_structure(
         if "model_sanity" in tiers:
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages"},
+                allowed={"stages", "scheduling"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
+            model_sanity_schedule(ms, context=f"{context}.tiers.model_sanity")
             if not isinstance(ms["stages"], list):
                 raise ValidationError(
                     f"{context}.tiers.model_sanity.stages must be a list"
