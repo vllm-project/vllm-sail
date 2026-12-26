@@ -340,6 +340,7 @@ def test_review_policy_rejects_ambiguous_or_invalid_entries(tmp_path):
     for invalid in (
         {},
         [entry, entry],
+        [entry, entry | {"fingerprint": "c" * 64}],
         [entry | {"target": "vllm.*"}],
         [entry | {"verified_commit": "abc"}],
         [entry | {"reason": " "}],

@@ -237,7 +237,16 @@ block the probe.
 
 The local report lists matches in `reviewed_drifted`. The Actions summary
 reports `checks.reviewed_drift_count` separately from known soft drift.
-Reviewed fingerprints stay out of the cursor. To revoke a review, remove
-the entry by PR. Force a fresh probe of a previously green SHA after a
-policy change. Daily pin PRs reset the file to `[]`. Clear it in manual
+Reviewed body fingerprints stay out of the cursor. For each commit that
+used an exception, the cursor records the verified pin and a SHA-256 digest
+of the policy file. To revoke a review, remove its entry by PR. Once it
+lands on main, the next canary excludes all passes that relied on the old
+file from probe reuse, green fallbacks, bisect controls and daily pin
+selection. Even a reason-only edit invalidates those passes. Independent
+passes and pre-policy cursors remain usable.
+
+The canary retests a stale tip automatically. To reconsider an older
+commit, dispatch a new probe with its full SHA as `upstream_ref` against
+the updated main branch. Rerunning an old workflow can reuse its original
+policy snapshot. Daily pin PRs reset the file to `[]`. Clear it in manual
 pin updates too.
