@@ -121,6 +121,8 @@ CPU_FAST_CHECK_STAGE_ORDER = (
     "patch_drift",
     "kernel_port_check",
 )
+# Leave time for the other check and publication within the 60-minute CPU job.
+_PATCH_CHECK_TIMEOUT_S = 600
 VALID_NON_PPU_REPRO_MODES = ("cpu_empty_build", "stub_plugin_cpu")
 VALID_REPRO_KINDS = (
     "cpu_empty_build",
@@ -6689,22 +6691,38 @@ def _is_cpu_check_infra_returncode(
     )
 
 
-def _parse_cpu_drift_report(report: Any) -> tuple[str, int, dict[str, str]]:
+def _parse_cpu_drift_report(
+    report: Any, *, returncode: int | None = None
+) -> tuple[str, int, dict[str, str]]:
     """Extract only the first new target, soft count and opaque cursor data."""
     if not isinstance(report, dict):
         raise ValueError("invalid patch drift report")
     for field in ("removed", "incremental_drifted", "added", "known_soft_drifted"):
         values = report.get(field, [])
-        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        if not isinstance(values, list) or not all(
+            isinstance(v, str) and v.strip() for v in values
+        ):
             raise ValueError(f"invalid patch drift field: {field}")
     candidates = (
         report.get("removed")
         or report.get("incremental_drifted")
         or report.get("added")
-        or ["patch_baseline"]
+        or []
     )
+    soft_count = len(report.get("known_soft_drifted", []))
+    if candidates:
+        status = "incremental_drift"
+    else:
+        status = "known_soft_drift" if soft_count else "clean"
+    # Known soft drift is allowed only when the checker has a prior baseline.
+    if (
+        report.get("status", status) != status
+        or (returncode == 0 and status == "incremental_drift")
+        or (returncode == 1 and status == "clean")
+    ):
+        raise ValueError("inconsistent patch drift report")
     raw = report.get("opaque_fingerprints")
-    if raw is None:
+    if "opaque_fingerprints" not in report:
         named = report.get("fingerprints")
         if not isinstance(named, dict):
             raise ValueError("missing patch drift fingerprints")
@@ -6716,7 +6734,7 @@ def _parse_cpu_drift_report(report: Any) -> tuple[str, int, dict[str, str]]:
         for k, v in raw.items()
     ):
         raise ValueError("invalid patch drift fingerprints")
-    return candidates[0], len(report.get("known_soft_drifted", [])), raw
+    return candidates[0] if candidates else "patch_baseline", soft_count, raw
 
 
 def run_sdk_cpu_fast_check(
@@ -6782,6 +6800,7 @@ def run_sdk_cpu_fast_check(
             ],
             cwd=str(sail_root),
             env=env,
+            timeout=_PATCH_CHECK_TIMEOUT_S,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -6831,21 +6850,33 @@ def run_sdk_cpu_fast_check(
                 drift_cmd,
                 cwd="/tmp",
                 env={**env, "PYTHONPATH": drift_pypath},
+                timeout=_PATCH_CHECK_TIMEOUT_S,
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
             )
+            rc = drift.returncode
+            diagnostic = drift.stdout + "\n" + drift.stderr
             sig = "patch_baseline"
-            if drift.returncode in (0, 1):
-                report = json.loads(drift_json.read_text(encoding="utf-8"))
-                sig, known_soft_count, patch_fingerprints = _parse_cpu_drift_report(
-                    report
-                )
+            if rc in (0, 1):
+                try:
+                    report = json.loads(drift_json.read_text(encoding="utf-8"))
+                    sig, known_soft_count, patch_fingerprints = _parse_cpu_drift_report(
+                        report, returncode=rc
+                    )
+                except RedactionViolationError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    # The sanitizer starts at the last traceback. Append context
+                    # without copying raw report contents or paths into the log.
+                    diagnostic += (
+                        "\nMissing or invalid patch drift report "
+                        f"({type(exc).__name__}, rc={rc})"
+                    )
+                    rc = 2
         finally:
             drift_json.unlink(missing_ok=True)
-        _record_patch_check(
-            "patch_drift", drift.returncode, sig, drift.stderr + "\n" + drift.stdout
-        )
+        _record_patch_check("patch_drift", rc, sig, diagnostic)
 
     def _write_result(
         outcome: ProbeOutcome,
@@ -6865,8 +6896,9 @@ def run_sdk_cpu_fast_check(
             "is_public_plugin_interface": outcome.is_public_plugin_interface,
             "known_soft_drift_count": known_soft_count,
             "patch_checks": _public_patch_checks(patch_checks),
-            "patch_fingerprints": patch_fingerprints,
         }
+        if outcome.status == "pass":
+            payload["patch_fingerprints"] = patch_fingerprints
         if error_summary:
             payload["error_summary"] = error_summary
         if traceback_excerpt:
