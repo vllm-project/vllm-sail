@@ -54,8 +54,10 @@ Baselines are maintained by hand. When hardware, firmware, or SDK changes
 shift the performance envelope, a developer must:
 
 1. From the repository root on the target PPU chip, use an environment with
-   working vLLM, vLLM SAIL and the development requirements. Compare the
-   current measurements against the checked-in baseline:
+   working vLLM, an [editable native vLLM SAIL build](../../../../docs/getting_started/installation.md)
+   and the development requirements. Pytest adds the checkout to its Python
+   import path. Compare the current measurements against the checked-in
+   baseline:
 
    ```bash
    perf_output=$(mktemp -d)
