@@ -21,7 +21,20 @@ def standalone_layer(monkeypatch):
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(current_platform, "is_ppu", lambda: True, raising=False)
+
+    # Restoring an inherited classmethod through the instance leaves a bound
+    # method in its __dict__, shadowing later class-level platform overrides.
+    platform_type = type(current_platform)
+    missing = object()
+    instance_binding = vars(current_platform).get("is_ppu", missing)
+    class_binding = vars(platform_type).get("is_ppu", missing)
+    with monkeypatch.context() as platform_patch:
+        platform_patch.setattr(
+            platform_type, "is_ppu", classmethod(lambda cls: True), raising=False
+        )
+        yield
+    assert vars(current_platform).get("is_ppu", missing) is instance_binding
+    assert vars(platform_type).get("is_ppu", missing) is class_binding
 
 
 @pytest.mark.parametrize("kind", ["merged", "qkv"])
