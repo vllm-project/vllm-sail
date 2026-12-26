@@ -418,6 +418,7 @@ jobs:
       - name: Set the Recipe worker mounts
         id: mounts
         env:
+          PPU_CI_DEEPGEMM_SNAPSHOTS: ${{ inputs.light_perf && vars.PPU_CI_DEEPGEMM_SNAPSHOTS == 'true' }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}

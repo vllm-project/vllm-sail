@@ -30,6 +30,29 @@ def modules(monkeypatch):
     return ppu_recipe, ppu_recipe_light_perf
 
 
+def test_private_deepgemm_cache_per_launch(tmp_path, modules, monkeypatch):
+    _, runner = modules
+    seed = tmp_path / "seed"
+    (seed / "cache").mkdir(parents=True)
+    (seed / "cache/kernel").write_text("shared")
+    monkeypatch.setenv("PPU_CI_DEEPGEMM_SNAPSHOT_ROOT", "/run/deepgemm-snapshots")
+    monkeypatch.setenv("DG_JIT_CACHE_DIR", str(seed))
+    used = []
+
+    def launch(argv, env, log, *, cwd):
+        cache = Path(env["DG_JIT_CACHE_DIR"])
+        assert cache != seed and str(cache) == env["DG_CACHE_DIR"]
+        assert (cache / "cache/kernel").read_text() == "shared"
+        (cache / "cache/kernel").write_text("private")
+        used.append(cache)
+
+    monkeypatch.setattr(runner, "run_benchmark", launch)
+    for name in ("prefill", "decode"):
+        assert runner._launch([name], {}, tmp_path / f"{name}.log", None) is None
+    assert len(set(used)) == 2 and all(not path.exists() for path in used)
+    assert (seed / "cache/kernel").read_text() == "shared"
+
+
 def _write_policy(root, recipe_module, kind):
     policy = recipe_module._load_yaml(POLICY)
     policy["tiers"].pop("model_sanity")

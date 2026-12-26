@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -636,7 +637,19 @@ def _prepare_benchmark(args):
 def _launch(argv, server_env, log_path, cwd):
     env = {**os.environ, **server_env}
     try:
-        with log_path.open("w") as log:
+        with ExitStack() as stack, log_path.open("w") as log:
+            if os.environ.get("PPU_CI_DEEPGEMM_SNAPSHOT_ROOT"):
+                # A worker can launch multiple independent benchmark processes.
+                # Never let one process pre-warm the next one's cache.
+                seed = Path(os.environ["DG_JIT_CACHE_DIR"]) / "cache"
+                private = stack.enter_context(tempfile.TemporaryDirectory())
+                if seed.is_dir():
+                    try:
+                        shutil.copytree(seed, Path(private) / "staged")
+                        (Path(private) / "staged").rename(Path(private) / "cache")
+                    except OSError:
+                        print("DeepGEMM copy unavailable. Using private JIT.", file=log)
+                env["DG_JIT_CACHE_DIR"] = env["DG_CACHE_DIR"] = private
             run_benchmark(argv, env, log, cwd=cwd)
     except BenchmarkOutOfMemory as error:
         print(error, file=sys.stderr)

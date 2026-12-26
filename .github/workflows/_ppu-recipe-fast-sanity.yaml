@@ -411,7 +411,8 @@ jobs:
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
-          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw
+          # Only mount trusted snapshots read-only. Opt out to retain the legacy cache.
+          host_volumes: ${{ vars.PPU_CI_DEEPGEMM_SNAPSHOTS == 'true' && '/nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/operator_cache/deepgemm:/run/deepgemm-snapshots:ro' || '/nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw' }}
           container_options: |
             shm_size: 32Gi
           command: |

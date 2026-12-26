@@ -6410,7 +6410,15 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert with_cfg["node_selector"] == "board-type=ZW-M890P"
         assert with_cfg["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
         assert with_cfg["default_nas_mounts"] == "none"
-        assert with_cfg.get("host_volumes") == expected_vols
+        if filename == "_ppu-recipe-fast-sanity.yaml":
+            volumes = with_cfg["host_volumes"]
+            assert expression(volumes, {}) == expected_vols
+            assert expression(volumes, {"vars.PPU_CI_DEEPGEMM_SNAPSHOTS": "true"}) == (
+                "/nas_aisw/datasets:/nas_aisw/datasets:ro,"
+                "/nas_aisw/operator_cache/deepgemm:/run/deepgemm-snapshots:ro"
+            )
+        else:
+            assert with_cfg.get("host_volumes") == expected_vols
         assert with_cfg["source_dir"] == "/workspace/staged"
         timeout = with_cfg["timeout_minutes"]
         if mode == "upstream-reuse":

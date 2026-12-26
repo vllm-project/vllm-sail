@@ -356,6 +356,9 @@ def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():
         assert by_id[step_id]["env"]["LOG_DIR"] == recipe["with"]["log_dir"]
     assert recipe["with"]["default_nas_mounts"] == "none"
     assert recipe["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
+    assert mounts["env"]["PPU_CI_DEEPGEMM_SNAPSHOTS"] == (
+        "${{ inputs.light_perf && vars.PPU_CI_DEEPGEMM_SNAPSHOTS == 'true' }}"
+    )
     assert probe["with"]["image"] == recipe["with"]["image"]
 
 

@@ -196,6 +196,60 @@ Private retention includes the launcher, container and model-server logs that
 were produced, even when a failed recipe did not write a result summary.
 `retained` confirms a private copy, not a complete or comparable GSM8K baseline.
 
+### Shared DeepGEMM snapshots
+
+Set the repository variable `PPU_CI_DEEPGEMM_SNAPSHOTS=true` after provisioning
+`/nas_aisw/operator_cache/deepgemm`. K8s Fast Sanity and Light Perf then
+mount it read-only at `/run/deepgemm-snapshots`. Leave the variable unset to
+keep the existing cache. Model Sanity is unaffected.
+
+SGLang and vLLM SAIL use the same directory layout and offline tools. For each
+`v1/<SAIL SDK build>/<DeepGEMM build>/<board>`, they share one lock, one
+`current` pointer and one history. The board values are `ZW-M890P` (Zhenwu M890)
+and `OAM-810E` (Zhenwu 810E). The reader detects the installed builds, verifies
+each file against the manifest, then restores a private copy. Each Light Perf
+benchmark process starts from its own copy. On a miss or an invalid snapshot,
+DeepGEMM compiles locally. No PR result is published.
+
+To publish from a trusted, validated warmup, run the following from the repository
+root. Use the same storage identity for both frameworks' publishers. They require
+exclusive directory creation across nodes, hard links, relative symlinks and atomic
+rename. Only the offline publisher should have write access. Set `TRUSTED_JIT_DIR`
+to the absolute JIT directory containing `cache/kernel.*/` and `PPU_CI_BOARD`
+to the board used for the warmup. Run the build detection in that same environment.
+
+```bash
+umask 022
+sdk=$(hgcc --version | awk '/^Release version / { print $3; exit }')
+build=$(python3 -Ic 'from importlib.metadata import version; print(version("deep-gemm"))')
+args=(--root /nas_aisw/operator_cache/deepgemm --sdk "$sdk"
+      --version "$build" --board "$PPU_CI_BOARD")
+python3 -IB scripts/ci/publish_deepgemm_snapshot.py "${args[@]}" --publish "$TRUSTED_JIT_DIR"
+```
+
+Under the shared lock, each writer reads the active revision and adds only
+missing native keys. Existing files and digests are retained even if another
+build produced different binary bytes. A `kernel.cu` digest mismatch warns
+and skips that incoming key while other new keys still publish. Repeating
+only existing keys creates no revision. All retained and new files must pass
+verification before the atomic switch of `current`.
+
+The store keeps the active revision and the two newest other published revisions
+per namespace. Failed switches do not consume retention slots. Expired revisions
+move to `.expired` before deletion. The next publication retries deferred cleanup,
+including on a duplicate publish. There is no per-key TTL or automatic eviction
+of other SDK or board directories.
+
+Roll back with the same arguments and a retained revision. The switch applies to
+future restores in both frameworks. Running workers keep their private copies.
+
+```bash
+python3 -IB scripts/ci/publish_deepgemm_snapshot.py "${args[@]}" --rollback v000000000002
+```
+
+Never edit published files in place. If a writer crashes, verify that neither
+framework is publishing before removing a stale `.publishing` directory.
+
 ### Upstream test reuse
 
 [Module inventories and local reproduction](../../tests/upstream_reuse/README.md)

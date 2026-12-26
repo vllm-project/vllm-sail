@@ -87,7 +87,11 @@ PY
         exit 0
     fi
 
-    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+    dg_mount="${dg_cache_root}:${dg_cache_root}:rw"
+    if [[ "${PPU_CI_DEEPGEMM_SNAPSHOTS:-}" == true ]]; then
+        dg_mount=/nas_aisw/operator_cache/deepgemm:/run/deepgemm-snapshots:ro
+    fi
+    volumes="${dataset_root}:${dataset_root}:ro,${dg_mount}"
     if [[ "${PR_CANDIDATE:-false}" == true ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
@@ -99,12 +103,12 @@ PY
             echo 'Missing or invalid scoped PR model mounts from the probe' >&2
             exit 2
         fi
-        volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+        volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_mount}"
         if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
     fi
-    for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
+    for value in "$dataset_root" "$dg_cache_root" "$dg_mount" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
     done
     printf 'volumes=%s\n' "$volumes" >> "${GITHUB_OUTPUT:?}"
@@ -573,7 +577,13 @@ fi
 
 prepare_recipe_environment() {
     dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
-    dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
+    if [[ -d /run/deepgemm-snapshots ]]; then
+        # The worker can write only to its own disposable JIT cache.
+        export PPU_CI_DEEPGEMM_SNAPSHOT_ROOT=/run/deepgemm-snapshots
+        dg_cache_root=$(mktemp -d /tmp/recipe-deepgemm.XXXXXXXX)
+    else
+        dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
+    fi
     if [[ -n "${PPU_CI_RECIPE_HARDWARE:-}" ]]; then
         python -I -B - "${PPU_CI_RECIPE_HARDWARE}" <<'PY'
 import sys

@@ -510,7 +510,10 @@ fi
 
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("revision", ["a" * 40, "local-ci-20261029"])
-def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
+@pytest.mark.parametrize("snapshots", [False, True])
+def test_pr_nightly_mounts_are_scoped_or_refused(
+    tmp_path, external, revision, snapshots
+):
     script = tmp_path / "entrypoint.sh"
     # Relocate the fixed infrastructure roots for the offline fixture, without
     # offering a workflow input or runtime env override for physical host paths.
@@ -597,6 +600,7 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
             "PR_CANDIDATE": "true",
             "MOUNT_LOG_DIR": str(log_dir),
             "MOUNT_JOB_NAME": job.name,
+            "PPU_CI_DEEPGEMM_SNAPSHOTS": str(snapshots).lower(),
         },
         capture_output=True,
         check=True,
@@ -605,7 +609,13 @@ def test_pr_nightly_mounts_are_scoped_or_refused(tmp_path, external, revision):
     hf = dataset / "hf_cache"
     gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
     assert mounts[:2] == [f"{hf}:{hf}:ro", f"{gsm}:{gsm}:ro"]
-    assert mounts[2].endswith(":rw")
+    if snapshots:
+        assert (
+            mounts[2] == "/nas_aisw/operator_cache/deepgemm:/run/deepgemm-snapshots:ro"
+        )
+        assert all(mount.endswith(":ro") for mount in mounts)
+    else:
+        assert mounts[2].endswith(":rw")
     assert mounts[3:] == ([f"{checkpoint}:{checkpoint}:ro"] if external else [])
 
 

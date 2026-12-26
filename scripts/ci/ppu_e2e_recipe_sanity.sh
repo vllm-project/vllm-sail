@@ -247,6 +247,15 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 cd /tmp
 unset PYTHONPATH
 
+# Resolve the installed DeepGEMM build after the wheel overlay and before any
+# workload imports. A missing or unusable snapshot leaves an empty private cache.
+if [[ -n "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT:-}" ]]; then
+    python -IB "${CI_SCRIPT_DIR}/restore_deepgemm_snapshot.py" \
+        --root "${PPU_CI_DEEPGEMM_SNAPSHOT_ROOT}" \
+        --hardware "${PPU_CI_RECIPE_HARDWARE:-}" "${DG_JIT_CACHE_DIR}" ||
+        echo 'DeepGEMM snapshot unavailable. Continuing with private JIT.'
+fi
+
 record_phase platform_check
 python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" "${image_stack}" <<'PY'
 import json
