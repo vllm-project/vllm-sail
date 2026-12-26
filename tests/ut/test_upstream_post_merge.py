@@ -6662,14 +6662,22 @@ def test_reviewed_rc_requalifies_without_losing_independent_controls():
         assert b not in decision["fallback_green_shas"]
 
 
-def test_legacy_drift_report_excludes_reviewed_fingerprints():
+def test_reviewed_drift_report_checks_status_and_returncode():
     report = {
+        "status": "reviewed_drift",
         "reviewed_drifted": ["vllm.reviewed"],
         "fingerprints": {"vllm.reviewed": "a" * 64, "vllm.clean": "b" * 64},
     }
-    assert post_merge._parse_cpu_drift_report(report)[-1] == {
-        post_merge.opaque_target_id("vllm.clean"): "b" * 64
-    }
+    assert post_merge._parse_cpu_drift_report(report, returncode=0) == (
+        "patch_baseline",
+        0,
+        1,
+        {post_merge.opaque_target_id("vllm.clean"): "b" * 64},
+    )
+    with pytest.raises(ValueError, match="inconsistent"):
+        post_merge._parse_cpu_drift_report(report, returncode=1)
+    with pytest.raises(ValueError, match="inconsistent"):
+        post_merge._parse_cpu_drift_report(report | {"status": "clean"}, returncode=0)
 
 
 def test_shared_cpu_failure_revokes_probe_docs_skip_and_pin_bump(tmp_path, cursor_dag):
@@ -9868,6 +9876,19 @@ def cpu_diagnostic_roots(tmp_path, monkeypatch):
     return sail_root, vllm_src
 
 
+@pytest.fixture
+def cpu_patch_probe(tmp_path, cpu_diagnostic_roots):
+    sail, upstream = cpu_diagnostic_roots
+    return partial(
+        post_merge.run_sdk_cpu_fast_check,
+        sail_root=sail,
+        vllm_src=upstream,
+        verified_pin=VERIFIED_PIN,
+        target_sha=_sha(901),
+        output_json=tmp_path / "cpu-result.json",
+    )
+
+
 @pytest.mark.parametrize(
     ("contract_rc", "drift_rc", "limit", "expected_rc", "primary"),
     [
@@ -9885,7 +9906,7 @@ def cpu_diagnostic_roots(tmp_path, monkeypatch):
 )
 def test_cpu_patch_checks_are_independent(
     tmp_path,
-    cpu_diagnostic_roots,
+    cpu_patch_probe,
     monkeypatch,
     capsys,
     contract_rc,
@@ -9894,7 +9915,6 @@ def test_cpu_patch_checks_are_independent(
     expected_rc,
     primary,
 ):
-    sail, upstream = cpu_diagnostic_roots
     result = tmp_path / "cpu-result.json"
     calls = []
     key = post_merge.opaque_target_id("vllm.changed")
@@ -9931,14 +9951,7 @@ def test_cpu_patch_checks_are_independent(
             "check_kernel_manifest_compatibility",
             lambda *a, **kw: kernels.append(True),
         )
-        rc = post_merge.run_sdk_cpu_fast_check(
-            sail_root=sail,
-            vllm_src=upstream,
-            verified_pin=VERIFIED_PIN,
-            target_sha=_sha(901),
-            output_json=result,
-            max_stage=limit,
-        )
+        rc = cpu_patch_probe(max_stage=limit)
     assert calls == (
         ["patch_contracts"] if drift_rc is None else ["patch_contracts", "patch_drift"]
     )
@@ -9953,9 +9966,14 @@ def test_cpu_patch_checks_are_independent(
     assert checks["patch_drift"]["status"] == statuses[drift_rc]
     assert data["known_soft_drift_count"] == int(drift_rc in (0, 1))
     assert data["reviewed_drift_count"] == int(drift_rc in (0, 1))
-    assert data["reviewed_targets"] == (
-        [post_merge.opaque_target_id("vllm.reviewed")] if drift_rc in (0, 1) else []
-    )
+    if expected_rc:
+        assert "patch_fingerprints" not in data
+        assert "reviewed_targets" not in data
+    else:
+        assert data["reviewed_targets"] == (
+            [post_merge.opaque_target_id("vllm.reviewed")] if drift_rc == 0 else []
+        )
+        assert data["patch_fingerprints"] == ({key: "b" * 64} if drift_rc == 0 else {})
     assert not (tmp_path / "patch-drift-eval.json").exists()
     log = capsys.readouterr().err
     assert "/tmp/private" not in log + result.read_text()
@@ -9965,7 +9983,11 @@ def test_cpu_patch_checks_are_independent(
         assert "stage=patch_contracts" in log
     if drift_rc:
         assert "stage=patch_drift" in log
-    if contract_rc == drift_rc == 1:
+    if contract_rc == 1 and drift_rc in (0, 1):
+        accepted = {key: "a" * 64}
+        prior = _record_probe(None, _sha(899), patch_fingerprints=accepted)
+        cursor = tmp_path / "prior.json"
+        cursor.write_text(json.dumps(prior))
         public = tmp_path / "public"
         summary = tmp_path / "summary.md"
         assert (
@@ -9976,6 +9998,7 @@ def test_cpu_patch_checks_are_independent(
                 sail_sha=_sha(900),
                 upstream_sha=_sha(901),
                 cpu_result_json=result,
+                cursor_in=cursor,
                 public_dir=public,
                 step_summary=summary,
             )
@@ -9983,20 +10006,40 @@ def test_cpu_patch_checks_are_independent(
         )
         report = _read_json(public / "public-summary.json")
         assert report["triage"]["stage"] == "patch_contracts"
-        assert report["checks"]["patch_drift"]["target_signature"] == "vllm.changed"
+        assert report["checks"]["patch_drift"] == checks["patch_drift"]
         assert report["checks"]["patch_contracts"]["status"] == "fail"
         assert report["checks"]["reviewed_drift_count"] == 1
         assert "reviewed drift: " in summary.read_text()
-        assert "vllm.changed" in summary.read_text()
+        if drift_rc:
+            assert checks["patch_drift"]["target_signature"] == "vllm.changed"
+            assert "vllm.changed" in summary.read_text()
         assert "vllm.contract" in summary.read_text()
-        assert _read_json(public / "cursor.json")["patch_fingerprints"] == {}
+        updated = _read_json(public / "cursor.json")
+        assert updated["patch_fingerprints"] == accepted
+        assert updated["last_cpu_green_sha"] == prior["last_cpu_green_sha"]
+        assert _read_json(cursor) == prior
 
 
 @pytest.mark.parametrize("contract_rc", [0, 1])
+@pytest.mark.parametrize("drift_rc", [0, 1])
+@pytest.mark.parametrize(
+    ("contents", "error"),
+    [
+        (None, "FileNotFoundError"),
+        ('{"opaque_fingerprints":', "JSONDecodeError"),
+        ('{"opaque_fingerprints": {"private-target": "bogus"}}', "ValueError"),
+    ],
+)
 def test_invalid_drift_report_keeps_contract_result(
-    tmp_path, cpu_diagnostic_roots, monkeypatch, contract_rc
+    tmp_path,
+    cpu_patch_probe,
+    monkeypatch,
+    capsys,
+    contract_rc,
+    drift_rc,
+    contents,
+    error,
 ):
-    sail, upstream = cpu_diagnostic_roots
     result = tmp_path / "cpu-result.json"
     report = tmp_path / "patch-drift-eval.json"
     report.write_text('{"opaque_fingerprints": {}}')
@@ -10006,23 +10049,182 @@ def test_invalid_drift_report_keeps_contract_result(
             return subprocess.CompletedProcess(cmd, contract_rc, "vllm.contract", "")
         if cmd[1].endswith("check_patch_drift.py"):
             assert not report.exists()
-            report.write_text('{"opaque_fingerprints":')
+            if contents is not None:
+                report.write_text(contents)
+            return subprocess.CompletedProcess(
+                cmd,
+                drift_rc,
+                "checking /tmp/private",
+                "Traceback (most recent call last):\n"
+                "ImportError: missing dependency at /tmp/private "
+                "https://build:supersecret@internal.t-head.cn",
+            )
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", run)
-    rc = post_merge.run_sdk_cpu_fast_check(
-        sail_root=sail,
-        vllm_src=upstream,
-        verified_pin=VERIFIED_PIN,
-        target_sha=_sha(901),
-        output_json=result,
-    )
+    rc = cpu_patch_probe()
     assert rc == (1 if contract_rc else 2)
     assert not report.exists()
     data = _read_json(result)
     assert data["stage"] == ("patch_contracts" if contract_rc else "patch_drift")
     assert data["patch_checks"]["patch_drift"]["status"] == "infra_error"
-    assert data["patch_fingerprints"] == {}
+    assert "patch_fingerprints" not in data
+    log = capsys.readouterr().err
+    for channel in (log, result.read_text()):
+        post_merge.assert_zero_sensitive_leaks(channel)
+        for secret in (
+            "supersecret",
+            "internal.t-head.cn",
+            "/tmp/private",
+            "private-target",
+        ):
+            assert secret not in channel
+    if contract_rc:
+        assert data["error_summary"] == "vllm.contract"
+    else:
+        assert data["error_summary"].startswith("ImportError: missing dependency")
+    for diagnostic in (log,) if contract_rc else (log, data["traceback_excerpt"]):
+        assert "ImportError: missing dependency" in diagnostic
+        assert f"rc={drift_rc}" in diagnostic
+        assert "patch drift report" in diagnostic
+        assert error in diagnostic
+
+
+@pytest.mark.parametrize(
+    ("stage", "error"),
+    [
+        ("patch_contracts", OSError),
+        ("patch_contracts", subprocess.TimeoutExpired),
+        ("patch_drift", subprocess.TimeoutExpired),
+    ],
+)
+def test_cpu_patch_checks_record_subprocess_errors(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys, stage, error
+):
+    result = tmp_path / "cpu-result.json"
+    report = tmp_path / "patch-drift-eval.json"
+    calls = []
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        check = "patch_contracts" if cmd[1] == "-m" else "patch_drift"
+        calls.append(check)
+        if check == "patch_drift":
+            report.write_text('{"opaque_fingerprints": {}}')
+        if check == stage:
+            if error is subprocess.TimeoutExpired:
+                assert kwargs["timeout"] > 0
+                raise error(cmd, kwargs["timeout"])
+            raise error("failed to launch /tmp/private")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cpu_patch_probe() == 2
+    assert calls == ["patch_contracts", "patch_drift"]
+    assert not report.exists()
+    data = _read_json(result)
+    assert data["stage"] == stage
+    assert data["status"] == "infra_error"
+    assert "patch_fingerprints" not in data
+    for check in calls:
+        expected = "infra_error" if check == stage else "pass"
+        assert data["patch_checks"][check]["status"] == expected
+    for channel in (capsys.readouterr().err, result.read_text()):
+        assert error.__name__ in channel
+        assert "/tmp/private" not in channel
+        post_merge.assert_zero_sensitive_leaks(channel)
+
+
+def test_cpu_patch_checks_propagate_redaction_violation(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys
+):
+    result = tmp_path / "cpu-result.json"
+    report = tmp_path / "patch-drift-eval.json"
+
+    def run(cmd, **kwargs):
+        if cmd[1].endswith("check_patch_drift.py"):
+            report.write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def reject(*args, **kwargs):
+        raise post_merge.RedactionViolationError("blocked")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(post_merge, "_parse_cpu_drift_report", reject)
+    with pytest.raises(post_merge.RedactionViolationError, match="blocked"):
+        cpu_patch_probe()
+    assert not result.exists()
+    assert not report.exists()
+    assert not capsys.readouterr().err
+
+
+def test_cpu_drift_report_legacy_fingerprints():
+    target = "vllm.changed"
+    sig, count, reviewed, fingerprints = post_merge._parse_cpu_drift_report(
+        {
+            "known_soft_drifted": [target],
+            "fingerprints": {
+                target: "a" * 64,
+                "vllm.added": "additive",
+                "vllm.removed": "missing",
+            },
+        },
+        returncode=0,
+    )
+    assert (sig, count, reviewed) == ("patch_baseline", 1, 0)
+    assert fingerprints == {
+        post_merge.opaque_target_id(target): "a" * 64,
+        post_merge.opaque_target_id("vllm.added"): "additive",
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"incremental_drifted": ["vllm.changed"]},
+        {"status": "incremental_drift"},
+        {"removed": [None]},
+        {"opaque_fingerprints": None, "fingerprints": {}},
+    ],
+)
+def test_cpu_drift_report_rejects_invalid_success(fields):
+    with pytest.raises(ValueError):
+        post_merge._parse_cpu_drift_report(
+            {"opaque_fingerprints": {}, **fields}, returncode=0
+        )
+
+
+def test_cpu_patch_checks_sanitize_targets(
+    tmp_path, cpu_patch_probe, monkeypatch, capsys
+):
+    result = tmp_path / "cpu-result.json"
+    target = "vllm.models.step5.attention"
+    token = "ghp_" + "A" * 20
+    opaque = f"opaque_target:{post_merge.opaque_target_id(target)}"
+
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[1] == "-m":
+            return subprocess.CompletedProcess(cmd, 1, f"vllm.{token}", "")
+        Path(cmd[cmd.index("--json-output") + 1]).write_text(
+            json.dumps({"removed": [target], "fingerprints": {target: "missing"}})
+        )
+        return subprocess.CompletedProcess(cmd, 1, f"REMOVED {target}", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert cpu_patch_probe() == 1
+    data = _read_json(result)
+    assert data["patch_checks"] == {
+        "patch_contracts": {"status": "fail", "target_signature": "patch_contracts"},
+        "patch_drift": {"status": "fail", "target_signature": opaque},
+    }
+    for channel in (capsys.readouterr().err, result.read_text()):
+        assert opaque in channel
+        assert target not in channel
+        assert token not in channel
+        post_merge.assert_zero_sensitive_leaks(channel)
 
 
 def test_public_patch_checks_allowlist():
