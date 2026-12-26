@@ -5724,10 +5724,13 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
                 )
 
     expected = {
-        ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel", "trusted_rel")),
+        ("_ppu-model-tests.yaml", "e2e"): (
+            "runtime",
+            ("source_rel", "trusted_rel", "trusted_host_rel"),
+        ),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
             "runtime",
-            ("source_rel", "trusted_rel", "upstream_rel"),
+            ("source_rel", "trusted_rel", "trusted_host_rel", "upstream_rel"),
         ),
         ("_ppu-recipe-fast-sanity.yaml", "sanity"): (
             "runtime",
@@ -5739,7 +5742,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-upstream-reuse.yaml", "plan"): (
             "runtime",
-            ("source_rel", "trusted_rel", "upstream_rel"),
+            ("source_rel", "trusted_rel", "upstream_rel", "trusted_host_rel"),
         ),
         ("_ppu-upstream-reuse.yaml", "cpu"): (
             "runtime",
@@ -5751,7 +5754,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
-            ("source_rel", "trusted_rel", "upstream_rel"),
+            ("source_rel", "trusted_rel", "trusted_host_rel", "upstream_rel"),
         ),
         ("ppu-accuracy-nightly.yaml", "resolve-image"): (
             "workspace",
@@ -6417,10 +6420,11 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         )
         assert trusted_checkout["uses"].startswith("actions/checkout@")
         assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
-        trusted_files = ["scripts/ci/ppu_k8s_pod_entrypoint.sh"]
-        if mode == "pin-ut":
-            trusted_files.append("scripts/ci/ppu_recipe_retention.py")
-        assert trusted_checkout["with"]["sparse-checkout"].splitlines() == trusted_files
+        assert trusted_checkout["with"]["sparse-checkout"] == (
+            "scripts/ci/ppu_k8s_pod_entrypoint.sh"
+            if mode == "recipe-sanity"
+            else "scripts/ci"
+        )
         assert trusted_checkout["with"]["persist-credentials"] is False
 
         trusted_verify = next(
@@ -6496,7 +6500,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             if s.get("name") == "Collect and validate K8s pod artifacts"
         )
         assert (
-            collect_step.get("if") == "always() && steps.runtime.outcome == 'success'"
+            collect_step.get("if")
+            == "always() && steps.runtime.outcome == 'success' && steps.verify-trusted.outcome == 'success'"
         )
         assert "continue-on-error" not in collect_step
         assert (
@@ -6504,9 +6509,18 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         )
         assert collect_step["env"]["ARTIFACT_MODE"] == mode
         collect_script = collect_step["run"]
-        assert "SAIL_K8S_ARTIFACT_BUNDLE_BEGIN" in collect_script
-        assert "SAIL_K8S_ARTIFACT_BUNDLE_CHUNK" in collect_script
-        assert "O_NOFOLLOW" in collect_script
+        assert (
+            collect_step["env"]["TRUSTED_DIR"]
+            == "${{ steps.runtime.outputs.trusted_host }}"
+        )
+        assert (
+            collect_script.strip()
+            == 'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_k8s_recipe_collect.py"'
+        )
+        collector = (ROOT / "scripts/ci/ppu_k8s_recipe_collect.py").read_text()
+        assert "SAIL_K8S_ARTIFACT_BUNDLE_BEGIN" in collector
+        assert "SAIL_K8S_ARTIFACT_BUNDLE_CHUNK" in collector
+        assert "O_NOFOLLOW" in collector
 
         if filename == "_ppu-recipe-fast-sanity.yaml":
             host_checkout = next(
@@ -6514,16 +6528,9 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             )
             assert (
                 host_checkout["with"]["ref"]
-                == "${{ github.event_name == 'pull_request' && github.event.repository.default_branch || github.sha }}"
+                == "${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha }}"
             )
-            assert (
-                "scripts/ci/ppu_recipe_retention.py"
-                in host_checkout["with"]["sparse-checkout"]
-            )
-            assert (
-                "scripts/ci/ppu_recipe_diagnostics.py"
-                in host_checkout["with"]["sparse-checkout"]
-            )
+            assert host_checkout["with"]["sparse-checkout"] == "scripts/ci"
             retain_step = next(s for s in steps if s.get("id") == "retain")
             assert collect_step.get("id") == "collect"
             assert (
@@ -6540,6 +6547,99 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                 == "${{ steps.runtime.outputs.trusted_host }}"
             )
             assert "PPU_CI_SOURCE_DIR" not in publish_step["env"]
+
+
+@pytest.mark.parametrize(
+    "name,job_id",
+    [
+        ("_ppu-pin-ut.yaml", "pin-unit-tests"),
+        ("_ppu-model-tests.yaml", "e2e"),
+        ("_ppu-recipe-fast-sanity.yaml", "sanity"),
+        ("_ppu-upstream-reuse.yaml", "plan"),
+        ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
+    ],
+)
+@pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
+def test_k8s_host_helpers_use_isolated_trusted_checkout(tmp_path, name, job_id, event):
+    job = workflow(name)["jobs"][job_id]
+    steps = job["steps"]
+    runtime = find_step(steps, id="runtime")
+    output = tmp_path / "paths"
+    run_shell(
+        runtime["run"],
+        env={
+            **os.environ,
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_WORKSPACE": str(tmp_path),
+            "RUNNER_TEMP": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "PR_MODE": "true",
+            "READY_EPOCH": "",
+        },
+        output=output,
+        strict=True,
+        check=True,
+    )
+    paths = read_github_file(output)
+    preview = event == "pull_request"
+    host = Path(paths["trusted_host"])
+    if preview or name == "_ppu-recipe-fast-sanity.yaml":
+        assert host == tmp_path / paths["trusted_host_rel"]
+        assert host not in (Path(paths["source"]), Path(paths["trusted"]))
+        checkout = next(
+            s
+            for s in checkouts(job)
+            if s["with"].get("path") == "${{ steps.runtime.outputs.trusted_host_rel }}"
+        )
+        if name != "_ppu-recipe-fast-sanity.yaml":
+            assert checkout["if"] == "github.event_name == 'pull_request'"
+            assert (
+                checkout["with"]["ref"]
+                == "refs/heads/${{ github.event.repository.default_branch }}"
+            )
+    else:
+        assert host == Path(paths["trusted"])
+        checkout = next(
+            s
+            for s in checkouts(job)
+            if s["with"].get("path") == "${{ steps.runtime.outputs.trusted_rel }}"
+        )
+        assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["sparse-checkout"] == "scripts/ci"
+    if job_id == "upstream-reuse":
+        return
+    image = find_step(steps, id="runtime-image")
+    ci = host / "scripts/ci"
+    ci.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/ci/ppu_ci_images.py", ci)
+    repo = "registry.example:5050/test/image"
+    (ci / "ppu_ci_images.json").write_text(
+        json.dumps({"schema": 1, "runtime_image": repo + ":v0.34.0"})
+    )
+    digest = "" if preview else "sha256:" + "b" * 64
+    env_file = tmp_path / "env"
+    out_file = tmp_path / "out"
+    result = run_shell(
+        image["run"],
+        env={
+            **os.environ,
+            "TRUSTED_DIR": str(host),
+            "PR_IMAGE_DIGEST": digest,
+            "GITHUB_ENV": str(env_file),
+            "PPU_CI_RUNTIME_IMAGE_TAG": "ignored",
+            "PPU_CI_RUNTIME_IMAGE_REPO": "untrusted.example/other",
+        },
+        output=out_file,
+        strict=True,
+        check=True,
+    )
+    expected = repo + (("@" + digest) if digest else ":v0.34.0")
+    assert read_github_file(out_file) == {"image": expected}
+    assert read_github_file(env_file) == {"PPU_CI_RUNTIME_IMAGE": expected}
+    assert not result.stdout and not result.stderr
 
 
 def test_no_bare_metal_workflow_or_scheduler_remains():
@@ -6591,6 +6691,25 @@ def test_no_bare_metal_workflow_or_scheduler_remains():
                 "serve.log": b"E2E SMOKE PASS\n",
             },
             {},
+        ),
+        (
+            "_ppu-recipe-fast-sanity.yaml",
+            "sanity",
+            {"id": "collect"},
+            {"results/summary.json": b"{}", "provenance.json": b"{}"},
+            {"provenance.json": b"{}"},
+        ),
+        (
+            "_ppu-recipe-model-sanity.yaml",
+            "sanity",
+            {"id": "collect"},
+            {
+                "results/summary.json": b"{}",
+                "provenance.json": b"{}",
+                "runtime-fingerprint.json": b"{}",
+                "results/gsm8k.pending-review.json": b"{}",
+            },
+            {"results/summary.json": b"{}", "provenance.json": b"{}"},
         ),
         (
             "upstream-canary.yaml",
@@ -6647,6 +6766,10 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
                 **os.environ,
                 "TRUSTED_DIR": str(ROOT),
                 "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+                "TIER": "model_sanity"
+                if wf_file == "_ppu-recipe-model-sanity.yaml"
+                else "fast_sanity",
+                "OCCUPIED_HOURS": "1.75",
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(log_dir),
                 "JOB_NAME": "job-1",
@@ -6665,8 +6788,19 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         assert p.is_file() and not p.is_symlink()
         assert p.read_bytes() == content
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
-    if bisect:
-        assert list(art_ok.iterdir()) == [art_ok / "bisect-result.json"]
+    expected = set(valid_files)
+    if wf_file == "_ppu-upstream-reuse.yaml":
+        expected.add("reuse/cluster-hours.txt")
+        assert (art_ok / "reuse/cluster-hours.txt").read_bytes() == b"1.75"
+    elif wf_file == "_ppu-model-tests.yaml":
+        expected.add("runtime.log")
+    elif not bisect and wf_file != "_ppu-pin-ut.yaml":
+        expected.update({"launcher.log", "runtime.log"})
+    assert {
+        p.relative_to(art_ok).as_posix() for p in art_ok.rglob("*") if p.is_file()
+    } == expected
+    if "runtime.log" in expected:
+        assert (art_ok / "runtime.log").read_bytes() == b"hello\n"
 
     # 2. Missing bundle fails closed on success, allowed on worker failure.
     res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")
@@ -7015,6 +7149,7 @@ def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(
         ["bash", "-euo", "pipefail", "-c", collect["run"]],
         env={
             **os.environ,
+            "TRUSTED_DIR": str(ROOT),
             "ARTIFACT_MODE": "pin-ut",
             "ART_NONCE": nonce,
             "LOG_DIR": str(log_dir),
@@ -7594,7 +7729,8 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
             ["bash", "-euo", "pipefail", "-c", collect["run"]],
             env={
                 **os.environ,
-                "PPU_CI_SOURCE_DIR": str(ROOT),
+                "TRUSTED_DIR": str(ROOT),
+                "PPU_CI_SOURCE_DIR": str(tmp_path / "untrusted"),
                 "ARTIFACT_MODE": "ppu-probe-bisect",
                 "ART_NONCE": nonce,
                 "LOG_DIR": str(log_dir),
