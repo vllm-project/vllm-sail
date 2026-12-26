@@ -30,6 +30,10 @@ on:
         description: Validated matrix for the requested PR Nightly cases
         type: string
         default: ""
+      nightly_matrix:
+        description: Ordered model sanity jobs resolved by Nightly at the target SHA
+        type: string
+        default: ""
       light_perf_matrix:
         description: Light Perf jobs resolved by the Nightly selector at the target SHA
         type: string
@@ -101,7 +105,7 @@ jobs:
       # The selected revision can predate the bootstrap helper.
       - name: Check out selector bootstrap
         id: bootstrap-checkout
-        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
+        if: inputs.selected_matrix == '' && inputs.nightly_matrix == '' && inputs.light_perf_matrix == ''
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -110,7 +114,7 @@ jobs:
           path: .ppu-bootstrap
           persist-credentials: false
       - name: Install Recipe selector dependency
-        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
+        if: inputs.selected_matrix == '' && inputs.nightly_matrix == '' && inputs.light_perf_matrix == ''
         run: bash .ppu-bootstrap/scripts/ci/ppu_ci_pyyaml.sh
 
       - name: Check out vLLM SAIL
@@ -136,6 +140,7 @@ jobs:
           WHEEL_SHA: ${{ inputs.wheel_source_sha }}
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           SELECTED_MATRIX: ${{ inputs.selected_matrix }}
+          NIGHTLY_MATRIX: ${{ inputs.nightly_matrix }}
           LIGHT_PERF_MATRIX: ${{ inputs.light_perf_matrix }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
@@ -154,6 +159,7 @@ jobs:
             test "${SKIP_WHEEL_BUILD:-false}" = false
             test -n "$MODELS"
             test -z "$SELECTED_MATRIX"
+            test -z "${NIGHTLY_MATRIX:-}"
           else
             test -z "${LIGHT_PERF_MATRIX:-}"
           fi
@@ -210,14 +216,20 @@ jobs:
               raise SystemExit("Light Perf matrix does not match the selected policies")
           print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
-          elif [[ -n "${SELECTED_MATRIX:-}" ]]; then
+          elif [[ -n "${SELECTED_MATRIX:-}${NIGHTLY_MATRIX:-}" ]]; then
             python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
           import json
           import os
 
           try:
               expected = [m for m in os.environ["MODELS"].split(",") if m]
-              entries = json.loads(os.environ["SELECTED_MATRIX"])["include"]
+              nightly = os.environ.get("NIGHTLY_MATRIX")
+              if nightly and os.environ.get("SELECTED_MATRIX"):
+                  raise ValueError
+              entries = json.loads(nightly or os.environ["SELECTED_MATRIX"])["include"]
+              if nightly and not expected:
+                  # Full M890 selections leave models blank.
+                  expected = [entry["key"] for entry in entries]
               if (
                   not expected
                   or len(expected) != len(set(expected))
@@ -230,7 +242,7 @@ jobs:
               ):
                   raise ValueError
           except (ValueError, KeyError, TypeError, RecursionError):
-              raise SystemExit("Expected a matrix matching the requested PR Nightly cases.") from None
+              raise SystemExit("Expected a matrix matching the requested Nightly cases.") from None
           print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
           else
@@ -477,15 +489,15 @@ jobs:
           PPU_CI_SKIP_WHEEL_INSTALL: ${{ inputs.skip_wheel_build }}
           PPU_CI_RUNTIME_IMAGE_DIGEST: ${{ steps.runtime-image.outputs.digest }}
           PPU_CI_QUEUE_S: ${{ steps.runtime.outputs.queue_s }}
-          SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && '195' || '110') || '' }}
+          SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (matrix.model.recipe_timeout_minutes || 110) || '' }}
         with:
           namespace: ppu-sched
           nnodes: 0
           nproc_per_node: ${{ matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 120 || 210 }}
-          execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 210 || 120 }}
+          timeout_minutes: ${{ matrix.model.queue_timeout_minutes || 210 }}
+          execution_timeout_minutes: ${{ matrix.model.execution_timeout_minutes || 120 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none

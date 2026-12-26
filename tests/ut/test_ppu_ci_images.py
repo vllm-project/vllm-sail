@@ -441,6 +441,8 @@ def test_tag_only_resolves_even_with_pinned_runner_image(monkeypatch):
         ("", ":v0.34.0-build"),
         ("main", ":v0.34.0-build"),
         ("v0.34.0", ":release-runner"),
+        ("v0.35.0", ":v0.34.0-build"),
+        ("v0.36.0", ":v0.34.0-build"),
     ],
 )
 def test_version_specific_runner_overrides(version, expected, monkeypatch):
@@ -462,7 +464,7 @@ def test_version_specific_runner_overrides(version, expected, monkeypatch):
 @pytest.mark.parametrize(
     "env",
     [
-        {"PPU_CI_RUNTIME_VERSION": "v0.35.0"},
+        {"PPU_CI_RUNTIME_VERSION": "v0.35.0-rc"},
         {"PPU_CI_RUNTIME_VERSION": "MAIN"},
         {
             "PPU_CI_RUNTIME_VERSION": "v0.34.0",

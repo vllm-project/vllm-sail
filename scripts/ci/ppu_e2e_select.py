@@ -214,6 +214,7 @@ def _recipe_entries(
             f"unknown recipe policy key(s): {', '.join(unknown)}; available: {available}"
         )
     selected_keys = requested if requested else list(by_slug)
+    overrides = ppu_recipe.model_sanity_overrides() if tier == "model_sanity" else {}
     for slug in selected_keys:
         pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
@@ -234,6 +235,15 @@ def _recipe_entries(
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
         rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
+        schedule = {}
+        if tier == "model_sanity":
+            model_tier = pol_doc["tiers"][tier]
+            if slug in overrides and "scheduling" not in model_tier:
+                schedule = overrides[slug]
+            else:
+                schedule = ppu_recipe.model_sanity_schedule(
+                    model_tier, context=str(pol_path)
+                )
         rec_doc = ppu_recipe._load_yaml(rec_path)
         ppu_recipe.validate_serving_recipe_structure(
             rec_doc, context=str(rec_path), validate_expansions=False
@@ -281,6 +291,7 @@ def _recipe_entries(
                     "golden_model_key": resolved["golden_model_key"],
                     "ppu_count": int(resolved["ppu_count"]),
                     "config_digest": resolved["config_digest"],
+                    **schedule,
                     **(
                         {"preset": resolved["preset"]}
                         if resolved["preset"] is not None
