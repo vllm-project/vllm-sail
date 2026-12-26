@@ -25,10 +25,10 @@ One JSON document holds every metric of that suite for that chip; see
 
 ## Generated kernel baselines
 
-Capture baseline numbers on the target PPU chip. The first benchmark run
-produces a candidate JSON file for review. The command below writes candidates
-outside the checkout. The local `.gitignore` also excludes new JSON files
-under this directory from normal staging.
+Capture baseline numbers on the target PPU chip. The benchmark records
+pending entries for metrics missing from its input baseline. The commands
+below write their output outside the checkout. The local `.gitignore` also
+excludes new JSON files under this directory from normal staging.
 
 ## Promotion flow
 
@@ -41,7 +41,9 @@ under this directory from normal staging.
    JSON into `baselines/<chip>/<suite>.json`, flips `status` to `"confirmed"`
    and commits it with `git add -f` (baselines are **never** auto-committed —
    the `-f` is the deliberate human act).
-3. **Steady state** — every run compares against the confirmed baseline:
+3. **Steady state** — the benchmark compares against the confirmed baseline
+   using the default bands below. The [baseline store](../_baseline_store.py)
+   applies a noise floor and adjusts the bands for higher CV measurements.
    * relative regression `> 10%` → `WARN` in the report,
    * relative regression `> 25%` → `FAIL` in pytest,
    * a still-`pending` metric keeps reporting `PENDING`.
@@ -52,7 +54,8 @@ Baselines are maintained by hand. When hardware, firmware, or SDK changes
 shift the performance envelope, a developer must:
 
 1. From the repository root on the target PPU chip, use an environment with
-   working vLLM, vLLM SAIL and the development requirements:
+   working vLLM, vLLM SAIL and the development requirements. Compare the
+   current measurements against the checked-in baseline:
 
    ```bash
    perf_output=$(mktemp -d)
@@ -61,9 +64,20 @@ shift the performance envelope, a developer must:
        --baseline-output-root="$perf_output/baselines"
    ```
 
-2. Read `$perf_output/report/kernel/perf_report.md` and the candidate JSON at
-   `$perf_output/baselines/<chip>/kernel.json`.
-3. Review the numbers against the hardware spec and prior baseline.
+2. Read `$perf_output/report/kernel/perf_report.md`. The comparison output
+   preserves the stored medians for existing metrics. To capture a fresh
+   candidate, use an empty input directory and a separate output path:
+
+   ```bash
+   mkdir -p "$perf_output/empty"
+   VLLM_SAIL_PERF_REPORT_DIR="$perf_output/capture-report" \
+     python -m pytest tests/e2e/perf/test_kernel_perf.py -m perf -q -rs \
+       --baseline-root="$perf_output/empty" \
+       --baseline-output-root="$perf_output/candidates"
+   ```
+
+3. Review `$perf_output/candidates/<chip>/kernel.json` against the hardware
+   spec and prior baseline.
 4. Copy the reviewed JSON into `baselines/<chip>/<suite>.json`, set every
    metric's `status` to `"confirmed"`, and commit via a dedicated PR with
    `git add -f`.
