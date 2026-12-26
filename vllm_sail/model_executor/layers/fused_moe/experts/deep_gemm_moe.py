@@ -73,6 +73,7 @@ from vllm_sail.utils.deep_gemm import (
     m_grouped_fp8_fp4_gemm_nt_nopad,
     m_grouped_fp8_gemm_nt_nopad,
     m_grouped_int8_gemm_nt_nopad,
+    m_grouped_int8_int4_gemm_nt_nopad,
     m_grouped_w4a16_gemm_nt_fused,
     m_grouped_w4a16_gemm_nt_nopad,
     moe_align_block_size,
@@ -477,12 +478,19 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
             quant_dtype = torch.bfloat16
 
         a1q = hidden_states
+        packed_int4 = (
+            quant_dtype == torch.int8 and self.quant_config.weight_quant_dtype == "int4"
+        )
         if self.quant_config.use_mxfp4_w4a16 or self.quant_config.use_int4_w4a16:
             E = w1.size(0)
             K = hidden_states.size(-1)
             N = w2.size(1) * 32
         else:
             E, N, K = w1.size()
+            if packed_int4:
+                K *= 2
+                assert w1.dtype == w2.dtype == torch.uint8
+                assert K == hidden_states.size(-1) and w2.size(2) * 2 == N // 2
             assert w2.size(1) == K
 
         local_num_experts = w1.size(0)
@@ -567,8 +575,13 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
                 experts_for_rows,
             )
         elif quant_dtype == torch.int8:
+            grouped_gemm = (
+                m_grouped_int8_int4_gemm_nt_nopad
+                if packed_int4
+                else m_grouped_int8_gemm_nt_nopad
+            )
             best_config = get_deep_gemm_config(M_sum, N, K, num_groups=E)
-            m_grouped_int8_gemm_nt_nopad(
+            grouped_gemm(
                 (a1q, a1q_scale),
                 (w1, self.w1_scale),
                 mm1_out,
@@ -592,7 +605,7 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
                 a2q.shape[-1],
                 num_groups=E,
             )
-            m_grouped_int8_gemm_nt_nopad(
+            grouped_gemm(
                 (a2q, a2q_scale),
                 (w2, self.w2_scale),
                 mm2_out,

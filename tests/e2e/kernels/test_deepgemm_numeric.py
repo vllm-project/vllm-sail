@@ -374,6 +374,88 @@ def test_m_grouped_int8_gemm_nt_nopad(tokens, experts, n, k):
     ref.assert_close(out, expected, "int8")
 
 
+@pytest.mark.cap80
+def test_mixed_precision_w4_moe(monkeypatch):
+    """Load interleaved INT4 checkpoint bytes and compare both GEMMs to FP32."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    from vllm_sail.model_executor.layers.quantization.mixed_precision_w4 import (
+        MixedPrecisionW4Config,
+        W4AInt8MoEMethod,
+    )
+
+    monkeypatch.delenv("VLLM_SAIL_MOE_BACKEND", raising=False)
+    monkeypatch.delenv("VLLM_PPU_MOE_BACKEND", raising=False)
+    experts, hidden, inter = 4, 2048, 512
+    with set_current_vllm_config(VllmConfig()), torch.device("cuda"):
+        init_workspace_manager(torch.device("cuda", torch.cuda.current_device()))
+        moe = FusedMoEConfig(
+            num_experts=experts,
+            experts_per_token=2,
+            hidden_dim=hidden,
+            intermediate_size=inter,
+            num_local_experts=experts,
+            num_logical_experts=experts,
+            activation=MoEActivation.SILU,
+            device="cuda",
+            routing_method=RoutingMethodType.Default,
+            moe_parallel_config=FusedMoEParallelConfig(
+                tp_size=1,
+                pcp_size=1,
+                dp_size=1,
+                ep_size=1,
+                sp_size=1,
+                tp_rank=0,
+                pcp_rank=0,
+                dp_rank=0,
+                ep_rank=0,
+                use_ep=False,
+                all2all_backend="allgather_reducescatter",
+                enable_eplb=False,
+            ),
+            in_dtype=torch.bfloat16,
+            moe_backend="ppu_deep_gemm",
+        )
+        method = W4AInt8MoEMethod(MixedPrecisionW4Config(), moe)
+        layer = torch.nn.Module()
+        layer.activation = moe.activation
+        layer.global_num_experts = experts
+        layer.expert_map = None
+        layer.apply_router_weight_on_input = False
+        layer._expert_routing_tables = lambda: None
+        method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
+        generator = _generator(301)
+        # Checkpoint byte order within one 32-element K group.
+        order = torch.tensor([0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15])
+        weights = []
+        for name in ("w13", "w2"):
+            packed = getattr(layer, name + "_weight")
+            scale = getattr(layer, name + "_weight_scale")
+            e, n, k_half = packed.shape
+            values = torch.randint(-8, 8, (e, n, 2 * k_half), generator=generator)
+            plain = ref.pack_int4_along_last(values)
+            packed.copy_(plain.view(-1, 16).index_select(1, order).view_as(packed))
+            scale.uniform_(0.002, 0.006, generator=generator)
+            weights.append(values.float() * scale)
+
+        x = _randn(4, hidden, seed=302)
+        ids = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 3]], dtype=torch.int32)
+        routing = torch.tensor([[0.25, 0.75]] * 4, dtype=torch.float32)
+        expected = ref.ref_moe(x, *weights, routing, ids)
+        method.process_weights_after_loading(layer)
+        assert method.supports_internal_mk
+        actual = method.apply(layer, x, routing, ids, None, None)
+        assert actual.shape == expected.shape and actual.dtype == torch.bfloat16
+        assert ((actual.float() - expected).norm() / expected.norm()).item() < 0.05
+
+
 # ---------------------------------------------------------------------------
 # w8a8 fp8 (ZW-890P only)
 # ---------------------------------------------------------------------------

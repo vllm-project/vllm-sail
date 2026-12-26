@@ -30,7 +30,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
@@ -178,6 +178,54 @@ class MixedPrecisionW4Config(QuantizationConfig):
         return None
 
 
+def _plain_int4_weights(weight: torch.Tensor) -> torch.Tensor:
+    """Undo the checkpoint's two-byte transpose within each group of 32 values."""
+    if weight.dtype != torch.int8 or weight.shape[-1] % 16:
+        raise ValueError(
+            "mixed_precision_w4 requires packed int8 weights with K % 32 == 0"
+        )
+    groups = weight.view(torch.uint8).unflatten(-1, (-1, 4, 2, 2))
+    return groups.transpose(-3, -2).reshape(weight.shape).contiguous()
+
+
+def _validate_w4a8_backend(moe: FusedMoEConfig) -> None:
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
+    )
+    from vllm.platforms import current_platform
+
+    from vllm_sail import envs
+    from vllm_sail.utils.deep_gemm import has_deep_gemm_api, is_deep_gemm_supported
+
+    if (
+        not current_platform.is_ppu()
+        or not current_platform.is_device_capability((8, 0))
+        or moe.in_dtype != torch.bfloat16
+        or moe.activation_format != FusedMoEActivationFormat.Standard
+        or moe.activation != MoEActivation.SILU
+        or moe.has_bias
+        or moe.is_lora_enabled
+        or moe.dp_size != 1
+        or moe.ep_size != 1
+    ):
+        raise ValueError(
+            "mixed_precision_w4 DeepGEMM requires Zhenwu 810E, BF16, standard "
+            "activations, SiLU, DP=EP=1 and no expert bias or LoRA."
+        )
+    if envs.VLLM_SAIL_MOE_BACKEND not in (None, "deepgemm"):
+        raise ValueError(
+            "mixed_precision_w4 DeepGEMM conflicts with VLLM_SAIL_MOE_BACKEND."
+        )
+    if not is_deep_gemm_supported() or not all(
+        has_deep_gemm_api(api)
+        for api in ("preprocess_a8w4_weight", "m_grouped_int8_int4_gemm_nt_nopad")
+    ):
+        raise RuntimeError(
+            "mixed_precision_w4 requires SAIL DeepGEMM with preprocess_a8w4_weight "
+            "and m_grouped_gemm_int8_int4_bf16_nt_nopad enabled."
+        )
+
+
 class W4AInt8MoEMethod(FusedMoEMethodBase):
     """MoE method for W4 quantization.
     Supports INT4 weights for expert layers with TensorRT-LLM unpacking.
@@ -188,6 +236,9 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         self.quant_config = quant_config
         self.ep_size = moe.ep_size
         self.ep_rank = moe.ep_rank
+        self.use_deep_gemm = moe.moe_backend == "ppu_deep_gemm"
+        if self.use_deep_gemm:
+            _validate_w4a8_backend(moe)
 
     def create_weights(
         self,
@@ -198,6 +249,13 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if self.use_deep_gemm and (
+            hidden_size % 32 or intermediate_size_per_partition % 32
+        ):
+            raise ValueError(
+                "mixed_precision_w4 DeepGEMM requires both GEMM K dimensions "
+                "to be divisible by 32."
+            )
         # INT4 packed weights for w13 (gate_up_proj) - column parallel
         w13_weight = torch.nn.Parameter(
             torch.empty(
@@ -247,7 +305,10 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         layer.w2_input_scale = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """for quant model with acext a8w4 preprocessing"""
+        if self.use_deep_gemm:
+            self._init_deep_gemm_kernel(layer)
+            return
+
         w13_weight = layer.w13_weight
         w13_weight_shape = w13_weight.shape
         w13_weight = w13_weight.view(
@@ -268,10 +329,38 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         # [E, intermediate, hidden_size // 2]
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
 
+    def _init_deep_gemm_kernel(self, layer: RoutedExperts) -> None:
+        from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+
+        from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+            PPUDeepGemmExperts,
+        )
+        from vllm_sail.utils.deep_gemm import preprocess_a8w4_weight
+
+        self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        self.moe_kernel = make_moe_kernel(
+            self.moe_quant_config,
+            self.moe,
+            PPUDeepGemmExperts,
+            routing_tables=layer._expert_routing_tables(),
+        )
+        for name in ("w13_weight", "w2_weight"):
+            packed = _plain_int4_weights(getattr(layer, name))
+            replace_parameter(layer, name, preprocess_a8w4_weight(packed))
+
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
-        return None
+        if not self.use_deep_gemm:
+            return None
+        return FusedMoEQuantConfig.make(
+            quant_dtype=torch.int8,
+            weight_dtype="int4",
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            per_act_token_quant=True,
+            per_out_ch_quant=True,
+        )
 
     def apply(
         self,
@@ -282,6 +371,20 @@ class W4AInt8MoEMethod(FusedMoEMethodBase):
         shared_experts: "SharedExperts | None",
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if self.moe_kernel is not None:
+            return self.moe_kernel.apply(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                activation=layer.activation,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
         from vllm_sail.utils.acext import load_acext
 
         load_acext()
