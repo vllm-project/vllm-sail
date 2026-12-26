@@ -3,10 +3,10 @@
 # Container entrypoint executed inside K8s PPU worker pods via cluster-run.
 set -Eeuo pipefail
 
-mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts}
+mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts|recipe-fast-mounts}
 dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
-if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
+if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == recipe-fast-mounts ]]; then
     hf_home="${dataset_root}/hf_cache"
     gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
     valid_checkpoint_path() {
@@ -14,14 +14,18 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
             "$1" != */ && "$1" != *//* && "$1/" != *'/../'* && "$1/" != *'/./'* ]]
     }
 
+    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
+        [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
+        model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
+    fi
+
     # Only the trusted probe has the full read-only dataset mount. It emits
     # the extra checkpoint path, if needed, into the private worker log.
     if [[ "$mode" == recipe-mount-probe ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || exit 2
-        [[ "$MODEL_ID" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || exit 2
-        model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
         rev=''
-        if [[ ! -d "$gsm" || ! -d "$hf_home" ]]; then
+        catalog_only=false
+        if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
             echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
             exit 2
         fi
@@ -29,8 +33,12 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts ]]; then
             [[ "$rev" =~ ^([0-9a-f]{40}|local-ci-[0-9]{8})$ ]] &&
             snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
-            :
+            if [[ "${TIER:-}" == fast_sanity ]]; then
+                # Never bind a model directory that aliases a broader NAS tree.
+                [[ "$(realpath "$model_cache")" == "$model_cache" ]] || exit 2
+            fi
         elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
+            catalog_only=true
             SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
             if ! snapshot=$(python3 -I -B - "$MODEL_ID" "${dataset_root}/checkpoints" "${SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" <<'PY'
 import json
@@ -76,6 +84,10 @@ PY
             exit 2
         fi
         if [[ "$snapshot" == "$hf_home/"* ]]; then
+            if [[ "${TIER:-}" == fast_sanity && "$snapshot" != "$model_cache/"* ]]; then
+                echo 'Snapshot points outside the selected model cache' >&2
+                exit 2
+            fi
             snapshot=-
         else
             if ! valid_checkpoint_path "$snapshot"; then
@@ -83,23 +95,37 @@ PY
                 exit 2
             fi
         fi
+        if [[ "${TIER:-}" == fast_sanity && "$catalog_only" == true ]]; then
+            snapshot="catalog:$snapshot"
+        fi
         printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
         exit 0
     fi
 
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
-    if [[ "${PR_CANDIDATE:-false}" == true ]]; then
+    [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
+    if [[ "$PR_CANDIDATE" == true ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
         log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
         prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
         if [[ ! -f "$log_file" || -L "$log_file" ]] ||
             ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
-            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "$snapshot"; }; then
+            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "${snapshot#catalog:}"; }; then
             echo 'Missing or invalid scoped PR model mounts from the probe' >&2
             exit 2
         fi
-        volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+        if [[ "$mode" == recipe-fast-mounts ]]; then
+            volumes="${dg_cache_root}:${dg_cache_root}:ro"
+            if [[ "$snapshot" == catalog:* ]]; then
+                snapshot="${snapshot#catalog:}"
+            else
+                volumes+=",${model_cache}:${model_cache}:ro"
+            fi
+        else
+            [[ "$snapshot" != catalog:* ]] || exit 2
+            volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+        fi
         if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
@@ -587,6 +613,44 @@ if not actual or any(capability != expected for capability in actual):
 PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
+    if [[ "$mode" == recipe-sanity && "${TIER:-fast_sanity}" == fast_sanity &&
+          "$PPU_CI_REQUIRE_PR_ARTIFACT" == true ]]; then
+        # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
+        # to checkpoints so the offline asset resolver finds the same path.
+        mkdir -p "$HF_HOME/hub"
+        # Seed writable local files, never links into the read-only NAS.
+        # Publish only complete files. A slow or oversized cache may supply
+        # partial coverage, and misses can still compile into the local tree.
+        local cache
+        cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
+        mkdir "$cache/warm"
+        if ! timeout 10s python3 -IS - "$dg_cache_root" "$cache" <<'PY'
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+source, cache = map(Path, sys.argv[1:])
+budget = 512 * 1024 * 1024
+temporary = cache / "pending"
+for root, _, files in os.walk(source):
+    dest = cache / "warm" / Path(root).relative_to(source)
+    dest.mkdir(exist_ok=True)
+    for name in files:
+        path = Path(root) / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > budget:
+            continue
+        budget -= info.st_size
+        shutil.copyfile(path, temporary)
+        temporary.replace(dest / name)
+PY
+        then
+            rm -f -- "$cache/pending"
+        fi
+        dg_cache_root="$cache/warm"
+    fi
     [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
     [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1

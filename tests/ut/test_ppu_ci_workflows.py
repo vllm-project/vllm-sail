@@ -1134,9 +1134,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         assert call["outputs"][key]["value"] == f"${{{{ jobs.build.outputs.{key} }}}}"
     assert "if" not in build
     package = next(
-        step
-        for step in build["steps"]
-        if "bash scripts/ci/build_ppu_wheels.sh" in step.get("run", "")
+        step for step in build["steps"] if "build_ppu_wheels.sh" in step.get("run", "")
     )
     assert (
         package["env"]["VLLM_SAIL_SANITIZE_PUBLIC_BUILD"]
@@ -1163,18 +1161,34 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
     assert image_id["continue-on-error"] is True
     assert build["steps"].index(image_id) < build["steps"].index(checkouts(build)[0])
     role = next(step for step in build["steps"] if step.get("id") == "donor-checkout")
-    assert role["if"] == "inputs.resolve_native_donors"
-    assert role["continue-on-error"] is True
-    assert role["with"]["ref"] == "${{ github.sha }}"
+    assert "if" not in role and "continue-on-error" not in role
+    assert role["with"]["path"] == "trusted"
+    assert role["with"]["ref"] == (
+        "${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha }}"
+    )
     assert role["with"]["persist-credentials"] is False
     select = next(step for step in build["steps"] if step.get("id") == "donors")
-    assert select["if"] == "steps.donor-checkout.outcome == 'success'"
+    assert select["if"] == "inputs.resolve_native_donors"
     assert select["continue-on-error"] is True
-    assert select["env"]["WORKFLOW_SHA"] == "${{ github.sha }}"
-    assert select["run"].splitlines() == [
-        'test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$WORKFLOW_SHA"',
-        "python3 -m scripts.ci.ppu_wheel_donors",
-    ]
+    verify = find_step(build["steps"], id="trusted")
+    assert verify["working-directory"] == select["working-directory"] == "trusted"
+    assert "rev-parse HEAD" in verify["run"]
+    assert "steps.donor-checkout.outputs.commit" in verify["env"]["EXPECTED_SHA"]
+    assert select["run"] == "python3 -m scripts.ci.ppu_wheel_donors"
+    candidate = find_step(build["steps"], name="Check out vLLM SAIL")
+    assert candidate["with"]["path"] == package["working-directory"] == "candidate"
+    assert build["steps"].index(verify) < build["steps"].index(select)
+    assert build["steps"].index(select) < build["steps"].index(candidate)
+    assert (
+        'bash ../trusted/scripts/ci/build_ppu_wheels.sh --source-dir "$PWD"'
+        in package["run"]
+    )
+    assert (
+        package["env"]["EXPECTED_SAIL_COMMIT"] == "${{ steps.source.outputs.commit }}"
+    )
+    for step in build["steps"]:
+        assert "${{" not in step.get("run", "")
+        assert "${{" not in step.get("with", {}).get("script", "")
     assert select["env"]["CANDIDATE_SHA"] == "${{ inputs.pr_head_sha || github.sha }}"
     assert select["env"]["DEFAULT_BRANCH"] == DEFAULT_BRANCH
     downloads = [
@@ -1208,6 +1222,42 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         assert package["env"][f"SOURCE_{str(slot).upper()}"] == (
             f"${{{{ steps.donor-{slot}.outcome == 'success' && steps.donors.outputs.source_{slot} || '' }}}}"
         )
+
+
+def test_fast_sanity_only_trusted_probe_sees_dataset_root():
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    probe = find_step(steps, id="mount-probe")
+    mounts = find_step(steps, id="mounts")
+    worker = find_step(steps, id="recipe")
+    assert probe["if"] == "inputs.pr_mode"
+    assert probe["uses"] == worker["uses"] == EXPECTED_CLUSTER_RUN_USES
+    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
+    assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
+    assert probe["with"]["command"].strip().endswith(" recipe-mount-probe")
+    assert probe["env"]["TIER"] == worker["env"]["TIER"] == "fast_sanity"
+    assert (
+        probe["env"]["MODEL_ID"]
+        == mounts["env"]["MODEL_ID"]
+        == worker["env"]["MODEL_ID"]
+    )
+    assert (
+        probe["env"]["SAIL_K8S_TRUSTED_REL"]
+        == worker["env"]["SAIL_K8S_TRUSTED_REL"]
+        == "${{ steps.runtime.outputs.trusted_host_rel }}"
+    )
+    before = steps[: steps.index(probe)]
+    assert find_step(before, id="verify-trusted")
+    assert [s["id"] for s in checkouts({"steps": before})] == ["host-checkout"]
+    assert steps.index(probe) < steps.index(mounts) < steps.index(worker)
+    for name in ("Check out vLLM SAIL", "Download CI-built wheels"):
+        assert steps.index(find_step(steps, name=name)) > steps.index(mounts)
+    assert mounts["env"]["PR_CANDIDATE"] == "${{ inputs.pr_mode }}"
+    assert (
+        mounts["env"]["MOUNT_JOB_NAME"] == "${{ steps.mount-probe.outputs.job_name }}"
+    )
+    assert mounts["run"].endswith(" recipe-fast-mounts")
+    assert worker["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
 
 
 def test_pr_pipeline_is_the_only_ppu_pull_request_route():
@@ -1508,7 +1558,8 @@ def test_labeled_preview_propagates_merge_sha_to_build_and_test_checkouts(
         checkout = next(
             step
             for step in checkouts(job)
-            if step.get("id") not in {"donor-checkout", "bootstrap-checkout"}
+            if step.get("id")
+            not in {"donor-checkout", "bootstrap-checkout", "host-checkout"}
         )
         assert expression(checkout["with"]["ref"], context) == merge_sha
         verify = job["steps"][job["steps"].index(checkout) + 1]
@@ -5616,7 +5667,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-recipe-fast-sanity.yaml", "sanity"): (
             "runtime",
-            ("source_rel", "trusted_rel", "trusted_host_rel"),
+            ("trusted_host_rel", "source_rel"),
         ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
@@ -6261,7 +6312,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             "sanity",
             "recipe-sanity",
             "recipe",
-            "/nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw",
+            "${{ steps.mounts.outputs.volumes }}",
         ),
         "_ppu-model-tests.yaml": (
             "e2e",
@@ -6295,28 +6346,32 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert "GIT_CONFIG_GLOBAL" not in prep_script
         assert "GIT_CONFIG_NOSYSTEM" not in prep_script
 
-        trusted_checkout = next(
-            s for s in steps if s.get("name") == "Check out trusted K8s entrypoint"
+        fast = mode == "recipe-sanity"
+        trusted_checkout = find_step(
+            steps,
+            name="Check out trusted host CI scripts"
+            if fast
+            else "Check out trusted K8s entrypoint",
         )
         assert trusted_checkout["uses"].startswith("actions/checkout@")
-        assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
-        assert trusted_checkout["with"]["sparse-checkout"] == (
-            "scripts/ci/ppu_k8s_pod_entrypoint.sh"
-            if mode == "recipe-sanity"
-            else "scripts/ci"
-        )
+        if not fast:
+            assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
+        assert trusted_checkout["with"]["sparse-checkout"] == "scripts/ci"
         assert trusted_checkout["with"]["persist-credentials"] is False
 
-        trusted_verify = next(
-            s
-            for s in steps
-            if s.get("name") == "Verify trusted K8s entrypoint revision"
+        trusted_verify = find_step(
+            steps,
+            name="Verify trusted host CI scripts revision"
+            if fast
+            else "Verify trusted K8s entrypoint revision",
         )
         assert "github.sha" in str(trusted_verify.get("env", {}))
         assert "rev-parse HEAD" in trusted_verify["run"]
-        assert '-C "$TRUSTED_DIR"' in trusted_verify["run"]
+        directory = "TRUSTED_HOST_DIR" if fast else "TRUSTED_DIR"
+        assert f'-C "${directory}"' in trusted_verify["run"]
 
-        cluster_step = find_step(steps, uses=EXPECTED_CLUSTER_RUN_USES)
+        cluster_step = find_step(steps, id=cluster_step_id)
+        assert cluster_step["uses"] == EXPECTED_CLUSTER_RUN_USES
         assert cluster_step["id"] == cluster_step_id
         assert (
             cluster_step["env"]["SAIL_K8S_ART_NONCE"]
@@ -6467,7 +6522,9 @@ def test_k8s_host_helpers_use_isolated_trusted_checkout(tmp_path, name, job_id, 
     host = Path(paths["trusted_host"])
     if preview or name == "_ppu-recipe-fast-sanity.yaml":
         assert host == tmp_path / paths["trusted_host_rel"]
-        assert host not in (Path(paths["source"]), Path(paths["trusted"]))
+        assert host != Path(paths["source"])
+        if name != "_ppu-recipe-fast-sanity.yaml":
+            assert host != Path(paths["trusted"])
         checkout = next(
             s
             for s in checkouts(job)
