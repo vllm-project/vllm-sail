@@ -5,7 +5,7 @@ one reviewed `<policy>-<preset>-light-perf.json` file per scenario, a 5% latency
 gate and a 35% CV limit. A missing baseline fails regular Nightly. Follow the
 [Light Perf guide](../../../ppu/LIGHT_PERF.md) for that workflow.
 
-The sections below cover the kernel and model suites in `tests/e2e/perf`.
+The sections below cover the manual kernel benchmark in `tests/e2e/perf`.
 
 ## Layout
 
@@ -17,35 +17,33 @@ baselines/<chip>/<suite>.json
   capability `(8, 9)`). The two chips take different quantization and tensor
   -parallel paths, so their baselines are archived separately and **never**
   cross-compared (the store raises on a chip mismatch).
-* `<suite>` — `kernel` (`test_kernel_perf.py`) or `model`
-  (`test_model_perf.py`).
+* `<suite>` — `kernel` (`test_kernel_perf.py`).
 
 One JSON document holds every metric of that suite for that chip; see
 `tests/e2e/perf/_baseline_store.py` for the authoritative schema
 (`SCHEMA_VERSION = 1`).
 
-## Generated kernel and model baselines
+## Generated kernel baselines
 
-Baseline numbers are only meaningful when captured on the real PPU hardware the
-CI lane runs on. The JSON files are produced by the first CI run on
-each chip and promoted by a human (see below). A `.gitignore` next to them
-enforces that: a generated baseline never shows up as an uncommitted change and
-can never be swept into a commit by `git add -A`.
+Capture baseline numbers on the target PPU chip. The first benchmark run
+produces a candidate JSON file for review. The command below writes candidates
+outside the checkout. The local `.gitignore` also excludes new JSON files
+under this directory from normal staging.
 
 ## Promotion flow
 
 1. **First run on a chip** — no baseline file exists. The store writes the
    measured medians with `status="pending"` and every metric reports `PENDING`
-   (the lane stays green; a pending baseline never fails).
-2. **Human review** — the CI job uploads the pending baseline plus the
-   comparison report (`perf_report.json` / `perf_report.md`) as CI artifacts. A
-   reviewer sanity-checks the numbers against the hardware spec, then copies the
+   (pending metrics do not fail the benchmark).
+2. **Human review** — the benchmark writes the candidate baseline and the
+   comparison report (`perf_report.json` / `perf_report.md`). A reviewer
+   checks the numbers against the hardware spec, then copies the
    JSON into `baselines/<chip>/<suite>.json`, flips `status` to `"confirmed"`
    and commits it with `git add -f` (baselines are **never** auto-committed —
    the `-f` is the deliberate human act).
 3. **Steady state** — every run compares against the confirmed baseline:
-   * relative regression `> 10%` → `WARN` (job summary only),
-   * relative regression `> 25%` → `FAIL` (the lane fails),
+   * relative regression `> 10%` → `WARN` in the report,
+   * relative regression `> 25%` → `FAIL` in pytest,
    * a still-`pending` metric keeps reporting `PENDING`.
 
 ## Updating a baseline
@@ -53,10 +51,18 @@ can never be swept into a commit by `git add -A`.
 Baselines are maintained by hand. When hardware, firmware, or SDK changes
 shift the performance envelope, a developer must:
 
-1. Run the perf suite on the target chip (via `ppu-debug.yaml` with
-   `target=kernel-perf` or the weekly `perf-regression.yaml` schedule).
-2. Download the `perf_report.md` and the emitted baseline JSON from the CI
-   artifacts.
+1. From the repository root on the target PPU chip, use an environment with
+   working vLLM, vLLM SAIL and the development requirements:
+
+   ```bash
+   perf_output=$(mktemp -d)
+   VLLM_SAIL_PERF_REPORT_DIR="$perf_output/report" \
+     python -m pytest tests/e2e/perf/test_kernel_perf.py -m perf -q -rs \
+       --baseline-output-root="$perf_output/baselines"
+   ```
+
+2. Read `$perf_output/report/kernel/perf_report.md` and the candidate JSON at
+   `$perf_output/baselines/<chip>/kernel.json`.
 3. Review the numbers against the hardware spec and prior baseline.
 4. Copy the reviewed JSON into `baselines/<chip>/<suite>.json`, set every
    metric's `status` to `"confirmed"`, and commit via a dedicated PR with
