@@ -207,7 +207,6 @@ def _assert_cluster_runner_container(job):
     "name,job_id,ref",
     [
         ("run-ci-command.yml", "command", DEFAULT_BRANCH),
-        ("notify-ci-authorized.yml", "notify", DEFAULT_BRANCH),
         ("ppu-pr-ci.yaml", "validate", "${{ github.sha }}"),
         ("ppu-pr-ci.yaml", "report", "${{ github.sha }}"),
         ("ppu-preview-report.yaml", "preview", "${{ github.sha }}"),
@@ -215,11 +214,7 @@ def _assert_cluster_runner_container(job):
 )
 def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     job = workflow(name)["jobs"][job_id]
-    if name == "notify-ci-authorized.yml":
-        assert job["runs-on"] == "ubuntu-slim"
-        assert "container" not in job
-    else:
-        _assert_cluster_runner_container(job)
+    _assert_cluster_runner_container(job)
     assert job["timeout-minutes"] <= 15
     assert len(checkouts(job)) == 1
     checkout = checkouts(job)[0]
@@ -390,11 +385,12 @@ def test_controller_filters_comments_serializes_all_commands_and_reports_failure
     assert "context.runId" in fallback["with"]["script"]
 
 
-def test_notify_only_receives_label_events_with_minimum_permissions():
-    config = workflow("notify-ci-authorized.yml")
-    assert config[True] == {"pull_request_target": {"types": ["labeled"]}}
-    job = config["jobs"]["notify"]
-    assert "ready-run-all-tests" in job["if"]
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
+def test_workflows_avoid_pull_request_target(path):
+    config = workflow(path.name)
+    # PyYAML treats an unquoted 'on' as True.
+    triggers = config["on"] if "on" in config else config[True]
+    assert "pull_request_target" not in triggers
 
 
 # GITHUB_TOKEN needs pull-requests: write to comment or react on a PR;
@@ -412,11 +408,6 @@ def test_notify_only_receives_label_events_with_minimum_permissions():
                 "pull-requests": "write",
                 "statuses": "write",
             },
-        ),
-        (
-            "notify-ci-authorized.yml",
-            "notify",
-            {"contents": "read", "issues": "write", "pull-requests": "write"},
         ),
         (
             "ppu-pr-ci.yaml",
@@ -1252,7 +1243,6 @@ def test_preview_report_only_consumes_default_branch_code_and_run_metadata():
             "workflows": [workflow("ppu-build-and-test.yaml")["name"]],
             "types": ["in_progress", "completed"],
         },
-        "pull_request_target": {"branches": ["main"], "types": ["labeled"]},
     }
     assert config["permissions"] == {}
     assert config["cache-mode"] == "none"
@@ -1279,7 +1269,7 @@ def test_preview_report_only_consumes_default_branch_code_and_run_metadata():
     }
     assert len(job["steps"]) == 2
     assert job["concurrency"] == {
-        "group": "ppu-ci-command-${{ github.event.pull_request.number || needs.resolve-pr.outputs.pr_number }}",
+        "group": "ppu-ci-command-${{ needs.resolve-pr.outputs.pr_number }}",
         "cancel-in-progress": False,
         "queue": "max",
     }
@@ -1290,6 +1280,8 @@ def test_preview_report_only_consumes_default_branch_code_and_run_metadata():
     [
         (f"PPU preview PR #73 @ {'a' * 40} (pr)", "73"),
         (f"PPU preview PR #8 @ {'9' * 40} (all)", "8"),
+        ("PPU full suite request PR #73", "73"),
+        ("PPU full suite request PR #73\npr_number=8", ""),
         (f"PPU preview PR #01 @ {'a' * 40} (pr)", ""),
         (f"PPU preview PR #7 @ {'a' * 39} (pr)", ""),
         (f"PPU preview PR #7 @ {'a' * 40} (other)", ""),
@@ -1305,6 +1297,7 @@ def test_preview_report_locks_the_pr_named_in_the_run_even_for_forks(
         "github.ref": "refs/heads/main",
         "github.event.repository.default_branch": "main",
         "github.event_name": "workflow_run",
+        "github.event.action": "completed",
         "github.event.workflow_run.event": "pull_request",
         "github.event.workflow_run.path": ".github/workflows/ppu-build-and-test.yaml",
         "github.event.workflow_run.pull_requests": [],
@@ -1326,29 +1319,33 @@ def test_preview_report_locks_the_pr_named_in_the_run_even_for_forks(
     assert expression(key, ctx) == expected
 
 
-def test_preview_report_uses_label_pr_number_without_parsing_a_title():
-    jobs = workflow("ppu-preview-report.yaml")["jobs"]
+@pytest.mark.parametrize("action", ["in_progress", "completed"])
+def test_preview_report_filters_unrelated_runs_before_allocating_runners(action):
+    guard = workflow("ppu-preview-report.yaml")["jobs"]["resolve-pr"]["if"]
     ctx = {
         "github.ref": "refs/heads/main",
         "github.event.repository.default_branch": "main",
-        "github.event_name": "pull_request_target",
-        "github.event.pull_request.number": 73,
-        "github.event.label.name": "ready-run-all-tests",
-        "needs.resolve-pr.result": "skipped",
+        "github.event.action": action,
+        "github.event.workflow_run.event": "pull_request",
+        "github.event.workflow_run.path": ".github/workflows/ppu-build-and-test.yaml",
+        "github.event.workflow_run.display_title": f"PPU preview PR #7 @ {'a' * 40} (pr)",
     }
-    assert not expression(jobs["resolve-pr"]["if"], ctx)
-    assert expression(jobs["preview"]["if"], ctx)
-    key = jobs["preview"]["concurrency"]["group"].removeprefix("ppu-ci-command-")
-    assert expression(key, ctx) == 73
-    ctx["github.event.label.name"] = "ready"
-    assert not expression(jobs["preview"]["if"], ctx)
+    assert expression(guard, ctx)
+    for key, value in (
+        ("github.ref", "refs/heads/other"),
+        ("github.event.workflow_run.event", "workflow_dispatch"),
+        ("github.event.workflow_run.path", ".github/workflows/other.yaml"),
+        ("github.event.workflow_run.display_title", "PPU build and test"),
+    ):
+        assert not expression(guard, {**ctx, key: value})
+    ctx["github.event.workflow_run.display_title"] = "PPU full suite request PR #7"
+    assert expression(guard, ctx) == (action == "completed")
 
 
 def test_preview_route_listens_for_ci_changes_and_label_transitions():
     assert workflow("ppu-build-and-test.yaml")[True]["pull_request"] == {
         "branches": ["main"],
         "types": [
-            "opened",
             "synchronize",
             "reopened",
             "ready_for_review",
@@ -1402,6 +1399,8 @@ def test_shared_native_lookup_preserves_formal_full_reuse(
         (None, 0, None, [], False, False, True),  # Formal call, not a PR event.
         ("synchronize", 49, None, ["ci-preview"], False, True, True),
         ("synchronize", 50, None, ["ci-preview"], False, True, True),
+        ("ready_for_review", 49, None, ["ci-preview"], False, True, True),
+        ("reopened", 49, None, ["ci-preview"], False, True, True),
         ("synchronize", 49, None, [], False, True, False),
         ("synchronize", 49, None, ["ready"], False, True, False),
         ("synchronize", 49, None, ["ready-run-all-tests"], False, True, False),
@@ -1417,6 +1416,15 @@ def test_shared_native_lookup_preserves_formal_full_reuse(
             True,
         ),
         ("labeled", 49, "ready", ["ci-preview", "ready"], False, False, False),
+        (
+            "labeled",
+            49,
+            "ready-run-all-tests",
+            ["ci-preview", "ready-run-all-tests"],
+            False,
+            False,
+            False,
+        ),
         ("unlabeled", 49, "ready", ["ci-preview"], False, False, False),
         ("unlabeled", 49, "ci-preview", [], False, True, False),
     ],
@@ -1452,6 +1460,8 @@ def test_preview_concurrency_and_job_guards(
     if action and run_jobs:
         scope = "all" if "ready-run-all-tests" in labels else "pr"
         assert title == f"PPU preview PR #{number} @ {'a' * 40} ({scope})"
+    elif action == "labeled" and label == "ready-run-all-tests":
+        assert title == f"PPU full suite request PR #{number}"
     else:
         assert title == "PPU build and test"
 

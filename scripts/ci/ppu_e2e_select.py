@@ -38,7 +38,6 @@ NEUTRAL_COMPANION_FILES = frozenset(
         ".github/SECURITY.md",
         ".github/pull_request_template.md",
         ".github/release.yml",
-        ".github/workflows/notify-ci-authorized.yml",
         ".github/workflows/publish-public-wiki.yaml",
         ".github/workflows/recipe-validate.yaml",
         ".github/workflows/ut.yaml",
