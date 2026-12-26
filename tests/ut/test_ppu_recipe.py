@@ -1741,6 +1741,13 @@ def test_invalid_model_sanity_schedule(schedule):
         ppu_recipe.validate_policy_structure(policy, context="fixture")
 
 
+def test_model_sanity_overrides_requires_model_policy_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(ppu_recipe, "DEFAULT_POLICY_ROOT", tmp_path)
+    with pytest.raises(FileNotFoundError) as exc:
+        ppu_recipe.model_sanity_overrides()
+    assert str(exc.value) == f"Expected model policy directory at {tmp_path / 'models'}"
+
+
 def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
     keys = ["qwen3.8-27b-810e", "minimax-m3-810e", "minimax-m3.1-flash-810e"]
     rows = ppu_e2e_select.build_recipe_matrix(
