@@ -1263,6 +1263,64 @@ def test_fast_sanity_only_trusted_probe_sees_dataset_root():
     assert worker["with"]["host_volumes"] == "${{ steps.mounts.outputs.volumes }}"
 
 
+@pytest.mark.parametrize("probe_outcome", ["failure", "success", "skipped"])
+def test_fast_sanity_retains_only_the_failed_job_logs(tmp_path, probe_outcome):
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    retain = find_step(steps, id="retain")
+    collect = find_step(steps, id="collect")
+    archive = tmp_path / "archive"
+    archive.mkdir(mode=0o700)
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir(mode=0o700)
+    probe_failed = probe_outcome == "failure"
+    context = {
+        "steps.mount-probe.outcome": probe_outcome,
+        "steps.recipe.outcome": "skipped" if probe_failed else "failure",
+        "steps.runtime.outputs.mount_log_dir": str(tmp_path / "probe"),
+        "steps.runtime.outputs.log_dir": str(tmp_path / "worker"),
+        "steps.mount-probe.outputs.job_name": "probe-job",
+        "steps.recipe.outputs.job_name": "" if probe_failed else "worker-job",
+    }
+    for name in ("probe", "worker"):
+        log_dir = tmp_path / name
+        log_dir.mkdir(mode=0o700)
+        job = log_dir / f"{name}-job"
+        job.mkdir(mode=0o700)
+        (job / "monitor.log").write_text(f"{name} diagnostic\n")
+    # Collection must never try to recover candidate artifacts from the probe.
+    assert expression(collect["env"]["LOG_DIR"], context) == str(tmp_path / "worker")
+    expected = "probe" if probe_failed else "worker"
+    assert expression(retain["env"]["JOB_NAME"], context) == f"{expected}-job"
+    assert expression(retain["env"]["LOG_DIR"], context) == str(tmp_path / expected)
+    output = tmp_path / "output"
+    result = run_shell(
+        retain["run"],
+        env={
+            **os.environ,
+            **{
+                key: expression(retain["env"][key], context)
+                for key in ("LOG_DIR", "JOB_NAME", "RECIPE_OUTCOME")
+            },
+            "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
+            "PPU_CI_PRIVATE_RESULTS_ROOT": str(archive),
+            "PPU_CI_ARTIFACT_DIR": str(artifacts),
+            "PPU_CI_SOURCE_SHA": "a" * 40,
+            "TIER": "fast_sanity",
+            "MODEL_KEY": "deepseek-v4-flash-810e",
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+            "GITHUB_WORKSPACE": str(tmp_path / "workspace"),
+        },
+        output=output,
+        check=True,
+    )
+    assert not result.stdout and not result.stderr
+    assert read_github_file(output) == {"retention": "retained"}
+    retained = archive / "vllm/logs/vllm-sail/101-1/fast_sanity/deepseek-v4-flash-810e"
+    assert (retained / "monitor.log").read_text() == f"{expected} diagnostic\n"
+
+
 def test_pr_pipeline_is_the_only_ppu_pull_request_route():
     for path in WORKFLOWS.glob("*.y*ml"):
         triggers = workflow(path.name)[True]
@@ -5440,11 +5498,8 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     prepare = fast["prepare"]
     sanity = fast["sanity"]
     worker = next(step for step in sanity["steps"] if step.get("id") == "recipe")
-    retention = next(step for step in sanity["steps"] if step.get("id") == "retain")
     assert worker["env"]["TIER"] == "fast_sanity"
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
-    assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
-    assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
     assert sanity["timeout-minutes"] == 120
     assert (
         int(worker["with"]["timeout_minutes"])

@@ -29,13 +29,17 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
             echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
             exit 2
         fi
+        revision_pattern='^([0-9a-f]{40}|local-ci-[0-9]{8})$'
         if { IFS= read -r rev < "$model_cache/refs/main" || [[ -n "$rev" ]]; } 2>/dev/null &&
-            [[ "$rev" =~ ^([0-9a-f]{40}|local-ci-[0-9]{8})$ ]] &&
+            [[ "$rev" =~ $revision_pattern ]] &&
             snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
             if [[ "${TIER:-}" == fast_sanity ]]; then
                 # Never bind a model directory that aliases a broader NAS tree.
-                [[ "$(realpath "$model_cache")" == "$model_cache" ]] || exit 2
+                if [[ "$(realpath "$model_cache" 2>/dev/null)" != "$model_cache" ]]; then
+                    echo 'Mount probe refused an aliased model cache' >&2
+                    exit 2
+                fi
             fi
         elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
             catalog_only=true
@@ -80,7 +84,13 @@ PY
                 exit 2
             fi
         else
-            echo 'Cannot resolve HF cache snapshot in the mount probe' >&2
+            if [[ -z "$rev" ]]; then
+                echo 'Mount probe found a missing or empty HF cache ref' >&2
+            elif [[ ! "$rev" =~ $revision_pattern ]]; then
+                echo 'Mount probe found an unsupported revision in the HF cache' >&2
+            else
+                echo 'Mount probe found an unavailable snapshot in the HF cache' >&2
+            fi
             exit 2
         fi
         if [[ "$snapshot" == "$hf_home/"* ]]; then

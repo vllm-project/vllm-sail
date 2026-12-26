@@ -381,9 +381,11 @@ jobs:
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           TIER: fast_sanity
           MODEL_KEY: ${{ matrix.model.key }}
-          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
-          JOB_NAME: ${{ steps.recipe.outputs.job_name }}
-          RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          # A failed probe skips the worker. Retain its private cluster logs
+          # through the partial-results path without changing artifact collection.
+          LOG_DIR: ${{ steps.mount-probe.outcome == 'failure' && steps.runtime.outputs.mount_log_dir || steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.mount-probe.outcome == 'failure' && steps.mount-probe.outputs.job_name || steps.recipe.outputs.job_name }}
+          RECIPE_OUTCOME: ${{ steps.mount-probe.outcome == 'failure' && 'failure' || steps.recipe.outcome }}
         run: |
           umask 077
           python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_retention.py"

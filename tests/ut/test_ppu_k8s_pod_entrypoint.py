@@ -805,6 +805,48 @@ def test_pr_fast_sanity_policy_mounts(tmp_path, hardware):
         assert output.read_text() == f"volumes={dg}:{dg}:ro,{mount}:{mount}:ro\n"
 
 
+def test_fast_sanity_810e_int8_snapshot_diagnostics(tmp_path):
+    dataset = tmp_path.resolve() / "datasets"
+    script = tmp_path / "entrypoint.sh"
+    script.write_text(
+        ENTRYPOINT.read_text().replace("/nas_aisw/datasets", str(dataset))
+    )
+    model = "T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8"
+    env = {
+        **os.environ,
+        "MODEL_ID": model,
+        "ART_NONCE": ART_NONCE,
+        "TIER": "fast_sanity",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_810e",
+    }
+    cache = dataset / "hf_cache/hub" / ("models--" + model.replace("/", "--"))
+    (cache / "refs").mkdir(parents=True)
+    (cache / "snapshots").mkdir()
+    ref = cache / "refs/main"
+    revision = "local-ci-20261029"
+    checkpoint = dataset / "checkpoints/LLM/T-HEAD/v4" / model.split("/")[1]
+    (cache / "snapshots" / revision).symlink_to(checkpoint)
+    command = ["bash", script, "recipe-mount-probe"]
+
+    def rejected(reason):
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        assert result.returncode == 2 and not result.stdout
+        assert reason in result.stderr and str(tmp_path) not in result.stderr
+
+    rejected("missing or empty")
+    ref.write_text("invalid/ref")
+    rejected("unsupported revision")
+    ref.write_text(revision)
+    rejected("unavailable snapshot")
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    receipt = subprocess.check_output(command, env=env, text=True)
+    assert receipt == f"PPU_RECIPE_MOUNT {ART_NONCE} {checkpoint}\n"
+    alias = cache.rename(cache.with_name("alias"))
+    cache.symlink_to(alias)
+    rejected("aliased model cache")
+
+
 def test_fast_sanity_trusted_mounts_and_pr_rejection(tmp_path):
     out = tmp_path / "outputs"
     env = {**os.environ, "MODEL_ID": "org/model", "GITHUB_OUTPUT": str(out)}
