@@ -11,6 +11,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 _RUNTIME_IMPORTORSKIP_TARGETS = frozenset({"torch", "vllm", "triton"})
+# The default-branch controller also classifies release PRs that still carry these tests.
+_LEGACY_OPS_UT_FILES = {
+    "tests/ut/test_ppu_ops_pipeline.py",
+    "tests/ut/test_ppu_ops_runner.py",
+    "tests/ut/test_ppu_ops_select.py",
+}
 
 
 def _first_string_arg(node: ast.Call, kw_name: str) -> str | None:
@@ -72,6 +78,8 @@ def validate_skip_ppu_ut_partition(
     for rel in checked_ut_files:
         target = root / rel
         if not target.is_file():
+            if rel in _LEGACY_OPS_UT_FILES:
+                continue
             raise AssertionError(f"SKIP_PPU_FILES entry does not exist: {rel}")
         if cpu_by_file.get(rel, 0) <= 0:
             raise AssertionError(f"SKIP_PPU entry has no CPU UT items: {rel}")

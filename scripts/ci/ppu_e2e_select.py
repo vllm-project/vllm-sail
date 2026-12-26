@@ -85,6 +85,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/ut/test_ppu_ops_pipeline.py",
         "tests/ut/test_ppu_ops_runner.py",
         "tests/ut/test_ppu_ops_select.py",
+        "tests/ut/test_ppu_pin_operator.py",
         "tests/ut/test_ppu_pr_nightly.py",
         "tests/ut/test_ppu_recipe_provenance.py",
         "tests/ut/test_ppu_runtime_container.py",

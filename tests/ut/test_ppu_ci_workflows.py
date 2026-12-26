@@ -42,6 +42,34 @@ def workflow(name):
     return yaml.safe_load(path.read_text())
 
 
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
+def test_workflows_use_english_text(path):
+    for line_number, line in enumerate(path.read_text().splitlines(), start=1):
+        assert not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", line), (
+            f"{path.name}:{line_number}: translate workflow text to English: {line}"
+        )
+
+
+def test_ci_assets_have_no_legacy_device_namespace():
+    legacy = re.compile(r"ppu[-_]dev" + r"ice[-_]")
+    violations = []
+    for directory in (WORKFLOWS, ROOT / "scripts/ci"):
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and (
+                legacy.search(path.name) or legacy.search(path.read_text())
+            ):
+                violations.append(str(path.relative_to(ROOT)))
+    assert not violations, violations
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [".github/workflows/ppu-diagnostics.yaml", "scripts/ci/ppu_ops_probe.py"],
+)
+def test_standalone_diagnostic_assets_are_removed(relative_path):
+    assert not (ROOT / relative_path).exists(), relative_path
+
+
 def find_step(steps, **fields):
     for step in steps:
         if all(step.get(key) == value for key, value in fields.items()):
@@ -3128,6 +3156,68 @@ def test_accuracy_nightly_notification_passes_targets_json_secret():
     )
 
 
+@pytest.mark.parametrize(
+    "select_result,skip_build,build_result,should_build,should_test,needs_wheels",
+    [
+        ("success", False, "success", True, True, True),
+        ("success", False, "failure", True, False, False),
+        ("success", False, "skipped", True, False, False),
+        ("success", True, "skipped", False, True, False),
+        ("failure", False, "skipped", False, False, False),
+        ("skipped", False, "skipped", False, False, False),
+    ],
+)
+def test_accuracy_nightly_direct_wheel_build_contract(
+    select_result, skip_build, build_result, should_build, should_test, needs_wheels
+):
+    jobs = workflow("ppu-accuracy-nightly.yaml")["jobs"]
+    build = jobs["build"]
+    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
+    assert build["needs"] == "select"
+    assert build["permissions"] == {"contents": "read", "actions": "read"}
+    assert "secrets" not in build
+    assert build["with"] == {"pr_head_sha": "${{ needs.select.outputs.target_sha }}"}
+
+    target_sha = "a" * 40
+    run_id = "12345"
+    context = {
+        "github.run_id": run_id,
+        "inputs.skip_wheel_build": skip_build,
+        "needs.select.result": select_result,
+        "needs.select.outputs.target_sha": target_sha,
+        "needs.select.outputs.run_recipe": "true",
+        "needs.select.outputs.run_recipe_810e": "true",
+        "needs.select.outputs.run_reuse": "true",
+        "needs.select.outputs.light_perf_models": "glm-5.3",
+        "needs.build.result": build_result,
+        "needs.resolve-image.result": "skipped",
+        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+    }
+    assert bool(expression(build["if"], context)) is should_build
+    for name in ("recipe-model-sanity", "recipe-model-sanity-810e"):
+        job = jobs[name]
+        assert bool(expression(job["if"], context)) is should_test
+        assert expression(job["with"]["wheel_source_sha"], context) == (
+            "" if skip_build else target_sha
+        )
+        assert expression(job["with"]["build_run_id"], context) == (
+            "" if skip_build else run_id
+        )
+    for name in ("recipe-light-perf", "upstream-reuse"):
+        job = jobs[name]
+        assert bool(expression(job["if"], context)) is needs_wheels
+        assert expression(job["with"]["wheel_source_sha"], context) == target_sha
+        assert expression(job["with"]["build_run_id"], context) == run_id
+    assert jobs["upstream-reuse"]["with"]["ready_epoch"] == (
+        "${{ needs.build.outputs.ready_epoch }}"
+    )
+    assert "build" in jobs["notify-summary"]["needs"]
+    notify = find_step(
+        jobs["notify-summary"]["steps"], name="Send one Markdown notification"
+    )
+    assert notify["env"]["NOTIFY_BUILD_RESULT"] == "${{ needs.build.result }}"
+
+
 @pytest.mark.parametrize("models", ["", " \t"])
 def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, models):
     wf = workflow("ppu-accuracy-nightly.yaml")
@@ -3524,6 +3614,8 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         ("refs/heads/releases/v0.34.0", "main", "main"),
         ("refs/heads/releases/v0.34.0", "refs/heads/main", "main"),
         ("refs/heads/releases/v0.34.0", "v0.34.0", "v0.34.0"),
+        ("refs/heads/releases/v0.34.0", "a" * 40, "v0.34.0"),
+        ("refs/heads/main", "a" * 40, "main"),
     ):
         override_ctx = {
             "github.event_name": "workflow_dispatch",
@@ -3584,7 +3676,11 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         assert expression(group_expr, dev_override_ctx) == expected_group
     assert dispatch["permissions"] == {"actions": "write"}
     assert "--ref releases/v0.34.0" in dispatch["steps"][0]["run"]
-    for consumer in ("build", "recipe-light-perf", "recipe-model-sanity"):
+    for consumer in (
+        "recipe-light-perf",
+        "recipe-model-sanity",
+        "recipe-model-sanity-810e",
+    ):
         assert (
             jobs[consumer]["with"]["runtime_version"]
             == "${{ needs.select.outputs.version }}"

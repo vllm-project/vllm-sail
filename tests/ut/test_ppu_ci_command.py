@@ -1692,6 +1692,10 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         [{"filename": "tests/upstream_reuse/README.md", "status": "modified"}],
         [{"filename": "THIRD_PARTY_NOTICES.md", "status": "modified"}],
         [{"filename": "LICENSES/PyTorch.txt", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_pipeline.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_runner.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_ops_select.py", "status": "modified"}],
+        [{"filename": "tests/ut/test_ppu_pin_operator.py", "status": "modified"}],
         [
             {
                 "filename": ".agents/skills/vllm-main-upgrade/SKILL.md",
@@ -1785,6 +1789,8 @@ def test_validate_without_github_sha_degrades_safely(
         ],
         [{"filename": "tests/e2e/test_model.py", "status": "modified"}],
         [{"filename": "tests/ut/test_ppu_recipe.py", "status": "modified"}],
+        [{"filename": "scripts/ci/ppu_pin_operator.py", "status": "modified"}],
+        [{"filename": "scripts/ci/ppu_pin_operator.json", "status": "modified"}],
         [
             {"filename": "scripts/ci/ppu_notify_summary.py", "status": "modified"},
             {"filename": "scripts/ci/ppu_recipe_runner.py", "status": "modified"},
@@ -2096,8 +2102,16 @@ def preview_setup(
 
 
 @pytest.mark.parametrize("scope", ["pr", "all"])
-def test_preview_reports_on_head_and_command_reuses_success(scope):
-    control, gh, _, preview = preview_setup(scope=scope)
+@pytest.mark.parametrize(
+    "path",
+    [
+        PREVIEW_PATH,
+        "scripts/ci/ppu_pin_operator.py",
+        "scripts/ci/ppu_pin_operator.json",
+    ],
+)
+def test_preview_reports_on_head_and_command_reuses_success(scope, path):
+    control, gh, _, preview = preview_setup(scope=scope, paths=(path,))
     # Label churn can create a newer workflow in which all jobs skipped.
     skipped = {**preview, "id": 501, "display_title": "PPU build and test"}
     gh.page(
@@ -2713,6 +2727,23 @@ def test_validate_reuses_complete_wheels_for_wheel_output_ignored_changes(
     )
     logs = capsys.readouterr().out
     assert "mode=full" in logs and "555" in logs and OLD in logs
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "scripts/ci/ppu_pin_ut.sh",
+        "scripts/ci/ppu_pin_operator.json",
+        "scripts/ci/ppu_pin_operator.py",
+        "tests/e2e/tier_b/test_per_token_fp8_port.py",
+    ],
+)
+def test_pin_changes_run_ppu_even_when_wheels_are_reused(path, github_output):
+    control, gh = reuse_setup(
+        pr_files=[{"filename": path, "status": "modified"}],
+        source_changes={path: tree_entry(path, oid=CHANGED)},
+    )
+    assert validate_pair(control, gh, github_output) == reuse_result("full")
 
 
 @pytest.mark.parametrize(
