@@ -2473,6 +2473,8 @@ def test_preview_rejects_stale_incomplete_or_untrusted_evidence(case):
         (".github/workflows/ppu-build-and-test.yaml", ""),
         (".github/workflows/_ppu-build.yaml", ""),
         ("scripts/ci/ppu_k8s_pod_entrypoint.sh", ""),
+        ("scripts/ci/ppu_k8s_recipe_collect.py", ""),
+        ("scripts/ci/ppu_ci_images.py", ""),
         ("scripts/ci/ppu_ci_command.py", ""),
     ],
 )
@@ -4211,6 +4213,12 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
     assert "scripts/ci/ppu_build_image.json" in mod.REUSE_LAUNCHERS
     assert "scripts/ci/ppu_build_image.json" in mod.CI_REUSE_FILES
+    for helper in (
+        "scripts/ci/ppu_k8s_recipe_collect.py",
+        "scripts/ci/ppu_ci_images.py",
+    ):
+        assert helper in mod.REUSE_LAUNCHERS
+        assert helper in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])

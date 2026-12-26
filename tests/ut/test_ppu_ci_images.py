@@ -32,6 +32,44 @@ def isolate_image_environment(monkeypatch):
     monkeypatch.setattr(images, "build_opener", no_network)
 
 
+@pytest.mark.parametrize(
+    "digest",
+    [
+        "other.example/repo@" + DIGEST,
+        "@" + DIGEST,
+        DIGEST.upper(),
+        DIGEST + "\nextra=1",
+        "short",
+        "",
+    ],
+)
+def test_k8s_image_rejects_bad_digest_or_symlink_without_leaks(
+    digest, tmp_path, monkeypatch, capsys
+):
+    config = tmp_path / "image.json"
+    config.write_text(json.dumps(CONFIG))
+    if not digest:
+        link = tmp_path / "link.json"
+        link.symlink_to(config)
+        config = link
+    out = tmp_path / "output"
+    env = tmp_path / "environment"
+    monkeypatch.setenv("PR_IMAGE_DIGEST", digest)
+    args = [
+        "--k8s-image",
+        "--config",
+        str(config),
+        "--github-output",
+        str(out),
+        "--github-env",
+        str(env),
+    ]
+    assert images.main(args) == 2
+    assert not out.exists() and not env.exists()
+    stdout, stderr = capsys.readouterr()
+    assert not stdout and REPO not in stderr and (not digest or digest not in stderr)
+
+
 def test_build_image_rejects_invalid_config_without_output(tmp_path, capsys):
     path = tmp_path / "sdk.json"
     out = tmp_path / "output"

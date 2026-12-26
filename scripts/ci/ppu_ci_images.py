@@ -302,6 +302,11 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 def _main(argv=None) -> int:
     parser = _SafeArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--k8s-image",
+        action="store_true",
+        help="Export the configured image or its validated PR digest for cluster-run",
+    )
     modes.add_argument("--build-image", action="store_true")
     modes.add_argument(
         "--recipe-image",
@@ -346,7 +351,25 @@ def _main(argv=None) -> int:
             image = load_build_image(args.config or BUILD_CONFIG_PATH)
             _append_kv(args.github_output, "build_image", image)
             return 0
-        config = load_ci_images(args.config or DEFAULT_CONFIG_PATH)
+        path = args.config or DEFAULT_CONFIG_PATH
+        if args.k8s_image and (path.is_symlink() or not path.is_file()):
+            raise ValueError("Expected a regular image config")
+        config = load_ci_images(path)
+    if args.k8s_image:
+        if not args.github_output or not args.github_env or args.print_runtime_image:
+            raise ValueError("K8s selection requires both step output and environment")
+        # Keep tags as configured. Only the PR controller can supply a digest,
+        # and it cannot change the repository. No registry access is needed.
+        image = config["runtime_image"]
+        digest = os.environ.get("PR_IMAGE_DIGEST", "")
+        if digest:
+            if not _DIGEST_RE.fullmatch(digest):
+                raise ValueError("Invalid PR image digest")
+            image = f"{_image_repo(image)}@{digest}"
+        # Do not add-mask this value: reuse forwards it as a job output.
+        _append_kv(args.github_env, "PPU_CI_RUNTIME_IMAGE", image)
+        _append_kv(args.github_output, "image", image)
+        return 0
     if args.recipe_image or args.resolve_image:
         if (
             args.github_output is None

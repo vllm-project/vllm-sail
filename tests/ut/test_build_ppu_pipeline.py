@@ -406,8 +406,11 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         "_ppu-recipe-fast-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
     }
+
     k8s_leaf_scripts = set()
-    for name in sorted(trusted_checkout_workflows | k8s_pr_leaf_workflows):
+    for name in sorted(
+        trusted_checkout_workflows | k8s_pr_leaf_workflows | {"upstream-canary.yaml"}
+    ):
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
         job_with_image, set_image = next(
             (job, step)
@@ -449,21 +452,37 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         else:
             assert "if" not in set_image
             assert set_image["id"] == "runtime-image"
-            assert set_image["uses"] == "actions/github-script@v7"
-            assert set_image["env"]["PR_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
-            pin = runtime_workflow[True]["workflow_call"]["inputs"]["image_digest"]
-            assert pin["type"] == "string" and pin["default"] == ""
+            assert "uses" not in set_image
+            env = set_image["env"]
+            if name == "upstream-canary.yaml":
+                assert env["PR_IMAGE_DIGEST"] == ""
+                assert env["TRUSTED_DIR"] == "${{ steps.runtime.outputs.trusted }}"
+            else:
+                assert env["PR_IMAGE_DIGEST"] == "${{ inputs.image_digest }}"
+                pin = runtime_workflow[True]["workflow_call"]["inputs"]["image_digest"]
+                assert pin["type"] == "string" and pin["default"] == ""
+                assert env["TRUSTED_DIR"] == "${{ steps.runtime.outputs.trusted_host }}"
+                host = next(
+                    step
+                    for step in job_with_image["steps"]
+                    if step.get("with", {}).get("path")
+                    == "${{ steps.runtime.outputs.trusted_host_rel }}"
+                )
+                assert "github.event.repository.default_branch" in host["with"]["ref"]
+                assert host["with"]["persist-credentials"] is False
+                assert host["with"]["sparse-checkout"] == "scripts/ci"
+                assert job_with_image["steps"].index(host) < job_with_image[
+                    "steps"
+                ].index(set_image)
             assert (
-                set_image["env"]["DEFAULT_BRANCH"]
-                == "${{ github.event.repository.default_branch }}"
+                'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image'
+                in set_image["run"]
             )
-            script_body = set_image["with"]["script"]
-            assert "path: 'scripts/ci/ppu_ci_images.json'" in script_body
-            assert "process.env.DEFAULT_BRANCH" in script_body
-            assert "default_branch" in script_body
-            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image);" in script_body
-            assert "core.setOutput('image', image);" in script_body
-            k8s_leaf_scripts.add(script_body)
+            assert (
+                '--github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"'
+                in set_image["run"]
+            )
+            k8s_leaf_scripts.add(set_image["run"])
     assert len(k8s_leaf_scripts) == 1
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
@@ -486,13 +505,7 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             assert "image" not in trigger["inputs"]
 
 
-def test_ppu_ci_images_cli_and_js_parity(tmp_path):
-    import base64
-    import json
-    import shutil
-
-    import yaml
-
+def test_ppu_ci_images_cli_and_k8s_parity(tmp_path, monkeypatch, capsys):
     from scripts.ci import ppu_ci_images
 
     checked_in = ppu_ci_images.load_ci_images()
@@ -578,164 +591,37 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
         with pytest.raises(ValueError):
             ppu_ci_images.load_ci_images(cfg)
 
-    node = shutil.which("node")
-    if node is not None:
-        leaf_wf = yaml.safe_load((WORKFLOW.parent / "_ppu-pin-ut.yaml").read_text())
-        js_body = next(
-            step["with"]["script"]
-            for step in leaf_wf["jobs"]["pin-unit-tests"]["steps"]
-            if step.get("name") == "Set the CI runtime image"
-        )
-        harness = tmp_path / "run_step.mjs"
-        harness.write_text(
-            "const raw = Buffer.from(process.env.PAYLOAD_B64, 'base64');\n"
-            "const sha = process.env.CTX_SHA;\n"
-            "const eventName = process.env.CTX_EVENT || 'workflow_dispatch';\n"
-            "let exported = null;\n"
-            "let outputImage = null;\n"
-            "const context = {\n"
-            "  eventName,\n"
-            "  sha,\n"
-            "  payload: process.env.CTX_EMPTY_PAYLOAD === '1' ? {} : { repository: { default_branch: 'main' } },\n"
-            "  repo: { owner: 'vllm-project', repo: 'vllm-sail' },\n"
-            "};\n"
-            "const expectedRef = eventName === 'pull_request' ? 'main' : sha;\n"
-            "const github = { rest: { repos: { getContent: async (args) => {\n"
-            "  if (args.ref !== expectedRef || args.path !== 'scripts/ci/ppu_ci_images.json') throw new Error('bad args');\n"
-            "  return { data: { type: 'file', content: raw.toString('base64') } };\n"
-            "} } } };\n"
-            "const core = {\n"
-            "  exportVariable: (k, v) => { exported = `${k}=${v}`; },\n"
-            "  setOutput: (k, v) => { outputImage = `${k}=${v}`; },\n"
-            "};\n"
-            f"await (async () => {{\n{js_body}\n}})();\n"
-            "console.log(`${exported}|${outputImage}`);\n",
-            encoding="utf-8",
-        )
-        for ref in valid_refs:
-            payload = json.dumps({"schema": 1, "runtime_image": ref}).encode("utf-8")
-            proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "f" * 40,
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode == 0, proc.stderr
-            assert proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
-            pr_proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "not-checked-for-pr",
-                    "CTX_EVENT": "pull_request",
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert pr_proc.returncode == 0, pr_proc.stderr
-            assert pr_proc.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={ref}|image={ref}"
+    cfg = tmp_path / "image.json"
+    out = tmp_path / "step-output"
+    env = tmp_path / "step-env"
+    args = [
+        "--k8s-image",
+        "--config",
+        str(cfg),
+        "--github-output",
+        str(out),
+        "--github-env",
+        str(env),
+    ]
+    digest = "sha256:" + "b" * 64
+    capsys.readouterr()
+    for ref in valid_refs:
+        cfg.write_text(json.dumps({"schema": 1, "runtime_image": ref}))
+        repo = ref.split("@")[0] if "@" in ref else ref.rsplit(":", 1)[0]
+        for override, expected in (("", ref), (digest, repo + "@" + digest)):
+            monkeypatch.setenv("PR_IMAGE_DIGEST", override)
+            assert ppu_ci_images.main(args) == 0
+            assert out.read_text() == f"image={expected}\n"
+            assert env.read_text() == f"PPU_CI_RUNTIME_IMAGE={expected}\n"
+            # add-mask would suppress the upstream reuse job output.
+            assert capsys.readouterr() == ("", "")
+            out.unlink()
+            env.unlink()
 
-        for bad in invalid_payloads:
-            payload = json.dumps(bad).encode("utf-8")
-            proc = subprocess.run(
-                [node, str(harness)],
-                env={
-                    **os.environ,
-                    "PAYLOAD_B64": base64.b64encode(payload).decode("ascii"),
-                    "CTX_SHA": "f" * 40,
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert proc.returncode != 0
-        digest = "sha256:" + "b" * 64
-        repo = "registry.example:5000/team/runtime"
-        for suffix in (":old", "@sha256:" + "a" * 64):
-            payload = json.dumps({"schema": 1, "runtime_image": repo + suffix}).encode()
-            env = {
-                **os.environ,
-                "PAYLOAD_B64": base64.b64encode(payload).decode(),
-                "CTX_SHA": "f" * 40,
-                "PR_IMAGE_DIGEST": digest,
-            }
-            result = subprocess.run(
-                [node, str(harness)],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            pinned = repo + "@" + digest
-            assert (
-                result.stdout.strip() == f"PPU_CI_RUNTIME_IMAGE={pinned}|image={pinned}"
-            )
-            env["PR_IMAGE_DIGEST"] = "other.example/repo@" + digest
-            assert subprocess.run(
-                [node, str(harness)], env=env, capture_output=True
-            ).returncode
-        bad_sha_proc = subprocess.run(
-            [node, str(harness)],
-            env={
-                **os.environ,
-                "PAYLOAD_B64": base64.b64encode(
-                    json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode()
-                ).decode("ascii"),
-                "CTX_SHA": "refs/heads/main",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert bad_sha_proc.returncode != 0
-
-        valid_payload_b64 = base64.b64encode(
-            json.dumps({"schema": 1, "runtime_image": valid_refs[0]}).encode("utf-8")
-        ).decode("ascii")
-        base_env = {k: v for k, v in os.environ.items() if k != "DEFAULT_BRANCH"}
-        empty_payload_ok = subprocess.run(
-            [node, str(harness)],
-            env={
-                **base_env,
-                "PAYLOAD_B64": valid_payload_b64,
-                "CTX_SHA": "not-checked-for-pr",
-                "CTX_EVENT": "pull_request",
-                "CTX_EMPTY_PAYLOAD": "1",
-                "DEFAULT_BRANCH": "main",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert empty_payload_ok.returncode == 0, empty_payload_ok.stderr
-        assert (
-            empty_payload_ok.stdout.strip()
-            == f"PPU_CI_RUNTIME_IMAGE={valid_refs[0]}|image={valid_refs[0]}"
-        )
-
-        empty_payload_missing_branch = subprocess.run(
-            [node, str(harness)],
-            env={
-                **base_env,
-                "PAYLOAD_B64": valid_payload_b64,
-                "CTX_SHA": "not-checked-for-pr",
-                "CTX_EVENT": "pull_request",
-                "CTX_EMPTY_PAYLOAD": "1",
-                "DEFAULT_BRANCH": "",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert empty_payload_missing_branch.returncode != 0
-        assert "default_branch" in empty_payload_missing_branch.stderr
+    for bad in invalid_payloads:
+        cfg.write_text(json.dumps(bad))
+        assert ppu_ci_images.main(args) != 0
+        assert not out.exists() and not env.exists()
 
 
 def test_ppu_ci_images_python36_host_compat():
