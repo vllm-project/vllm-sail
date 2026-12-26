@@ -8487,7 +8487,7 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
     kimi_doc = yaml.safe_load(
         (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
     )
-    for slot_name in ("eval_longctx", "prefill_long"):
+    for slot_name in ("eval_longctx", "prefill_long", "tp8_longctx"):
         for equivalent_args in (
             [],
             ["--max-model-len", "16384"],
@@ -9020,3 +9020,37 @@ def test_sigterm_cleanup_guard_restores_previous_handler_on_normal_exit() -> Non
         with ppu_recipe_runner._sigterm_cleanup_guard():
             raise RuntimeError("boom")
     assert signal.getsignal(signal.SIGTERM) is prev
+
+
+def test_deepseek_v41_flash_tp8_longctx_preset_expansion() -> None:
+    """Guard DeepSeek-V4.1-Flash tp8_longctx expansion and baseline isolation."""
+    recipe_path = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4.1-Flash.yaml"
+    baseline = ppu_recipe.resolve_recipe(
+        recipe_path, hardware="zhenwu_m890", variant="default"
+    )
+    longctx = ppu_recipe.resolve_recipe(
+        recipe_path, hardware="zhenwu_m890", variant="default", preset="tp8_longctx"
+    )
+
+    assert longctx["topology"] == {
+        "kind": "single_node",
+        "nodes": 1,
+        "devices_per_node": 8,
+    }
+    flags = longctx["flags"]
+    assert "--tensor-parallel-size" in flags
+    assert flags[flags.index("--tensor-parallel-size") + 1] == "8"
+    assert "--max-model-len" in flags
+    assert flags[flags.index("--max-model-len") + 1] == "1048576"
+    assert "--max-num-batched-tokens" in flags
+    assert flags[flags.index("--max-num-batched-tokens") + 1] == "8192"
+    assert "--speculative-config" in flags
+    spec_cfg = json.loads(flags[flags.index("--speculative-config") + 1])
+    assert spec_cfg["method"] == "dspark"
+    assert spec_cfg["num_speculative_tokens"] == 5
+
+    # Baseline TP8 serving must remain unaffected by the opt-in tp8_longctx preset.
+    assert "--max-model-len" not in baseline["flags"]
+    assert "--max-num-batched-tokens" not in baseline["flags"]
+    assert "--speculative-config" not in baseline["flags"]
+    assert ppu_recipe._infer_doc_section("tp8_longctx", "single_node") == "long_context"
