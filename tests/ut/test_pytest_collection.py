@@ -12,7 +12,6 @@ from pathlib import Path
 from tests.support.runtime_coverage import has_runtime_importorskip
 
 ROOT = Path(__file__).parents[2]
-_RUNTIME_IMPORTORSKIP_TARGETS = frozenset({"torch", "vllm", "triton"})
 # The default-branch controller also classifies release PRs that still carry these tests.
 _LEGACY_OPS_UT_FILES = {
     "tests/ut/test_ppu_ops_pipeline.py",
@@ -59,7 +58,7 @@ def validate_skip_ppu_ut_partition(
         if pin_by_file.get(rel, 0) != 0:
             raise AssertionError(f"SKIP_PPU entry has pin-UT items: {rel}")
         tree = ast.parse(target.read_text(encoding="utf-8"))
-        if has_runtime_importorskip(ast.walk(tree), _RUNTIME_IMPORTORSKIP_TARGETS):
+        if has_runtime_importorskip(ast.walk(tree)):
             raise AssertionError(f"SKIP_PPU entry uses runtime importorskip: {rel}")
 
 

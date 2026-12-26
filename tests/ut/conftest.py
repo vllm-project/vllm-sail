@@ -56,12 +56,12 @@ def _check_platform(item):
         if name in before and name in state and state[name] is before[name]:
             continue
         descriptor = inspect.getattr_static(type(platform), name, None)
-        # On first use, restrict the check to the bound classmethod leak.
-        # Other instance bindings may have been installed by __init__.
-        if platform is not original and not (
-            isinstance(descriptor, classmethod)
-            and inspect.ismethod(state[name])
-            and state[name].__self__ is type(platform)
+        # A custom initializer may bind instance methods. Classmethods must
+        # still resolve on the class, regardless of the shadowing value.
+        if (
+            platform is not original
+            and type(platform).__init__ is not object.__init__
+            and not isinstance(descriptor, classmethod)
         ):
             continue
         if not hasattr(type(descriptor), "__get__") or isinstance(

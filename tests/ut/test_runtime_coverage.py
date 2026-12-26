@@ -6,7 +6,12 @@ from textwrap import dedent
 
 import pytest
 
-from tests.support.runtime_coverage import PIN_MARKS, orphaned_tests, unrouted_tests
+from tests.support.runtime_coverage import (
+    PIN_MARKS,
+    orphaned_tests,
+    unrouted_tests,
+    unrouted_ut_tests,
+)
 
 TESTS = Path(__file__).resolve().parents[1]
 
@@ -63,14 +68,9 @@ def test_no_orphaned_runtime_tests():
 
 
 def test_runtime_importorskip_is_routed_to_pin_ut():
-    ut = TESTS / "ut"
-    gaps = {
-        f"{path.relative_to(ut)}::{name}"
-        for path in ut.rglob("test_*.py")
-        for name in unrouted_tests(path.read_text(encoding="utf-8"))
-    }
+    gaps = unrouted_ut_tests(TESTS / "ut")
     assert not gaps - _KNOWN_GAPS, (
-        "torch/vllm importorskip skips bare CPU UT and Pin UT deselects these "
+        "torch/vllm/triton importorskip skips bare CPU UT and Pin UT deselects these "
         "tests. Add @pytest.mark.requires_runtime or a suitable Pin UT marker:\n"
         + "\n".join(sorted(gaps - _KNOWN_GAPS))
     )
@@ -82,17 +82,95 @@ def test_runtime_importorskip_is_routed_to_pin_ut():
 
 def test_orphan_detection(tmp_path):
     tests = tmp_path / "tests"
-    for folder in ("ut", "e2e", "tensor", "integration"):
+    for folder in ("ut", "e2e", "tensor", "integration", "new_suite"):
         nested = tests / folder / "nested"
         nested.mkdir(parents=True)
         for name in ("test_math.py", "math_test.py", "helper.py"):
             (nested / name).touch()
+    (tests / "root_test.py").touch()
     assert orphaned_tests(tests) == [
         "tests/integration/nested/math_test.py",
         "tests/integration/nested/test_math.py",
+        "tests/new_suite/nested/math_test.py",
+        "tests/new_suite/nested/test_math.py",
+        "tests/root_test.py",
         "tests/tensor/nested/math_test.py",
         "tests/tensor/nested/test_math.py",
     ]
+
+
+def test_suffix_modules_and_triton_are_checked(tmp_path):
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    source = """
+        def test_kernel():
+            pytest.importorskip("triton")
+        def test_language():
+            pytest.importorskip("triton.language")
+        def test_cpu():
+            pytest.importorskip("triton_tools")
+    """
+    for name in ("kernel_test.py", "helpers.py"):
+        (nested / name).write_text(dedent(source), encoding="utf-8")
+    assert unrouted_ut_tests(tmp_path) == {
+        "nested/kernel_test.py::test_kernel",
+        "nested/kernel_test.py::test_language",
+    }
+
+
+def test_module_and_class_helpers_have_independent_names():
+    source = """
+        def _runtime():
+            return pytest.importorskip("vllm")
+        def _cpu(): pass
+        def test_same_name():
+            _runtime()
+        class TestHelpers:
+            def _runtime(self): pass
+            @classmethod
+            def _cpu(cls):
+                return pytest.importorskip("torch")
+            def test_same_name(self):
+                self._runtime()
+                _cpu()
+            def test_global(self):
+                _runtime()
+            def test_self(self):
+                self._cpu()
+            @classmethod
+            def test_cls(cls):
+                cls._cpu()
+    """
+    assert unrouted_tests(dedent(source)) == {
+        "test_same_name",
+        "TestHelpers::test_global",
+        "TestHelpers::test_self",
+        "TestHelpers::test_cls",
+    }
+
+
+def test_class_usefixtures_and_fixture_aliases():
+    source = """
+        @pytest.fixture(name="runtime")
+        def _installed():
+            pytest.importorskip("vllm")
+        def test_direct(runtime): pass
+        def test_cpu(): pass
+        @pytest.mark.usefixtures("runtime")
+        class TestRuntime:
+            def test_inherited(self): pass
+            @pytest.mark.requires_runtime
+            def test_marked(self): pass
+        class TestLocal:
+            @pytest.fixture(autouse=True, name="local_runtime")
+            def _local(self, runtime): pass
+            def test_autouse(self): pass
+    """
+    assert unrouted_tests(dedent(source)) == {
+        "test_direct",
+        "TestRuntime::test_inherited",
+        "TestLocal::test_autouse",
+    }
 
 
 @pytest.mark.parametrize("marker", sorted(PIN_MARKS), ids="marker-{}".format)

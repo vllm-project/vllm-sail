@@ -15,7 +15,7 @@ def _argument(call, position, name):
     return next((kw.value for kw in call.keywords if kw.arg == name), None)
 
 
-def has_runtime_importorskip(nodes, targets=("torch", "vllm")) -> bool:
+def has_runtime_importorskip(nodes) -> bool:
     for node in nodes:
         if not isinstance(node, ast.Call):
             continue
@@ -27,7 +27,7 @@ def has_runtime_importorskip(nodes, targets=("torch", "vllm")) -> bool:
             continue
         arg = _argument(node, 0, "modname")
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            if arg.value.partition(".")[0] in targets:
+            if arg.value.partition(".")[0] in {"torch", "vllm", "triton"}:
                 return True
     return False
 
@@ -85,44 +85,67 @@ def _calls(node):
         yield from _calls(child)
 
 
-def _runtime_functions(functions):
-    """Propagate through direct local helper calls and fixture dependencies."""
-    runtime = set()
+def _usefixtures(decorators):
+    return {
+        arg.value
+        for d in decorators
+        if isinstance(d, ast.Call) and ast.unparse(d.func) == "pytest.mark.usefixtures"
+        for arg in d.args
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+    }
+
+
+def _runtime_functions(module, methods, class_fixtures):
+    """Resolve calls and fixtures separately, using AST nodes as identities."""
+    functions = [*module.values(), *methods.values()]
+    fixtures = {}
     autouse = set()
+    for func in functions:
+        for decorator in func.decorator_list:
+            call = isinstance(decorator, ast.Call)
+            if ast.unparse(decorator.func if call else decorator) != "pytest.fixture":
+                continue
+            options = {
+                kw.arg: kw.value.value
+                for kw in (decorator.keywords if call else ())
+                if isinstance(kw.value, ast.Constant)
+            }
+            name = options.get("name") or func.name
+            if options.get("autouse") is True:
+                autouse.add(name)
+            fixtures[name] = func
+
+    runtime = set()
     dependencies = {}
     for func in functions:
         calls = list(_calls(func))
         if has_runtime_importorskip(calls):
-            runtime.add(func.name)
-        dependencies[func.name] = {
-            node.func.id for node in calls if isinstance(node.func, ast.Name)
-        }
-        fixture = False
-        for decorator in func.decorator_list:
-            call = isinstance(decorator, ast.Call)
-            name = ast.unparse(decorator.func if call else decorator)
-            if name == "pytest.fixture":
-                fixture = True
-                if call and any(
-                    kw.arg == "autouse" and ast.unparse(kw.value) == "True"
-                    for kw in decorator.keywords
-                ):
-                    autouse.add(func.name)
-            elif call and name == "pytest.mark.usefixtures":
-                dependencies[func.name].update(
-                    arg.value for arg in decorator.args if isinstance(arg, ast.Constant)
-                )
+            runtime.add(func)
+        refs = dependencies[func] = set()
+        for node in calls:
+            target = node.func
+            if isinstance(target, ast.Name) and target.id in module:
+                refs.add(module[target.id])
+            elif (
+                func in methods.values()
+                and isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id in {"self", "cls"}
+                and target.attr in methods
+            ):
+                refs.add(methods[target.attr])
         # Ordinary helper arguments are supplied by callers, not pytest.
-        if func.name.startswith("test") or fixture:
-            dependencies[func.name].update(
-                arg.arg for arg in func.args.args + func.args.kwonlyargs
-            )
+        if func.name.startswith("test") or func in fixtures.values():
+            names = {arg.arg for arg in func.args.args + func.args.kwonlyargs}
+            if func.name.startswith("test"):
+                names.update(autouse, class_fixtures, _usefixtures(func.decorator_list))
+            refs.update(fixtures[name] for name in names if name in fixtures)
     while (
-        added := {name for name, refs in dependencies.items() if refs & runtime}
+        added := {func for func, refs in dependencies.items() if refs & runtime}
         - runtime
     ):
         runtime.update(added)
-    return set(dependencies) if runtime & autouse else runtime
+    return runtime
 
 
 def unrouted_tests(source: str) -> set[str]:
@@ -131,35 +154,52 @@ def unrouted_tests(source: str) -> set[str]:
     tree = ast.parse(source)
     if _scope_marked(tree):
         return set()
-    functions = [n for n in tree.body if isinstance(n, _FUNCTION)]
+    functions = {n.name: n for n in tree.body if isinstance(n, _FUNCTION)}
     module_skip = has_runtime_importorskip(_calls(tree))
 
     def check(tests, required, skip):
         return {
             f.name
-            for f in tests
+            for f in tests.values()
             if f.name.startswith("test")
-            and (skip or f.name in required)
+            and (skip or f in required)
             and not any(map(_routed, f.decorator_list))
         }
 
-    missing = check(functions, _runtime_functions(functions), module_skip)
+    missing = check(functions, _runtime_functions(functions, {}, set()), module_skip)
     for cls in tree.body:
         if not isinstance(cls, ast.ClassDef) or not cls.name.startswith("Test"):
             continue
         if _scope_marked(cls) or any(map(_routed, cls.decorator_list)):
             continue
-        methods = [n for n in cls.body if isinstance(n, _FUNCTION)]
-        required = _runtime_functions(functions + methods)
+        methods = {n.name: n for n in cls.body if isinstance(n, _FUNCTION)}
+        required = _runtime_functions(
+            functions, methods, _usefixtures(cls.decorator_list)
+        )
         skip = module_skip or has_runtime_importorskip(_calls(cls))
         missing.update(f"{cls.name}::{name}" for name in check(methods, required, skip))
     return missing
 
 
+def _test_modules(root: Path):
+    return (
+        path
+        for path in root.rglob("*.py")
+        if path.name.startswith("test_") or path.name.endswith("_test.py")
+    )
+
+
+def unrouted_ut_tests(ut: Path) -> set[str]:
+    return {
+        f"{path.relative_to(ut).as_posix()}::{name}"
+        for path in _test_modules(ut)
+        for name in unrouted_tests(path.read_text(encoding="utf-8"))
+    }
+
+
 def orphaned_tests(tests: Path) -> list[str]:
     return sorted(
-        str(path.relative_to(tests.parent))
-        for folder in ("tensor", "integration")
-        for path in (tests / folder).rglob("*.py")
-        if path.name.startswith("test_") or path.name.endswith("_test.py")
+        path.relative_to(tests.parent).as_posix()
+        for path in _test_modules(tests)
+        if path.relative_to(tests).parts[0] not in {"ut", "e2e"}
     )

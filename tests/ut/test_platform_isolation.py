@@ -61,6 +61,21 @@ def test_no_lazy_resolution():
 def test_first_use():
     module.current_platform = Platform()
     module.current_platform.is_ppu = module.current_platform.is_ppu
+
+def test_callable_shadow():
+    module.current_platform = Platform()
+    module.current_platform.is_ppu = lambda: False
+
+def test_method_shadow():
+    class SimplePlatform:
+        def is_cuda(self):
+            return True
+
+    module.current_platform = SimplePlatform()
+    module.current_platform.is_cuda = lambda: False
+
+def test_repaired():
+    assert module.current_platform.is_cuda()
 """,
         encoding="utf-8",
     )
@@ -74,8 +89,13 @@ def test_first_use():
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert "5 passed, 2 errors" in output, output
-    for name in ("test_leak", "test_first_use"):
-        assert f"test_example.py::{name} leaked current_platform" in output, output
-    assert "descriptor overrides: is_ppu" in output, output
+    assert "8 passed, 4 errors" in output, output
+    for name, attr in (
+        ("test_leak", "is_ppu"),
+        ("test_first_use", "is_ppu"),
+        ("test_callable_shadow", "is_ppu"),
+        ("test_method_shadow", "is_cuda"),
+    ):
+        message = f"test_example.py::{name} leaked current_platform"
+        assert f"{message} descriptor overrides: {attr}." in output, output
     assert "monkeypatch.setattr(type(current_platform)" in output, output
