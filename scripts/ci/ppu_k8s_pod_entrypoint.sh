@@ -618,37 +618,13 @@ PY
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
-        # Seed writable local files, never links into the read-only NAS.
-        # Publish only complete files. A slow or oversized cache may supply
-        # partial coverage, and misses can still compile into the local tree.
-        local cache
+        # A timed-out seed leaves only complete kernels in the writable tree.
+        local cache script_dir
+        script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        if ! timeout 10s python3 -IS - "$dg_cache_root" "$cache" <<'PY'
-import os
-import shutil
-import stat
-import sys
-from pathlib import Path
-
-source, cache = map(Path, sys.argv[1:])
-budget = 512 * 1024 * 1024
-temporary = cache / "pending"
-for root, _, files in os.walk(source):
-    dest = cache / "warm" / Path(root).relative_to(source)
-    dest.mkdir(exist_ok=True)
-    for name in files:
-        path = Path(root) / name
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > budget:
-            continue
-        budget -= info.st_size
-        shutil.copyfile(path, temporary)
-        temporary.replace(dest / name)
-PY
-        then
-            rm -f -- "$cache/pending"
-        fi
+        timeout 10s python3 -IS "$script_dir/ppu_k8s_dgcache.py" "$dg_cache_root" "$cache" || true
+        rm -rf -- "$cache/pending_dir"
         dg_cache_root="$cache/warm"
     fi
     [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }

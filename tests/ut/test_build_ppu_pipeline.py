@@ -415,6 +415,9 @@ def test_trusted_driver_creates_and_verifies_candidate_wheels(tmp_path, tamper):
         text=True,
         env={
             **os.environ,
+            "PATH": os.pathsep.join(
+                (str(Path(sys.executable).parent), os.environ["PATH"])
+            ),
             "PYTHONPATH": str(source),
             "ARTIFACT_DIR": str(artifacts),
             "EXPECTED_SAIL_COMMIT": ("c" if tamper == "checkout" else "a") * 40,

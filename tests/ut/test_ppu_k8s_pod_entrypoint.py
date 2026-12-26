@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci import ppu_k8s_dgcache as dgcache
+
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = ROOT / "scripts" / "ci" / "ppu_k8s_pod_entrypoint.sh"
 VLLM_SHA = "1" * 40
@@ -288,6 +290,89 @@ def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_
         assert "outside artifacts_dir" in proc.stderr
 
 
+def _make_kernel(source, name, mtime):
+    kernel = source / name
+    (kernel / "nested").mkdir(parents=True)
+    (kernel / "kernel.bin").write_bytes(b"a" * 4096)
+    (kernel / "nested" / "metadata").write_bytes(b"b" * 4096)
+    os.utime(kernel, (mtime, mtime))
+    return kernel
+
+
+def test_dgcache_publishes_whole_kernels_newest_first_within_budget(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    cache = tmp_path / "cache"
+    warm = cache / "warm"
+    warm.mkdir(parents=True)
+    older = _make_kernel(source, "z-old", 100)
+    newer = _make_kernel(source, "a-new", 200)
+    large = _make_kernel(source, "oversize", 300)
+    (large / "kernel.bin").write_bytes(b"x" * 8192)
+    _make_kernel(source, ".scratch", 400)
+    _make_kernel(source, "tmp-kernel", 500)
+    (source / "alias").symlink_to(newer)
+    inventory = dgcache._inventory
+
+    def check_budget(path):
+        assert path != older, "walk continued after budget exhaustion"
+        return inventory(path)
+
+    monkeypatch.setattr(dgcache, "_inventory", check_budget)
+    dgcache.seed(source, cache, budget=8192)
+    assert list(warm.iterdir()) == [warm / newer.name]
+    assert (warm / newer.name / "kernel.bin").read_bytes() == b"a" * 4096
+    assert (warm / newer.name / "nested" / "metadata").read_bytes() == b"b" * 4096
+    assert not (cache / "pending_dir").exists()
+
+
+@pytest.mark.parametrize("failure", ["scandir", "lstat", "copyfile", "mutation"])
+def test_dgcache_discards_changed_kernel_and_continues(tmp_path, monkeypatch, failure):
+    source = tmp_path / "source"
+    cache = tmp_path / "cache"
+    warm = cache / "warm"
+    warm.mkdir(parents=True)
+    good = _make_kernel(source, "stable", 100)
+    bad = _make_kernel(source, "changing", 200)
+    pending = cache / "pending_dir"
+    if failure == "scandir":
+        scandir = os.scandir
+
+        def scan(path):
+            if path == bad:
+                raise PermissionError
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", scan)
+    elif failure == "lstat":
+        lstat = Path.lstat
+
+        def inspect(path):
+            if path == bad / "kernel.bin":
+                raise FileNotFoundError
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", inspect)
+    else:
+        copyfile = dgcache.shutil.copyfile
+
+        def copy(path, target, **kwargs):
+            copyfile(path, target, **kwargs)
+            if bad in path.parents:
+                assert pending in target.parents
+                assert not (warm / bad.name).exists()
+                if failure == "copyfile":
+                    raise OSError("writer evicted kernel")
+                os.utime(path, (1, 1))
+
+        monkeypatch.setattr(dgcache.shutil, "copyfile", copy)
+
+    dgcache.seed(source, cache, budget=8192)
+    assert list(warm.iterdir()) == [warm / good.name]
+    assert not pending.exists()
+
+
 @pytest.mark.parametrize(
     "mode,inner_script,extra_env",
     [
@@ -320,7 +405,7 @@ def test_k8s_bisect_enforces_m890_capability_and_isolated_workdir(tmp_path, bad_
                     "TEST_CACHE": cache,
                 },
             )
-            for cache in ("warm", "cold")
+            for cache in ("warm", "cold", "timeout")
         ),
         (
             "model-test",
@@ -360,7 +445,8 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'if [[ "${TIER:-}" == fast_sanity ]]; then\n'
         '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
         '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
-        '  if [[ -d "$PPU_CI_DG_CACHE_DIR" ]]; then\n'
+        '  test ! -e "$(dirname "$DG_CACHE_DIR")/pending_dir"\n'
+        '  if [[ "$TEST_CACHE" == warm ]]; then\n'
         '    test "$(cat "$DG_CACHE_DIR/warm")" = shared\n'
         "  else\n"
         '    test ! -e "$DG_CACHE_DIR/warm"\n'
@@ -399,10 +485,18 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     if extra_env.get("TEST_CACHE") == "cold":
         env["PPU_CI_HF_HOME"] = str(tmp_path / "empty-hf")
         env["PPU_CI_DG_CACHE_DIR"] = str(tmp_path / "missing")
+    elif extra_env.get("TEST_CACHE") == "timeout":
+        _write_exec(
+            bin_dir / "timeout",
+            '#!/usr/bin/env bash\nmkdir -p "${!#}/pending_dir/kernel"\n'
+            'touch "${!#}/pending_dir/kernel/partial" "$TMPDIR/timed-out"\nexit 124\n',
+        )
     res = subprocess.run(
         ["bash", str(ENTRYPOINT), mode], env=env, capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+    if extra_env.get("TEST_CACHE") == "timeout":
+        assert (tmp_path / "timed-out").exists()
     assert (dg_cache / "warm").read_text() == "shared"
     assert not (dg_cache / "miss").exists()
     assert (Path(env["PPU_CI_HF_HOME"]) / "hub").is_dir()
