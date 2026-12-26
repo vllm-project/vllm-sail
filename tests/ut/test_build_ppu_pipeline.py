@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -10,7 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.ut.test_ppu_wheel_manifest import make_donor, make_native_source, manifest
+from tests.ut.test_ppu_wheel_manifest import (
+    make_donor,
+    make_native_source,
+    make_wheels,
+    manifest,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "build_ppu_wheels.sh"
@@ -358,6 +364,115 @@ def test_pr_nightly_uses_the_verified_donor_build_for_the_requested_head():
     assert 'ppu_wheel_manifest.py" reuse-native' in SCRIPT.read_text()
 
 
+@pytest.mark.parametrize("tamper", ["none", "checkout", "helper", "symlink"])
+def test_trusted_driver_creates_and_verifies_candidate_wheels(tmp_path, tamper):
+    import yaml
+
+    source = make_native_source(tmp_path / "candidate")
+    (source / "recipes/models").mkdir(parents=True)
+    (source / "recipes/models/test.yaml").write_text("candidate")
+    (source / "tests/ppu").mkdir(parents=True)
+    (source / "scripts/ci/ppu_recipe.py").write_text("# recipe")
+    (source / "scripts/ci/ppu_wheel_manifest.py").write_text("raise SystemExit(91)")
+    (source / "sitecustomize.py").write_text("raise SystemExit(92)")
+    (source / ".git/refs").mkdir(parents=True)
+    (source / ".git/objects").mkdir()
+    (source / ".git/HEAD").write_text("a" * 40 + "\n")
+    tools = tmp_path / "trusted/scripts/ci"
+    tools.mkdir(parents=True)
+    shutil.copy2(SCRIPT.parent / "ppu_wheel_manifest.py", tools)
+    artifacts = tmp_path / "artifacts"
+    (artifacts / "wheels").mkdir(parents=True)
+    make_wheels(artifacts / "wheels")
+    if tamper == "symlink":
+        (artifacts / "wheels" / manifest.MANIFEST).symlink_to(
+            tools / "ppu_wheel_manifest.py"
+        )
+    # Run the real argument handling and post-build checks around fixture wheels.
+    script = SCRIPT.read_text()
+    driver = tools / SCRIPT.name
+    driver.write_text(
+        script[: script.index("ARTIFACT_DIR=")]
+        + 'VLLM_REUSE=1\nVLLM_SRC=unused\nfingerprint_args=()\nvllm_fingerprint=""\n'
+        + 'fail() { echo "$1" >&2; exit 1; }\n'
+        + (
+            'echo "raise SystemExit(93)" > ppu_wheel_manifest.py\n'
+            if tamper == "helper"
+            else ""
+        )
+        + script[
+            script.index('VLLM_COMMIT="${VLLM_REF}"') : script.index(
+                "mapfile -t sail_wheels"
+            )
+        ]
+    )
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    package = next(s for s in steps if s.get("name") == "Build or repackage wheels")
+    result = subprocess.run(
+        ["bash", "-c", package["run"]],
+        cwd=source,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "PATH": os.pathsep.join(
+                (str(Path(sys.executable).parent), os.environ["PATH"])
+            ),
+            "PYTHONPATH": str(source),
+            "ARTIFACT_DIR": str(artifacts),
+            "EXPECTED_SAIL_COMMIT": ("c" if tamper == "checkout" else "a") * 40,
+            "VLLM_REF": "b" * 40,
+        },
+    )
+    if tamper == "helper":
+        assert result.returncode == 1 and "manifest helper changed" in result.stderr
+    elif tamper == "symlink":
+        assert result.returncode and "destination cannot be a symlink" in result.stderr
+    elif tamper == "checkout":
+        assert (
+            result.returncode and "Wheel manifest verification failed" in result.stdout
+        )
+    else:
+        assert result.returncode == 0, result.stderr
+        data = manifest.verify(
+            artifacts / "wheels",
+            sail_commit="a" * 40,
+            vllm_commit="b" * 40,
+            require_recipes=True,
+        )
+        assert data["native_reuse"]["fingerprint"] == manifest.native_fingerprint(
+            source
+        )
+
+
+def test_public_diagnostics_ignore_candidate_and_reject_changed_sanitizer(tmp_path):
+    import yaml
+
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    step = next(s for s in steps if s.get("id") == "sanitize_diagnostics")
+    assert "steps.trusted.outcome == 'success'" in step["if"]
+    assert step["env"]["SANITIZER_SHA"] == "${{ steps.trusted.outputs.sanitizer }}"
+    helper = Path("scripts/ci/ppu_upstream_post_merge.py")
+    trusted = tmp_path / "trusted" / helper
+    trusted.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / helper, trusted)
+    candidate = tmp_path / "candidate" / helper
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("raise SystemExit(93)")
+    output = tmp_path / "artifacts/build-manifest.txt"
+    output.parent.mkdir()
+    output.write_text("status=succeeded\nsecret=never-publish\n")
+    env = {
+        **os.environ,
+        "SANITIZER_SHA": hashlib.sha256(trusted.read_bytes()).hexdigest(),
+    }
+    command = ["bash", "-c", step["run"]]
+    subprocess.run(command, env=env, cwd=tmp_path, check=True)
+    assert output.read_text() == "status=succeeded\nbuild_image_digest=not_recorded\n"
+    trusted.write_text("raise SystemExit(94)")
+    assert subprocess.run(command, env=env, cwd=tmp_path).returncode == 1
+
+
 def test_ci_uses_workflow_configured_build_and_runtime_image():
     import yaml
 
@@ -379,7 +494,9 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
         == "${{ inputs.build_image || steps.sdk.outputs.build_image }}"
     )
     checkout = next(s for s in sdk["steps"] if s.get("uses") == "actions/checkout@v4")
-    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["ref"] == next(
+        s["with"]["ref"] for s in build["steps"] if s.get("id") == "donor-checkout"
+    )
     assert checkout["with"]["persist-credentials"] is False
     assert "ppu_ci_images.py --build-image" in sdk["steps"][-1]["run"]
     assert build["container"]["image"] == "${{ needs.sdk.outputs.image }}"
@@ -1581,7 +1698,7 @@ def test_native_repack_selects_first_verified_donor(
 ) -> None:
     source = make_native_source(tmp_path / "source")
     helper_path = "scripts/ci/ppu_wheel_manifest.py"
-    shutil.copyfile(ROOT / helper_path, source / helper_path)
+    (source / helper_path).write_text("raise RuntimeError('candidate helper ran')\n")
     arch = "ppu_15;ppu_10"
     fingerprint = manifest.native_fingerprint(
         source, pytorch_sail_arch=arch, vllm_sail_hg_flags="-O3"
@@ -1692,6 +1809,8 @@ main()
     )
     headers = """
 python() {
+    [[ "$1" == -IS ]] || exit 77
+    shift
     if [[ "$3" == "$TEST_FIRST_DONOR" && "$TEST_FAILURE" =~ ^(extract|copy)$ ]]; then
         "$TEST_PYTHON" "$TEST_INJECTOR" "$@"
     else
@@ -1726,6 +1845,7 @@ git() {
         env={
             **os.environ,
             "ROOT_DIR": str(source),
+            "CI_DIR": str(SCRIPT.parent),
             "WORK_DIR": str(work),
             "VLLM_WHEEL_DIR": str(wheels),
             "VLLM_REF": pin,

@@ -393,6 +393,7 @@ def test_gate2_candidate_sha_passthrough_and_sail_native_so_reuse_without_mutati
         "#!/usr/bin/env bash\n"
         "set -Eeuo pipefail\n"
         f'ROOT_DIR="{REPO_ROOT}"\n'
+        f'CI_DIR="{REPO_ROOT}/scripts/ci"\n'
         f'WORK_DIR="{work_dir}"\n'
         f'MANIFEST="{manifest_file}"\n'
         f'VLLM_WHEEL_DIR="{vllm_wheel_out}"\n'
@@ -1350,10 +1351,8 @@ def test_review_r1_container_build_candidate_export_works_under_posix_sh_and_bas
         if "export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT" in s.get("run", "")
     )
     assert step.get("shell") == "bash"
-    snippet = step["run"].replace(
-        "bash scripts/ci/build_ppu_wheels.sh",
-        'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"',
-    )
+    snippet = step["run"].split("slot=0", 1)[0]
+    snippet += 'printf "%s" "${VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT:-unset}"'
     for sh in shells:
         proc = subprocess.run(
             [sh, "-e", "-c", snippet],

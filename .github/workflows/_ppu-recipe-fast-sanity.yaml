@@ -179,13 +179,17 @@ jobs:
           [[ "${art_nonce}" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::Failed to generate artifact nonce"; exit 1; }
           echo "::add-mask::${log_dir}"
           echo "::add-mask::${art_nonce}"
+          if [[ "$PR_MODE" == true ]]; then
+            mount_log_dir="$(mktemp -d "${log_dir%/*}/ppu-k8s-mount-log-XXXXXX")"
+            printf '::add-mask::%s\n' /nas_aisw/datasets
+            echo "::add-mask::${mount_log_dir}"
+            printf 'mount_log_dir=%s\n' "$mount_log_dir" >> "$GITHUB_OUTPUT"
+          fi
 
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-artifacts.XXXXXX")"
           public="$(mktemp -d "${RUNNER_TEMP}/ppu-recipe-public.XXXXXX")"
           source_rel=".ppu-recipe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
-          trusted_rel=".ppu-recipe-trusted-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trusted="${GITHUB_WORKSPACE}/${trusted_rel}"
           trusted_host_rel=".ppu-recipe-trusted-host-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trusted_host="${GITHUB_WORKSPACE}/${trusted_host_rel}"
           wheels_rel=".ppu-recipe-wheels-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -198,8 +202,6 @@ jobs:
             printf 'public=%s\n' "$public"
             printf 'source_rel=%s\n' "$source_rel"
             printf 'source=%s\n' "$source"
-            printf 'trusted_rel=%s\n' "$trusted_rel"
-            printf 'trusted=%s\n' "$trusted"
             printf 'trusted_host_rel=%s\n' "$trusted_host_rel"
             printf 'trusted_host=%s\n' "$trusted_host"
             printf 'wheels_rel=%s\n' "$wheels_rel"
@@ -214,36 +216,6 @@ jobs:
             if (process.env.ACTIONS_CACHE_MODE !== 'none') {
               core.setFailed('PPU CI requires cache-mode: none');
             }
-
-      - name: Check out vLLM SAIL
-        uses: actions/checkout@v4
-        with:
-          github-server-url: https://github.com
-          ref: ${{ inputs.pr_head_sha || github.sha }}
-          path: ${{ steps.runtime.outputs.source_rel }}
-          persist-credentials: false
-
-      - name: Verify checked-out revision
-        env:
-          EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
-          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
-        run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
-
-      - name: Check out trusted K8s entrypoint
-        uses: actions/checkout@v4
-        with:
-          github-server-url: https://github.com
-          ref: ${{ github.sha }}
-          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
-          sparse-checkout-cone-mode: false
-          path: ${{ steps.runtime.outputs.trusted_rel }}
-          persist-credentials: false
-
-      - name: Verify trusted K8s entrypoint revision
-        env:
-          EXPECTED_SHA: ${{ github.sha }}
-          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
-        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Check out trusted host CI scripts
         id: host-checkout
@@ -261,6 +233,66 @@ jobs:
           EXPECTED_SHA: ${{ github.event_name == 'pull_request' && steps.host-checkout.outputs.commit || github.sha }}
           TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
         run: test "$(git -c safe.directory="$TRUSTED_HOST_DIR" -C "$TRUSTED_HOST_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
+      - name: Set the CI runtime image
+        id: runtime-image
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
+
+      # cluster-run stages the entire workspace. Even the preview merge SHA
+      # must stay out of the pod that can see the full dataset tree.
+      - name: Resolve PR Fast Sanity checkpoint
+        id: mount-probe
+        if: inputs.pr_mode
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        env:
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          TIER: fast_sanity
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
+          image: ${{ steps.runtime-image.outputs.image }}
+          timeout_minutes: 15
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
+          job_suffix: recipe-mount-probe
+          default_nas_mounts: none
+          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
+          command: |
+            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
+
+      - name: Set Fast Sanity worker mounts
+        id: mounts
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          PR_CANDIDATE: ${{ inputs.pr_mode }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
+          MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
+        run: bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-fast-mounts
+
+      - name: Check out vLLM SAIL
+        uses: actions/checkout@v4
+        with:
+          github-server-url: https://github.com
+          ref: ${{ inputs.pr_head_sha || github.sha }}
+          path: ${{ steps.runtime.outputs.source_rel }}
+          persist-credentials: false
+
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
+          SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+        run: test "$(git -c safe.directory="$SOURCE_DIR" -C "$SOURCE_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
 
       - name: Resolve expected upstream commit
         id: upstream
@@ -288,20 +320,12 @@ jobs:
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
 
-      - name: Set the CI runtime image
-        id: runtime-image
-        env:
-          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
-          PR_IMAGE_DIGEST: ${{ inputs.image_digest }}
-        run: |
-          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env "$GITHUB_ENV"
-
       - name: Run recipe fast sanity on K8s PPU cluster
         id: recipe
         uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
-          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
           SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
@@ -327,7 +351,7 @@ jobs:
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
-          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw
+          host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
           command: |
@@ -471,12 +495,11 @@ jobs:
         shell: bash
         env:
           SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
-          TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
           TRUSTED_HOST_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
         run: |
           : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE is required}"
-          for rel in "${SOURCE_REL:-}" "${TRUSTED_REL:-}" "${TRUSTED_HOST_REL:-}" "${WHEELS_REL:-}"; do
+          for rel in "${SOURCE_REL:-}" "${TRUSTED_HOST_REL:-}" "${WHEELS_REL:-}"; do
             [[ -n "$rel" ]] || continue
             if [[ ! "$rel" =~ ^\.ppu-[a-z0-9-]+-[0-9]+-[0-9]+$ ]]; then
               echo "::warning::Skipping unexpected checkout path: $rel" >&2
