@@ -1922,6 +1922,78 @@ def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, field):
         )
 
 
+@pytest.mark.parametrize(
+    ("replay_ids", "diagnosis"),
+    [
+        ([17, 31, 31], "first_difference=none same_message=False"),
+        ([17, 31], "first_difference=2"),
+        ([17, 42], "first_difference=1"),
+        (None, "replay=unavailable"),
+    ],
+)
+def test_failed_step5_probe_keeps_first_failure(monkeypatch, replay_ids, diagnosis):
+    policy = yaml.safe_load(
+        (POLICY_DIR / "models/step-5-preview-810e.yaml").read_text()
+    )
+    probe = policy["tiers"]["model_sanity"]["stages"][0]["probe"]
+    requests = []
+
+    def respond(req, *, timeout):
+        requests.append(json.loads(req.data))
+        first = len(requests) == 1
+        if not first:
+            assert timeout == 30
+            if replay_ids is None:
+                raise TimeoutError("unavailable")
+        choice = {
+            "message": {"content": None, "reasoning": "濋渶" * 8 if first else "42"},
+            "token_ids": [17, 31, 31] if first else replay_ids,
+            "finish_reason": "length" if first else "stop",
+        }
+        payload = {
+            "prompt_token_ids": [1234567],
+            "choices": [choice],
+            "usage": {"completion_tokens": len(choice["token_ids"])},
+        }
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+    with pytest.raises(RuntimeError, match="missing expected substring") as exc:
+        ppu_recipe_runner._send_chat_probe(port=9985, served_name="step5", probe=probe)
+    msg = str(exc.value)
+    assert "濋渶" in msg and "1234567" not in msg
+    assert "finish_reason=length" in msg and "token_ids=[17, 31, 31]" in msg
+    assert diagnosis in msg
+    first, replay = requests
+    assert first["return_token_ids"] and replay.pop("cache_salt")
+    assert first == replay
+
+
+@pytest.mark.parametrize(
+    ("expected", "temperature", "return_ids"),
+    [("42", 0, True), ("42", 1, False), (None, 0, False)],
+)
+def test_successful_chat_probe_sends_one_request(
+    monkeypatch, expected, temperature, return_ids
+):
+    response = {"choices": [{"message": {"content": "42"}, "token_ids": [42]}]}
+    send = Mock(return_value=BytesIO(json.dumps(response).encode()))
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", send)
+    result = ppu_recipe_runner._send_chat_probe(
+        port=9985,
+        served_name="example",
+        probe={
+            "prompt": "Compute 6 * 7.",
+            "expected_substring": expected,
+            "temperature": temperature,
+        },
+    )
+    assert result["status"] == "pass"
+    send.assert_called_once()
+    body = json.loads(send.call_args.args[0].data)
+    assert body.get("return_token_ids", False) is return_ids
+
+
 def test_810e_recipe_admission_and_golden_identity() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 

@@ -22,6 +22,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
+from itertools import zip_longest
 from pathlib import Path
 from threading import Timer
 from typing import Any
@@ -261,6 +262,54 @@ def _chat_probe_body(served_name: str, probe: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+def _post_chat_probe(port: int, body: dict[str, Any], timeout: int) -> dict[str, Any]:
+    req = Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _probe_mismatch_details(
+    port: int, body: dict[str, Any], raw: dict[str, Any], timeout: int
+) -> str:
+    """Compare generated IDs before chat parsing, without accepting a retry."""
+    choice = raw["choices"][0]
+    ids = choice.get("token_ids")
+    details = (
+        f"finish_reason={choice.get('finish_reason')} "
+        f"completion_tokens={(raw.get('usage') or {}).get('completion_tokens')}"
+    )
+    if not ids or not body.get("return_token_ids"):
+        return details
+    details += f" token_ids={ids[:16]}"
+    # Isolate the replay from any prefix blocks populated by the failed request.
+    try:
+        replay = _post_chat_probe(
+            port, {**body, "cache_salt": secrets.token_hex(16)}, min(timeout, 30)
+        )
+        replay_choice = replay["choices"][0]
+        other = replay_choice["token_ids"]
+        if not other:
+            return details + " replay=unavailable"
+        if raw.get("prompt_token_ids") != replay.get("prompt_token_ids"):
+            return details + " replay=prompt_changed"
+        first = next(
+            (i for i, (a, b) in enumerate(zip_longest(ids, other)) if a != b),
+            "none",
+        )
+        same_message = choice["message"] == replay_choice["message"]
+        return (
+            f"{details} replay_token_ids={other[:16]} "
+            f"first_difference={first} same_message={same_message}"
+        )
+    except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError):
+        return details + " replay=unavailable"
+
+
 def _send_chat_probe(
     *,
     port: int,
@@ -271,15 +320,11 @@ def _send_chat_probe(
     body = _chat_probe_body(served_name, probe)
     body["max_completion_tokens"] = int(probe.get("max_tokens", 128))
     body["temperature"] = float(probe.get("temperature", 0.0))
-    req = Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    expected = probe.get("expected_substring")
+    if expected and body["temperature"] == 0:
+        body["return_token_ids"] = True
     t0 = time.monotonic()
-    with urlopen(req, timeout=timeout) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
+    raw = _post_chat_probe(port, body, timeout)
     elapsed = round(time.monotonic() - t0, 3)
     choice = raw["choices"][0]
     message = choice.get("message", {})
@@ -287,15 +332,15 @@ def _send_chat_probe(
     reasoning = message.get("reasoning") or message.get("reasoning_content") or ""
     combined = f"{content}\n{reasoning}".strip()
     completion_tokens = int((raw.get("usage") or {}).get("completion_tokens") or 0)
-    expected = probe.get("expected_substring")
-    if expected:
+    if expected and expected not in combined:
+        details = _probe_mismatch_details(port, body, raw, timeout)
         if not combined:
-            raise RuntimeError(f"empty completion from chat probe: {raw}")
-        if expected not in combined:
-            raise RuntimeError(
-                f"probe response missing expected substring {expected!r}: {combined[:200]!r}"
-            )
-    elif completion_tokens < 1 and not combined:
+            raise RuntimeError(f"empty completion from chat probe: {details}")
+        raise RuntimeError(
+            f"probe response missing expected substring {expected!r}: "
+            f"{combined[:200]!r} ({details})"
+        )
+    if completion_tokens < 1 and not combined:
         raise RuntimeError(f"empty dummy completion from chat probe: {raw}")
     return {
         "status": "pass",
