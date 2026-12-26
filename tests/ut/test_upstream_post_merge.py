@@ -5670,6 +5670,46 @@ def node_bin():
     return node
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_drift_issue_search_includes_later_pages_and_ignores_prs(
+    canary_jobs, node_bin, tmp_path, existing
+):
+    script = next(
+        step["with"]["script"]
+        for step in canary_jobs["publish-and-triage"]["steps"]
+        if step.get("name", "").startswith("Open or update bucketed")
+    )
+    payload = {"should_file_sail_issue": True, "title": "drift", "body": "details"}
+    (tmp_path / "issue-payload.json").write_text(json.dumps(payload))
+    driver = """
+const assert = require("node:assert/strict");
+const context = {repo: {owner: "owner", repo: "repo"}};
+const issues = {
+  listForRepo() { throw Error("missing pagination"); },
+  update: args => console.log(JSON.stringify(["update", args.issue_number])),
+  create: args => console.log(JSON.stringify(["create", args.title])),
+};
+const github = {rest: {issues}, paginate: async (method, args) => {
+  assert.equal(method, issues.listForRepo);
+  assert.deepEqual(args, {...context.repo, state: "open", per_page: 100});
+  const first = Array(100).fill({number: 1, title: "drift", pull_request: {}});
+  return process.argv[1] === "True" ? [...first, {number: 101, title: "drift"}] : first;
+}};
+(async () => {
+"""
+    result = subprocess.check_output(
+        [
+            node_bin,
+            "-e",
+            driver + script.replace("/tmp/post-merge-public/", "./") + "})();",
+            str(existing),
+        ],
+        cwd=tmp_path,
+        text=True,
+    )
+    assert json.loads(result) == (["update", 101] if existing else ["create", "drift"])
+
+
 @pytest.fixture(scope="module")
 def discovery_scripts(canary_jobs):
     def script(job, step):

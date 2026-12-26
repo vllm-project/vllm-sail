@@ -3383,6 +3383,11 @@ def nightly_setup(body, permission_value="write"):
     "body, expected_case_id",
     [
         ("/ci run nightly deepseek-v4-mxfp4-dp-ep", "deepseek-v4-mxfp4-dp-ep"),
+        ("/ci run nightly qwen3.8-27b-810e", "qwen3.8-27b-810e"),
+        (
+            "/ci run nightly deepseek-v4-flash-810e glm-5.3",
+            "deepseek-v4-flash-810e,glm-5.3",
+        ),
         ("/ci run nightly all", "all"),
         (
             "/ci run nightly glm-5.3,deepseek-v4-flash",
@@ -3418,6 +3423,9 @@ def test_nightly_command_dispatches_exact_cases_and_head_without_formal_status(
     [
         ("/ci nightly", "read", "/ci run nightly <case[,case...]|all>"),
         ("/ci run nightly", "read", "List of available Nightly cases"),
+        ("/ci run nightly", "read", "M890 only"),
+        ("/ci run nightly", "read", "/ci run nightly qwen3.8-27b-810e"),
+        ("/ci run nightly all,qwen3.8-27b-810e", "write", "Cannot combine"),
         ("/ci run nightly all,glm-5.3", "write", "Cannot combine"),
         ("/ci run nightly glm-5.3,glm-5.3", "write", "Duplicate"),
         ("/ci run nightly glm-5.3,", "write", "Use `/ci run nightly"),
@@ -3711,6 +3719,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 
     for case, attempt, status, reason, score, micro in (
         ("minimax-m3", 1, "pass", "not_applicable", 0.91, "pass"),
+        ("qwen3.8-27b-810e", 1, "pass", "not_applicable", 0.92, "pass"),
         ("glm-5.3", 1, "fail", "server_startup_failed", None, None),
         ("glm-5.3", 2, "pass", "not_applicable", 0.93, "pass"),
         ("deepseek-v4-flash", 1, "fail", "gsm8k_gate_failed", 0.50, None),
@@ -3732,9 +3741,9 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
             )
         )
 
-    def job(case, attempt, conclusion):
+    def job(case, attempt, conclusion, hardware="zhenwu_m890"):
         return {
-            "name": f"PR Nightly Recipe / Model sanity & micro-E2E {case}",
+            "name": f"PR Nightly Recipe ({hardware}) / Model sanity & micro-E2E {case}",
             "started_at": f"2026-01-01T0{attempt}:00:00Z",
             "completed_at": f"2026-01-01T0{attempt}:10:00Z",
             "conclusion": conclusion,
@@ -3797,6 +3806,17 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     deepseek_failed = job("deepseek-v4-flash", 1, "failure")
     setup_failed = job("deepseek-v4-flash", 2, "failure")
     flash = job("glm-5.3-flash", 1, "success")
+
+    qwen = job("qwen3.8-27b-810e", 1, "success", "zhenwu_810e")
+    body = report(
+        "qwen3.8-27b-810e,glm-5.3",
+        "success",
+        [glm_failed, qwen],
+        [glm_passed, qwen],
+    )
+    assert "(2/2 passed)" in body
+    assert "| `qwen3.8-27b-810e` | recipe | pass | 92.00% (1319) | pass | — |" in body
+    assert body.index("| `qwen3.8-27b-810e`") < body.index("| `glm-5.3`")
 
     # Attempt 1 reads its summary without querying the jobs API.
     assert "- GSM8K: 91.00% (1319 samples)" in report(

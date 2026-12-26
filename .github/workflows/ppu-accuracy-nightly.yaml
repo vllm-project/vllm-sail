@@ -40,7 +40,7 @@ on:
         default: false
         type: boolean
       notify:
-        description: "Send Nightly summary notification on official branches (default: false; scheduled runs always notify)"
+        description: "Ignored for compatibility. Only full dispatches by t-head-pr-security-bot[bot] on main or releases/* notify DingTalk."
         required: false
         default: false
         type: boolean
@@ -108,8 +108,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MODELS: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && 'recipe:all' || '' }}
         run: |
+          # Older release workflows still honor notify=true for non-bot dispatches.
           gh workflow run ppu-accuracy-nightly.yaml --repo "$GITHUB_REPOSITORY" \
-            --ref releases/v0.34.0 -f "models=$MODELS" -f notify=true
+            --ref releases/v0.34.0 -f "models=$MODELS"
 
   build:
     name: Build nightly wheels
@@ -631,8 +632,10 @@ jobs:
       always() && !cancelled() &&
       github.repository == 'vllm-project/vllm-sail' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/releases/')) &&
+      github.actor == 't-head-pr-security-bot[bot]' &&
+      github.triggering_actor == 't-head-pr-security-bot[bot]' &&
       ((github.event_name == 'schedule' && vars.PPU_NIGHTLY_SCHEDULE_DISABLED != 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.notify == true &&
+       (github.event_name == 'workflow_dispatch' &&
         needs.select.result == 'success' && needs.select.outputs.full_run == 'true'))
     runs-on: sail-cluster
     container:

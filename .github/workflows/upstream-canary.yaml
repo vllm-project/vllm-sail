@@ -2066,7 +2066,7 @@ jobs:
             if (!payload.should_file_sail_issue || !payload.title || !payload.body) return;
 
             const { owner, repo } = context.repo;
-            const { data: issues } = await github.rest.issues.listForRepo({
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner,
               repo,
               state: "open",

@@ -341,6 +341,23 @@ def test_image_build_captures_the_pinned_image_stack_before_building():
     assert verify < text.index("status=succeeded")
 
 
+def test_pr_nightly_uses_the_verified_donor_build_for_the_requested_head():
+    import yaml
+
+    nightly = yaml.safe_load((WORKFLOW.parent / "ppu-pr-nightly.yaml").read_text())
+    build = nightly["jobs"]["build"]
+    assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
+    assert build["permissions"] == {"contents": "read", "actions": "read"}
+    assert build["with"] == {
+        "pr_head_sha": "${{ inputs.head_sha }}",
+        "resolve_native_donors": True,
+    }
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
+    donors = next(step for step in steps if step.get("id") == "donors")
+    assert donors["env"]["CANDIDATE_SHA"] == "${{ inputs.pr_head_sha || github.sha }}"
+    assert 'ppu_wheel_manifest.py" reuse-native' in SCRIPT.read_text()
+
+
 def test_ci_uses_workflow_configured_build_and_runtime_image():
     import yaml
 

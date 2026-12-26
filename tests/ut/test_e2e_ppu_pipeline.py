@@ -56,6 +56,10 @@ def _workflow(path: Path) -> dict:
 # --- model catalog -----------------------------------------------------------
 
 
+def test_retired_kernel_perf_script_is_removed() -> None:
+    assert not (ROOT / "scripts/ci/perf_regression.sh").exists()
+
+
 def test_pr_smoke_catalog_contract() -> None:
     catalog = _catalog()
     assert isinstance(catalog, list) and catalog
@@ -88,6 +92,34 @@ def test_qwen_smoke_catalog_targets_both_boards(key: str, board: str) -> None:
 
 
 # --- matrix selector ---------------------------------------------------------
+
+
+def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path):
+    policy = "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
+    recipe = yaml.safe_load((ROOT / policy).read_text())["recipe"]
+    for path in (policy, recipe, "tests/ppu/policy/datasets/gsm8k.yaml"):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / path).read_bytes())
+    candidate = (tmp_path / policy).with_name("new-model.yaml")
+    (tmp_path / policy).rename(candidate)
+    result = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            str(SELECT),
+            "--recipes",
+            "new-model",
+            "model_sanity",
+            "--hardware",
+            "all",
+            "--repo-root",
+            str(tmp_path),
+        ],
+        text=True,
+    )
+    (row,) = json.loads(result.removeprefix("recipe_matrix="))["include"]
+    assert (row["key"], row["hardware"]) == ("new-model", "zhenwu_810e")
 
 
 def test_selector_defaults_to_smoke_and_legacy_entries_are_smoke() -> None:

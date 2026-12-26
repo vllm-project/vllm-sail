@@ -147,7 +147,7 @@ class NotifySummaryTest(unittest.TestCase):
         self.assertNotIn("直达 Job", payload["markdown"]["text"])
         self.assertNotIn("PRIVATE", str(payload))
 
-    def test_workflow_limits_manual_notifications_to_selected_full_runs(self):
+    def test_workflow_limits_dispatch_notifications_to_full_bot_runs(self):
         workflow = (
             Path(__file__).resolve().parents[2]
             / ".github/workflows/ppu-accuracy-nightly.yaml"
@@ -156,17 +156,21 @@ class NotifySummaryTest(unittest.TestCase):
         notify_input = workflow_doc[True]["workflow_dispatch"]["inputs"]["notify"]
         self.assertEqual("boolean", notify_input["type"])
         self.assertIs(False, notify_input["default"])
+        self.assertIn("Ignored", notify_input["description"])
         jobs = workflow_doc["jobs"]
         self.assertEqual(
             "${{ steps.select.outputs.full_run }}",
             jobs["select"]["outputs"]["full_run"],
         )
-        self.assertIn("-f notify=true", jobs["dispatch-release"]["steps"][0]["run"])
+        self.assertNotIn("-f notify=", jobs["dispatch-release"]["steps"][0]["run"])
         job = jobs["notify-summary"]
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
+        self.assertNotIn("inputs.notify", condition)
+        for actor in ("github.actor", "github.triggering_actor"):
+            self.assertIn(f"{actor} == 't-head-pr-security-bot[bot]'", condition)
         self.assertIn(
-            "(github.event_name == 'workflow_dispatch' && inputs.notify == true && "
+            "(github.event_name == 'workflow_dispatch' && "
             "needs.select.result == 'success' && needs.select.outputs.full_run == 'true')",
             condition,
         )

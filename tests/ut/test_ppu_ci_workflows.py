@@ -25,6 +25,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
+NIGHTLY_BOT = "t-head-pr-security-bot[bot]"
+NIGHTLY_ACTORS = {"github.actor": NIGHTLY_BOT, "github.triggering_actor": NIGHTLY_BOT}
 CPU_UT_IMAGE_ACTION = "./.github/actions/build-cpu-ut-image"
 DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
 EXPECTED_SHA = "${{ inputs.pr_head_sha || github.sha }}"
@@ -211,6 +213,8 @@ def _assert_cluster_runner_container(job):
         ("run-ci-command.yml", "command", DEFAULT_BRANCH),
         ("ppu-pr-ci.yaml", "validate", "${{ github.sha }}"),
         ("ppu-pr-ci.yaml", "report", "${{ github.sha }}"),
+        ("ppu-pr-nightly.yaml", "validate", "${{ github.sha }}"),
+        ("ppu-pr-nightly.yaml", "report", "${{ github.sha }}"),
         ("ppu-preview-report.yaml", "preview", "${{ github.sha }}"),
     ],
 )
@@ -230,7 +234,7 @@ def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
     run_steps = [step["run"] for step in job["steps"] if "run" in step]
     module = (
         "scripts.ci.ppu_pr_nightly"
-        if name == "run-ci-command.yml"
+        if name in {"run-ci-command.yml", "ppu-pr-nightly.yaml"}
         else "scripts.ci.ppu_ci_command"
     )
     assert f"python3 -m {module} {job_id}" in run_steps
@@ -815,12 +819,8 @@ def test_pr_pipeline_structure():
     inputs = call["inputs"]
     assert inputs["pr_head_sha"]["type"] == "string"
     assert inputs["pr_head_sha"]["required"] is True
-    for flag in (
-        "skip_ppu",
-        "skip_device_tests",
-        "resolve_native_donors",
-        "upstream_reuse_only",
-    ):
+    assert not {"runtime_version", "skip_device_tests"} & inputs.keys()
+    for flag in ("skip_ppu", "resolve_native_donors", "upstream_reuse_only"):
         assert inputs[flag]["type"] == "boolean"
         assert inputs[flag]["default"] is False
     assert inputs["existing_build_run_id"]["default"] == ""
@@ -854,7 +854,6 @@ def test_pr_pipeline_structure():
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
         "SKIP_PPU": "${{ inputs.skip_ppu }}",
-        "SKIP_DEVICE_TESTS": "${{ inputs.skip_device_tests }}",
         "UPSTREAM_REUSE_ONLY": "${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}",
         "PREVIEW_LANES": "${{ inputs.preview_lanes || '' }}",
         "RUN_ALL_TESTS": "${{ inputs.run_all_tests || '' }}",
@@ -932,7 +931,6 @@ def test_docs_only_call_uses_hosted_gate_without_ppu_jobs():
                 }
             ),
             "SKIP_PPU": "true",
-            "SKIP_DEVICE_TESTS": "false",
             "EXISTING_BUILD_RUN_ID": "",
             "WHEEL_SOURCE_SHA": "",
         },
@@ -941,25 +939,6 @@ def test_docs_only_call_uses_hosted_gate_without_ppu_jobs():
     )
     assert result.returncode == 0, result.stderr
     assert "PPU CI skipped: no PPU-impacting changes" in result.stdout
-
-
-def test_skip_device_tests_guards_the_device_lanes():
-    jobs = workflow("ppu-build-and-test.yaml")["jobs"]
-    context = {
-        "github.event_name": "workflow_dispatch",
-        "inputs.skip_ppu": False,
-        "inputs.skip_device_tests": True,
-        "inputs.existing_build_run_id": "",
-        "inputs.wheel_source_sha": "",
-        "needs.runtime-image.result": "success",
-        "needs.build.result": "success",
-    }
-    # Building wheels for a lane that tests elsewhere must not also allocate
-    # the pin-UT and Fast Sanity hosts.
-    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
-        assert not expression(jobs[job_id]["if"], context)
-    assert expression(jobs["build"]["if"], context)
-    assert expression(jobs["gate"]["if"], context)
 
 
 @pytest.mark.parametrize("recipe_supported", ["true", "false"])
@@ -1000,7 +979,6 @@ def test_partial_preview_reuse_runs_only_missing_lanes(
         "github.event_name": "workflow_dispatch",
         "inputs.preview_lanes": lanes,
         "inputs.skip_ppu": False,
-        "inputs.skip_device_tests": False,
         "needs.runtime-image.result": "success",
         "needs.runtime-image.outputs.upstream_reuse": "true",
         "needs.runtime-image.outputs.recipe_sanity": recipe,
@@ -1050,7 +1028,6 @@ def test_partial_preview_reuse_runs_only_missing_lanes(
     [
         ({"GITHUB_EVENT_NAME": "pull_request"}, "Only formal PR CI"),
         ({"SKIP_PPU": "true"}, "Cannot combine"),
-        ({"SKIP_DEVICE_TESTS": "true"}, "Cannot combine"),
         ({"UPSTREAM_REUSE_ONLY": "true"}, "Cannot combine"),
         ({"PREVIEW_LANES": "pin models upstream"}, "partial set"),
         ({"PREVIEW_LANES": "pin pin"}, "partial set"),
@@ -1065,7 +1042,6 @@ def test_gate_rejects_unverified_preview_skips(
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "PREVIEW_LANES": "pin",
         "SKIP_PPU": "false",
-        "SKIP_DEVICE_TESTS": "false",
         "UPSTREAM_REUSE_ONLY": "false",
         "JOB_RESULTS": "{}",
     }
@@ -1075,8 +1051,7 @@ def test_gate_rejects_unverified_preview_skips(
         exec(_gate_code(build_jobs), {})
 
 
-@pytest.mark.parametrize("skip_device_tests,returncode", [("true", 0), ("false", 1)])
-def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
+def test_gate_rejects_skipped_device_tests_after_successful_build():
     step = workflow("ppu-build-and-test.yaml")["jobs"]["gate"]["steps"][0]
     script = step["run"].replace(
         "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
@@ -1094,16 +1069,14 @@ def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
             }
         ),
         "SKIP_PPU": "false",
-        "SKIP_DEVICE_TESTS": skip_device_tests,
         "EXISTING_BUILD_RUN_ID": "",
         "WHEEL_SOURCE_SHA": "",
     }
     result = subprocess.run(
         ["bash", "-e", "-c", script], env=env, capture_output=True, text=True
     )
-    # Only the explicit switch tolerates the skipped lanes; the default stays
-    # fail-closed so a broken device lane cannot hide behind it.
-    assert result.returncode == returncode, result.stderr
+    assert result.returncode != 0
+    assert "pin-unit-tests did not succeed: skipped" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -2206,7 +2179,6 @@ def test_gate_executes_fail_closed_truth_table(build_jobs):
         ):
             context = {
                 "inputs.skip_ppu": False,
-                "inputs.skip_device_tests": False,
                 "inputs.upstream_reuse_only": upstream_reuse_only,
                 "inputs.existing_build_run_id": run_id,
                 "inputs.wheel_source_sha": source,
@@ -2372,7 +2344,6 @@ def test_recipe_gate_accepts_skip_only_for_unsupported_source(
             **os.environ,
             "JOB_RESULTS": json.dumps(results),
             "SKIP_PPU": "false",
-            "SKIP_DEVICE_TESTS": "false",
             "RECIPE_PUBLIC_ENABLED": "true",
             "EXISTING_BUILD_RUN_ID": "",
             "WHEEL_SOURCE_SHA": "",
@@ -2392,7 +2363,6 @@ def test_upstream_reuse_lane_requires_the_entry_script(build_jobs, supported):
     context = {
         "github.event_name": "workflow_dispatch",
         "inputs.skip_ppu": False,
-        "inputs.skip_device_tests": False,
         "inputs.existing_build_run_id": "",
         "inputs.wheel_source_sha": "",
         "needs.runtime-image.result": "success",
@@ -2442,7 +2412,6 @@ def test_gate_accepts_skipped_reuse_only_without_the_entry_script(
             **os.environ,
             "JOB_RESULTS": json.dumps(results),
             "SKIP_PPU": "false",
-            "SKIP_DEVICE_TESTS": "false",
             "EXISTING_BUILD_RUN_ID": "",
             "WHEEL_SOURCE_SHA": "",
         },
@@ -2516,7 +2485,6 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
     env = {
         **os.environ,
         "SKIP_PPU": "false",
-        "SKIP_DEVICE_TESTS": "false",
         "EXISTING_BUILD_RUN_ID": "",
         "WHEEL_SOURCE_SHA": "",
     }
@@ -2643,7 +2611,7 @@ def test_accuracy_nightly_routes_selected_models(
                 "github.ref": "refs/heads/main",
                 "github.event_name": event,
                 "inputs.models": models,
-                "inputs.notify": True,
+                **NIGHTLY_ACTORS,
                 "needs.select.result": "failure",
                 "needs.select.outputs.full_run": "true",
             },
@@ -2668,31 +2636,13 @@ def test_accuracy_nightly_routes_selected_models(
     context.update(
         {
             "inputs.models": models,
-            "inputs.notify": True,
+            **NIGHTLY_ACTORS,
             "needs.select.outputs.full_run": values.get("full_run", ""),
         }
     )
     full_selection = recipe_slugs == ""
     assert values["full_run"] == str(full_selection).lower()
     assert bool(expression(jobs["notify-summary"]["if"], context)) == full_selection
-    if event == "workflow_dispatch" and full_selection:
-        assert (
-            bool(
-                expression(
-                    jobs["notify-summary"]["if"], {**context, "inputs.notify": False}
-                )
-            )
-            is False
-        )
-        assert (
-            bool(
-                expression(
-                    jobs["notify-summary"]["if"],
-                    {k: v for k, v in context.items() if k != "inputs.notify"},
-                )
-            )
-            is False
-        )
     assert "accuracy" not in jobs
     light_perf = jobs["recipe-light-perf"]
     assert (
@@ -2842,6 +2792,18 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
+@pytest.mark.parametrize(
+    "hardware,board", [("zhenwu_m890", "ZW-M890P"), ("zhenwu_810e", "OAM-810E")]
+)
+def test_pr_nightly_routes_probe_and_evaluation_to_the_policy_board(hardware, board):
+    job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    for step_id in ("mount-probe", "recipe"):
+        step = find_step(job["steps"], id=step_id)
+        selector = step["with"]["node_selector"].removeprefix("board-type=")
+        assert expression(selector, {"inputs.hardware": hardware}) == board
+        assert step["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
+
+
 def test_pr_nightly_allows_time_for_the_mount_probe():
     job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
     probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
@@ -2872,180 +2834,79 @@ def test_accuracy_nightly_notification_when_selection_did_not_confirm_full_run(
         "github.ref": "refs/heads/main",
         "github.event_name": event,
         "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
-        "inputs.notify": True,
+        **NIGHTLY_ACTORS,
         "needs.select.result": selection,
     }
     assert bool(expression(notify["if"], context)) == expected
 
 
 @pytest.mark.parametrize(
-    (
-        "repository",
-        "ref",
-        "event",
-        "disabled",
-        "notify_input",
-        "selection",
-        "full_run",
-        "expected",
-    ),
+    "repository,ref,expected",
     [
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/main",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            True,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/releases/v0.34.0",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            True,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/releases/v0.35.0",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            True,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/main",
-            "workflow_dispatch",
-            "false",
-            False,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/releases/v0.34.0",
-            "workflow_dispatch",
-            "false",
-            False,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/releases/v0.35.0",
-            "workflow_dispatch",
-            "false",
-            False,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/main",
-            "schedule",
-            "false",
-            False,
-            "success",
-            "true",
-            True,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/ci/deepseek-v41-forward-perf",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/feat/test",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/heads/releases-preview",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "someone/vllm-sail",
-            "refs/heads/main",
-            "schedule",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "someone/vllm-sail",
-            "refs/heads/main",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "vllm-project/vllm-sail",
-            "refs/tags/v1.0.0",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
-        (
-            "someone/vllm-sail",
-            "refs/heads/releases/v0.34.0",
-            "workflow_dispatch",
-            "false",
-            True,
-            "success",
-            "true",
-            False,
-        ),
+        ("vllm-project/vllm-sail", "refs/heads/main", True),
+        ("vllm-project/vllm-sail", "refs/heads/releases/v0.34.0", True),
+        ("vllm-project/vllm-sail", "refs/heads/releases/v0.35.0", True),
+        ("vllm-project/vllm-sail", "refs/heads/ci/test", False),
+        ("vllm-project/vllm-sail", "refs/heads/feat/test", False),
+        ("vllm-project/vllm-sail", "refs/heads/releases-preview", False),
+        ("vllm-project/vllm-sail", "refs/tags/v1.0.0", False),
+        ("someone/vllm-sail", "refs/heads/main", False),
+        ("someone/vllm-sail", "refs/heads/releases/v0.34.0", False),
     ],
 )
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
 def test_accuracy_nightly_notification_requires_official_repo_and_branch(
-    repository, ref, event, disabled, notify_input, selection, full_run, expected
+    repository, ref, expected, event
 ):
     notify = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]
     context = {
+        **NIGHTLY_ACTORS,
         "github.repository": repository,
         "github.ref": ref,
         "github.event_name": event,
-        "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": disabled,
-        "inputs.notify": notify_input,
-        "needs.select.result": selection,
-        "needs.select.outputs.full_run": full_run,
+        "needs.select.result": "success",
+        "needs.select.outputs.full_run": "true",
     }
     assert bool(expression(notify["if"], context)) == expected
+
+
+@pytest.mark.parametrize("notify_input", [None, False, True])
+@pytest.mark.parametrize(
+    "actor,triggering_actor,expected",
+    [
+        (NIGHTLY_BOT, NIGHTLY_BOT, True),
+        (NIGHTLY_BOT, "human", False),
+        ("human", NIGHTLY_BOT, False),
+        ("human", "human", False),
+        ("github-actions[bot]", "github-actions[bot]", False),
+        (NIGHTLY_BOT, None, False),
+    ],
+)
+def test_nightly_notification_requires_bot_even_on_reruns(
+    notify_input, actor, triggering_actor, expected
+):
+    condition = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]["if"]
+    context = {
+        "github.repository": "vllm-project/vllm-sail",
+        "github.ref": "refs/heads/main",
+        "github.actor": actor,
+        "github.triggering_actor": triggering_actor,
+        "github.event_name": "workflow_dispatch",
+        "needs.select.result": "success",
+        "needs.select.outputs.full_run": "true",
+    }
+    if notify_input is not None:
+        context["inputs.notify"] = notify_input
+    assert bool(expression(condition, context)) == expected
+    assert not expression(condition, {**context, "needs.select.result": "failure"})
+    assert not expression(
+        condition, {**context, "needs.select.outputs.full_run": "false"}
+    )
+    context["github.event_name"] = "schedule"
+    assert bool(expression(condition, context)) == expected
+    assert not expression(
+        condition, {**context, "vars.PPU_NIGHTLY_SCHEDULE_DISABLED": "true"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -3370,6 +3231,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     assert values["full_run"] == "true"
     assert len(values["target_sha"]) == 40
     prebuilt_ctx = {
+        **NIGHTLY_ACTORS,
         "github.repository": "vllm-project/vllm-sail",
         "github.ref": "refs/heads/main",
         "github.event_name": "workflow_dispatch",
@@ -3393,7 +3255,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
         expression(
             jobs["notify-summary"]["if"], {**prebuilt_ctx, "inputs.notify": False}
         )
-        is False
+        is True
     )
 
     # Verify GitHub Actions truthiness for skip_wheel_build ternary expressions
@@ -3612,7 +3474,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
             assert expression(group_expr, context) == f"accuracy-nightly-{version}"
             assert expression(wf["env"]["NIGHTLY_VERSION"], context) == version
             dispatch = jobs["dispatch-release"]
-            assert "-f notify=true" in dispatch["steps"][0]["run"]
+            assert "-f notify=" not in dispatch["steps"][0]["run"]
             assert bool(expression(dispatch["if"], context)) is (
                 event == "schedule" and version == "main"
             )
@@ -5325,15 +5187,10 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 ):
     step = find_step(build_jobs["runtime-image"]["steps"], id="recipe_matrix")
     base_ctx = {
-        "inputs.skip_device_tests": False,
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "",
         "steps.recipe.outputs.supported": "true",
     }
     assert bool(expression(step["if"], base_ctx)) is True
-    assert (
-        bool(expression(step["if"], {**base_ctx, "inputs.skip_device_tests": True}))
-        is False
-    )
     assert (
         bool(
             expression(
@@ -6054,7 +5911,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     # 4. Empty matrix skips recipe-sanity cleanly only when trusted allow_empty=true and RUN_ALL_TESTS!=true.
     empty_ctx = {
         "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
-        "inputs.skip_device_tests": False,
         "needs.runtime-image.result": "success",
         "needs.runtime-image.outputs.recipe_sanity": "true",
         "needs.runtime-image.outputs.recipe_matrix": '{"include":[]}',
@@ -6107,7 +5963,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         **os.environ,
         "JOB_RESULTS": json.dumps(gate_results),
         "SKIP_PPU": "false",
-        "SKIP_DEVICE_TESTS": "false",
         "RUN_ALL_TESTS": "false",
         "EXISTING_BUILD_RUN_ID": "",
         "WHEEL_SOURCE_SHA": "",

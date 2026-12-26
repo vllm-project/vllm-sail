@@ -14,7 +14,7 @@ import yaml
 from scripts.ci.ppu_ci_command import Rejected
 from scripts.ci.ppu_ci_command import main as ci_main
 from scripts.ci.ppu_e2e_select import build_recipe_matrix
-from scripts.ci.ppu_pr_nightly import NightlyController, resolve_cases
+from scripts.ci.ppu_pr_nightly import NightlyController, recipe_lanes, resolve_cases
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,11 +46,12 @@ def test_resolves_multiple_recipe_cases_in_request_order():
     )
 
 
-def test_resolves_all_cases_as_recipe_only_like_scheduled_nightly():
+def test_all_selects_only_m890_even_when_810e_policies_are_available():
     recipe_cases, recipe_matrix = resolve_cases(ROOT, "all", True)
-    expected_recipe = build_recipe_matrix("", "model_sanity")
+    expected_recipe = build_recipe_matrix("", "model_sanity", hardware="zhenwu_m890")
     assert recipe_matrix == expected_recipe
     assert recipe_cases == [row["key"] for row in expected_recipe["include"]]
+    assert {row["hardware"] for row in recipe_matrix["include"]} == {"zhenwu_m890"}
 
 
 def test_resolves_all_cases_rejected_when_recipes_disabled():
@@ -75,13 +76,11 @@ def test_invalid_or_disabled_case_never_reaches_build(case, enabled, error):
         resolve_cases(ROOT, case, enabled)
 
 
-def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
-    tmp_path,
-):
+def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tmp_path):
     selector_dir = tmp_path / "scripts/ci"
     selector_dir.mkdir(parents=True)
     for filename in ("ppu_e2e_select.py", "ppu_recipe.py"):
-        shutil.copy(ROOT / "scripts/ci" / filename, selector_dir)
+        (selector_dir / filename).write_text('raise SystemExit("untrusted code")\n')
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
     shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
@@ -96,6 +95,11 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy,new-pr-case", True)
     assert recipe_cases == ["new-pr-policy", "new-pr-case"]
     assert [row["key"] for row in matrix["include"]] == recipe_cases
+    assert "new-pr-policy" in resolve_cases(tmp_path, "all", True)[0]
+    shutil.copy(policy_dir / "qwen3.8-27b-810e.yaml", policy_dir / "new-board.yaml")
+    _, matrix = resolve_cases(tmp_path, "new-board", True)
+    assert recipe_lanes(matrix)["include"][0]["hardware"] == "zhenwu_810e"
+    assert "new-board" not in resolve_cases(tmp_path, "all", True)[0]
 
 
 @pytest.mark.parametrize(
@@ -111,7 +115,7 @@ def test_case_resolution_reads_the_candidate_instead_of_the_controller_checkout(
 )
 def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selected):
     monkeypatch.setattr(
-        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        "scripts.ci.ppu_pr_nightly._run_trusted_recipe_select",
         lambda source, models: selected,
     )
     with pytest.raises(Rejected, match="Expected exact Recipe model sanity cases"):
@@ -126,12 +130,13 @@ def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selecte
         ([{}], "Invalid"),
         ([{"key": "../escape"}], "Invalid"),
         ([{"key": "missing-policy"}], "Invalid"),
-        ([{"key": "glm-5.3"}, {"key": "glm-5.3"}], "Invalid"),
+        ([{"key": "glm-5.3", "hardware": "zhenwu_m890"}] * 2, "Invalid"),
+        ([{"key": "qwen3.8-27b-810e", "hardware": "zhenwu_810e"}], "M890"),
     ],
 )
 def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, error):
     monkeypatch.setattr(
-        "scripts.ci.ppu_pr_nightly._run_candidate_recipe_select",
+        "scripts.ci.ppu_pr_nightly._run_trusted_recipe_select",
         lambda source, models: selected,
     )
     with pytest.raises(Rejected, match=error):
@@ -142,12 +147,15 @@ def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, e
 @pytest.mark.parametrize(
     "output,exit_code", [("not-json", 0), ("{}", 0), ('{"include": []}', 1)]
 )
-def test_candidate_selector_failure_has_no_legacy_fallback(
-    tmp_path, case_spec, output, exit_code
+def test_trusted_selector_failure_has_no_legacy_fallback(
+    monkeypatch, tmp_path, case_spec, output, exit_code
 ):
-    selector = tmp_path / "scripts/ci/ppu_e2e_select.py"
-    selector.parent.mkdir(parents=True)
-    selector.write_text(f"print({output!r})\nraise SystemExit({exit_code})\n")
+    def run(args, **kwargs):
+        assert args[1:4] == ["-I", "-B", str(ROOT / "scripts/ci/ppu_e2e_select.py")]
+        assert args[args.index("--repo-root") + 1] == str(tmp_path)
+        return subprocess.CompletedProcess(args, exit_code, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", run)
     policy = tmp_path / "tests/ppu/policy/models/glm-5.3.yaml"
     policy.parent.mkdir(parents=True)
     policy.write_text("{}\n")
@@ -155,7 +163,19 @@ def test_candidate_selector_failure_has_no_legacy_fallback(
         resolve_cases(tmp_path, case_spec, True)
 
 
-def test_select_cli_emits_only_recipe_outputs():
+@pytest.mark.parametrize(
+    "spec,boards",
+    [
+        ("all", ["zhenwu_m890"]),
+        ("glm-5.3", ["zhenwu_m890"]),
+        ("qwen3.8-27b-810e", ["zhenwu_810e"]),
+        (
+            "qwen3.8-27b-810e,glm-5.3,deepseek-v4-flash-810e",
+            ["zhenwu_m890", "zhenwu_810e"],
+        ),
+    ],
+)
+def test_select_cli_groups_exact_matrices_and_keeps_report_order(spec, boards):
     result = subprocess.run(
         [
             sys.executable,
@@ -163,7 +183,7 @@ def test_select_cli_emits_only_recipe_outputs():
             "scripts.ci.ppu_pr_nightly",
             "select",
             str(ROOT),
-            "glm-5.3",
+            spec,
             "true",
         ],
         cwd=ROOT,
@@ -172,23 +192,51 @@ def test_select_cli_emits_only_recipe_outputs():
     )
     assert result.returncode == 0, result.stderr
     outputs = dict(line.split("=", 1) for line in result.stdout.splitlines())
-    assert set(outputs) == {"recipe_models", "recipe_matrix"}
-    assert outputs["recipe_models"] == "glm-5.3"
-    assert json.loads(outputs["recipe_matrix"]) == build_recipe_matrix(
-        "glm-5.3", "model_sanity"
-    )
+    assert set(outputs) == {"recipe_models", "recipe_lanes"}
+    lanes = json.loads(outputs["recipe_lanes"])["include"]
+    assert [lane["hardware"] for lane in lanes] == boards
+    expected = build_recipe_matrix(
+        "" if spec == "all" else spec,
+        "model_sanity",
+        hardware="zhenwu_m890" if spec == "all" else None,
+    )["include"]
+    assert outputs["recipe_models"].split(",") == [row["key"] for row in expected]
+    for lane in lanes:
+        rows = [row for row in expected if row["hardware"] == lane["hardware"]]
+        assert lane["models"].split(",") == [row["key"] for row in rows]
+        assert json.loads(lane["selected_matrix"]) == {"include": rows}
+
+
+def test_pr_nightly_rejects_unsupported_hardware():
+    with pytest.raises(Rejected, match="Unsupported Nightly hardware"):
+        recipe_lanes({"include": [{"key": "new-model", "hardware": "unknown"}]})
 
 
 @pytest.mark.parametrize(
     "scope",
-    ["single", "multiple", "extra", "wrong_order", "duplicate", "scheduled"],
+    [
+        "single",
+        "multiple",
+        "extra",
+        "wrong_order",
+        "duplicate",
+        "scheduled",
+        "810e",
+        "wrong_board",
+    ],
 )
 def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     two_models = "glm-5.3,deepseek-v4-flash"
     two_cases = build_recipe_matrix(two_models, "model_sanity")
     _, single_case = resolve_cases(ROOT, "glm-5.3", True)
     swapped = build_recipe_matrix("deepseek-v4-flash,glm-5.3", "model_sanity")
+    board_case = "deepseek-v4-flash-810e"
+    board_matrix = build_recipe_matrix(
+        board_case, "model_sanity", hardware="zhenwu_810e"
+    )
     values = {
+        "810e": (board_case, json.dumps(board_matrix), board_matrix),
+        "wrong_board": (board_case, json.dumps(board_matrix), None),
         "single": ("glm-5.3", json.dumps(single_case), single_case),
         "multiple": (two_models, json.dumps(two_cases), two_cases),
         "extra": ("glm-5.3", json.dumps(two_cases), None),
@@ -212,6 +260,7 @@ def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
     env = {
         **os.environ,
         "MODELS": requested_models,
+        "HARDWARE": "zhenwu_810e" if scope == "810e" else "zhenwu_m890",
         "TIER": "model_sanity",
         "PR_MODE": "false",
         "GITHUB_RUN_ID": "10",
@@ -260,7 +309,7 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         "image_digest": "${{ steps.image.outputs.image_digest }}",
         "image_outcome": "${{ steps.image.outcome }}",
         "recipe_models": "${{ steps.select.outputs.recipe_models }}",
-        "recipe_matrix": "${{ steps.select.outputs.recipe_matrix }}",
+        "recipe_lanes": "${{ steps.select.outputs.recipe_lanes }}",
     }
     assert jobs["select"]["steps"][2]["with"] == {
         "ref": "${{ inputs.head_sha }}",
@@ -274,15 +323,21 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.build.result == 'success'" in jobs["recipe"]["if"]
     assert "needs.select.outputs.recipe_models != ''" in jobs["recipe"]["if"]
-    assert "needs.select.outputs.recipe_matrix != ''" in jobs["recipe"]["if"]
+    assert "needs.select.outputs.recipe_lanes != ''" in jobs["recipe"]["if"]
+    assert jobs["recipe"]["uses"] == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
+    assert jobs["recipe"]["strategy"] == {
+        "fail-fast": False,
+        "matrix": "${{ fromJSON(needs.select.outputs.recipe_lanes) }}",
+    }
     assert jobs["recipe"]["with"] == {
         "pr_mode": False,
         "image_digest": "${{ needs.select.outputs.image_digest }}",
         "pr_head_sha": "${{ inputs.head_sha }}",
         "wheel_source_sha": "${{ inputs.head_sha }}",
         "build_run_id": "${{ github.run_id }}",
-        "models": "${{ needs.select.outputs.recipe_models }}",
-        "selected_matrix": "${{ needs.select.outputs.recipe_matrix }}",
+        "hardware": "${{ matrix.hardware }}",
+        "models": "${{ matrix.models }}",
+        "selected_matrix": "${{ matrix.selected_matrix }}",
     }
     assert jobs["report"]["needs"] == ["validate", "select", "build", "recipe"]
     assert "needs.validate.result == 'success'" in jobs["report"]["if"]

@@ -57,14 +57,6 @@ on:
         description: Select matching native wheel donors for formal PR builds
         type: boolean
         default: false
-      runtime_version:
-        description: Nightly runtime version selected by the workflow ref
-        type: string
-        default: ''
-      skip_device_tests:
-        description: Build wheels only, without pin-UT, model checks or upstream-reuse lanes
-        type: boolean
-        default: false
       run_all_tests:
         description: Select all runnable fast_sanity policies including pr_default=false
         type: boolean
@@ -293,8 +285,7 @@ jobs:
       - name: Resolve fast sanity matrix
         id: recipe_matrix
         if: >-
-          ${{ !inputs.skip_device_tests &&
-          !inputs.upstream_reuse_only && steps.preview_files.outputs.reuse_only != 'true' &&
+          ${{ !inputs.upstream_reuse_only && steps.preview_files.outputs.reuse_only != 'true' &&
           (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
           steps.recipe.outputs.supported == 'true' }}
         env:
@@ -426,7 +417,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'pin')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -455,7 +445,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -486,7 +475,6 @@ jobs:
     if: >-
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'models')) &&
       !inputs.upstream_reuse_only && needs.runtime-image.outputs.preview_reuse_only != 'true' &&
       needs.runtime-image.result == 'success' &&
@@ -523,7 +511,6 @@ jobs:
     needs: [runtime-image, build]
     if: >-
       ${{ !cancelled() &&
-      !inputs.skip_device_tests &&
       (github.event_name != 'workflow_dispatch' || !contains(inputs.preview_lanes || '', 'upstream')) &&
       needs.runtime-image.result == 'success' &&
       needs.runtime-image.outputs.upstream_reuse == 'true' &&
@@ -574,7 +561,6 @@ jobs:
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
           SKIP_PPU: ${{ inputs.skip_ppu }}
-          SKIP_DEVICE_TESTS: ${{ inputs.skip_device_tests }}
           UPSTREAM_REUSE_ONLY: ${{ inputs.upstream_reuse_only || needs.runtime-image.outputs.preview_reuse_only == 'true' }}
           PREVIEW_LANES: ${{ inputs.preview_lanes || '' }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || '' }}
@@ -590,12 +576,11 @@ jobs:
               print(f"{job}: {result['result']}")
           upstream_reuse_only = os.environ.get("UPSTREAM_REUSE_ONLY") == "true"
           skip_ppu = os.environ["SKIP_PPU"] == "true"
-          skip_device_tests = os.environ["SKIP_DEVICE_TESTS"] == "true"
           preview_lanes = os.environ.get("PREVIEW_LANES", "")
           if preview_lanes:
               if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
                   raise SystemExit("Only formal PR CI can reuse preview lanes")
-              if skip_ppu or skip_device_tests or upstream_reuse_only:
+              if skip_ppu or upstream_reuse_only:
                   raise SystemExit("Cannot combine preview lanes with other skip modes")
               if preview_lanes not in (
                   "pin", "models", "upstream", "pin models", "pin upstream", "models upstream"
@@ -650,8 +635,6 @@ jobs:
                   expected = "success" if job == "upstream-reuse" else "skipped"
                   if result != expected:
                       raise SystemExit(f"{job} must report {expected} for upstream reuse only: {result}")
-                  continue
-              if skip_device_tests and result == "skipped":
                   continue
               if (
                   job == "upstream-reuse"
