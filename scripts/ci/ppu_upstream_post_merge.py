@@ -6628,22 +6628,29 @@ class _InterpolationMode(Enum):
 
 def _install_hgml_fallback(module):
     # PPUPlatform binds get_hgml by value. Keep device discovery lazy and
-    # supply only the metadata needed by FLA's import-time Hopper check.
+    # propagate query failures once HGML has initialized.
     get_hgml = module.get_hgml
 
     @cache
     def probe_hgml():
         try:
             devices = get_hgml()
-            if devices.count():
-                return devices
         except module.HgmlError:
             pass
-        return SimpleNamespace(
+        else:
+            if devices.count():
+                return devices
+        probe = SimpleNamespace(
             count=lambda: 1,
             name=lambda index: "PPU-CPU-Probe",
             capability=lambda index: (8, 9),
+            uuid=lambda index: "GPU-00000000-0000-0000-0000-000000000000",
+            index_by_uuid=lambda uuid: module.Hgml.index_by_uuid(probe, uuid),
+            total_memory=lambda index: 1,
+            pci_bus_id=lambda index: "0000:00:00.0",
+            numa_node=lambda index: 0,
         )
+        return probe
 
     module.get_hgml = probe_hgml
 
@@ -6761,6 +6768,7 @@ class _CompanionStubLoader(importlib.abc.Loader):
         return None
 
     def exec_module(self, module):
+        module.__path__ = []
         module.__cpu_stub__ = True
         if module.__name__ in _COMPANION_TOP_LEVEL:
             module.__version__ = "0.0.0+cpu-stub"
@@ -6774,12 +6782,6 @@ class _AbsentCompanionFinder(importlib.abc.MetaPathFinder):
         self._active = set()
 
     def find_spec(self, fullname, path, target=None):
-        # Upstream #77128 renamed the side-effect import in platforms.cuda.
-        # Run after normal finders and only for SAIL's empty-target bootstrap.
-        if fullname == "vllm._C" and getattr(
-            sys.modules.get("vllm._C_stable_libtorch"), "__vllm_sail_empty_shim__", False
-        ):
-            return importlib.machinery.ModuleSpec(fullname, _CompanionStubLoader())
         top = fullname.split(".", 1)[0]
         if top not in _COMPANION_TOP_LEVEL or top in self._active:
             return None
@@ -6926,6 +6928,8 @@ def run_sdk_cpu_fast_check(
     target = _require_sha1(target_sha, "target_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
     env = dict(os.environ)
+    # Host ordinals and empty masks do not describe the CPU probe's HGML device.
+    env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("VLLM_VERSION", None)
     env.pop("VLLM_VERSION_OVERRIDE", None)
     env.pop("VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT", None)

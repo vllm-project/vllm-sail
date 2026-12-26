@@ -10542,6 +10542,145 @@ exit 1
     assert "target_signature=unspecified" in silent_err
 
 
+@pytest.fixture
+def cpu_registration_probe(tmp_path, cpu_patch_probe, monkeypatch):
+    """Run the CPU registration subprocess with real SAIL bootstrap and platform."""
+    upstream = tmp_path / "vllm"
+    upstream.mkdir()
+    (upstream / "__init__.py").touch()
+    (upstream / "logger.py").write_text("from logging import getLogger as init_logger")
+    (upstream / "platforms").mkdir()
+    run = subprocess.run
+
+    def probe(extension, code, *, target=VERIFIED_PIN):
+        (upstream / "version.py").write_text(f"__version__ = '0.0.0+g{target}'")
+        (upstream / "platforms/cuda.py").write_text(
+            f"import vllm.{extension}\n"
+            "class CudaPlatformBase:\n"
+            "    device_id_to_physical_device_id = staticmethod(int)\n"
+        )
+        (tmp_path / "probe_patch.py").write_text(code)
+
+        def register(cmd, **kwargs):
+            # Emulate the installed packages and limit patch loading to the
+            # imports under test, retaining the runner's sitecustomize and env.
+            env = kwargs["env"]
+            env["PYTHONPATH"] += os.pathsep + os.pathsep.join(
+                (str(tmp_path), str(REPO_ROOT))
+            )
+            setup = (
+                "import vllm_sail, runpy\n"
+                "vllm_sail.register_out_of_tree = lambda: runpy.run_module('probe_patch')\n"
+            )
+            return run([cmd[0], "-c", setup + cmd[2]], **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", register)
+            rc = cpu_patch_probe(target_sha=target, max_stage="plugin_registration")
+        return rc, _read_json(tmp_path / "cpu-result.json")
+
+    return probe
+
+
+@pytest.mark.parametrize("mask", ["", "-1", "2,3"])
+def test_cpu_registration_without_hgml(cpu_registration_probe, monkeypatch, mask):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    rc, result = cpu_registration_probe(
+        "_C_stable_libtorch",
+        """
+import sys
+from collections import namedtuple
+from types import SimpleNamespace as NS
+from vllm_sail.native import hgml
+
+def no_device(self):
+    raise hgml.HgmlError("hgmlInit_v2 failed with HGML status 9")
+
+hgml.Hgml.__init__ = no_device
+sys.modules["torch"] = NS(cuda=NS(is_initialized=lambda: False),
+                          backends=NS(cuda=NS(enable_cudnn_sdp=lambda _: None)))
+sys.modules["vllm.platforms.interface"] = NS(
+    PlatformEnum=NS(CUDA=0), get_assigned_physical_gpu_ids=lambda: None,
+    DeviceCapability=namedtuple("DeviceCapability", "major minor"))
+sys.modules["vllm.v1.attention.backends.registry"] = NS(AttentionBackendEnum=object)
+from vllm_sail.platform import PPUPlatform
+
+# flash_linear_attention/ops/utils.py evaluates both queries at import time.
+assert PPUPlatform.get_device_name(0) == "PPU-CPU-Probe"
+assert PPUPlatform.get_device_capability(0).major == 8
+assert PPUPlatform.device_count() == 1
+assert PPUPlatform.get_device_total_memory(0) > 0
+assert PPUPlatform.device_control_id_to_physical_device_id(PPUPlatform.get_device_uuid()) == 0
+assert PPUPlatform.get_all_gpu_pci_bus_ids() == {0: "0000:00:00.0"}
+assert hgml.get_hgml().numa_node(0) == 0
+""",
+    )
+    assert rc == 0, result
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == mask
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_cpu_registration_reports_missing_or_broken_extension(
+    cpu_registration_probe, tmp_path, broken
+):
+    # Upstream #77128 imports _C even on empty wheels. A CPU-only import
+    # shim would hide the same registration failure in real PPU pods.
+    if broken:
+        (tmp_path / "vllm/_C.py").write_text("raise ImportError('broken extension')")
+    rc, result = cpu_registration_probe(
+        "_C", "import vllm.platforms.cuda", target=_sha(901)
+    )
+    assert rc == 1
+    assert result["stage"] == "plugin_registration"
+    assert result["error_summary"] == (
+        "ImportError: broken extension"
+        if broken
+        else "ModuleNotFoundError: No module named 'vllm._C'"
+    )
+
+
+@pytest.mark.parametrize("query", ["count", "name"])
+def test_cpu_registration_preserves_real_extension_and_hgml(
+    cpu_registration_probe, tmp_path, query
+):
+    (tmp_path / "vllm/_C.py").write_text("real = True")
+    rc, result = cpu_registration_probe(
+        "_C",
+        f"""
+from types import SimpleNamespace
+import vllm.platforms.cuda
+from vllm_sail.native import hgml
+
+assert vllm._C.real
+
+def broken_query(*args):
+    raise hgml.HgmlError("device {query} query failed")
+
+hgml._instance = SimpleNamespace(count=lambda: 2)
+hgml._instance.{query} = broken_query
+assert hgml.get_hgml() is hgml._instance
+hgml.get_hgml().name(0)
+""",
+    )
+    assert rc == 1
+    assert f"device {query} query failed" in result["error_summary"]
+
+
+def test_cpu_registration_hgml_with_no_devices(cpu_registration_probe):
+    rc, result = cpu_registration_probe(
+        "_C_stable_libtorch",
+        """
+from types import SimpleNamespace
+from vllm_sail.native import hgml
+
+hgml._instance = SimpleNamespace(count=lambda: 0)
+assert hgml.get_hgml().count() == 1
+assert hgml.get_hgml().capability(0) == (8, 9)
+""",
+    )
+    assert rc == 0, result
+
+
 def _run_sdk_shim(check_code, fake_site, **env):
     shim_dir = fake_site.parent / "shim"
     shim_dir.mkdir()
