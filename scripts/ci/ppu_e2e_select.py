@@ -137,6 +137,8 @@ _MODEL_CODE_PREFIXES = (
         (
             "vllm_sail/models/glm5_next/",
             "vllm_sail/patch/enhancement/models/glm5_next",
+            "vllm_sail/patch/enhancement/attention/glm_shardq.py",
+            "vllm_sail/attention/ops/mla_sparse_kpool.py",
             "vllm_sail/patch/bugfix/glm5_next_",
             "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/glm_5.json",
         ),

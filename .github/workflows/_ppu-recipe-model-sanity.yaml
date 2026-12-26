@@ -573,7 +573,7 @@ jobs:
           if [[ "$RECIPE_OUTCOME" == failure ]]; then
             raw_reason=$(python3 -I "${TRUSTED_CI_DIR:-$PPU_CI_SOURCE_DIR}/scripts/ci/ppu_recipe_diagnostics.py" 2>/dev/null || true)
             case "$raw_reason" in
-              wheel_verification_failed|runtime_dependencies_failed|platform_check_failed|model_cache_check_failed|recipe_validation_failed|server_startup_failed|server_readiness_timeout|chat_probe_failed|stream_probe_failed|stream_http_error|stream_transport_error|stream_response_too_large|stream_timeout|invalid_stream_chunk|truncated_stream|missing_done|empty_stream_content|gsm8k_eval_failed|micro_e2e_failed|gsm8k_gate_failed|mla_metadata_shape_mismatch|runtime_setup_failed|unknown)
+              wheel_verification_failed|runtime_dependencies_failed|platform_check_failed|model_cache_check_failed|recipe_validation_failed|server_startup_failed|server_readiness_timeout|chat_probe_failed|long_prefill_probe_failed|stream_probe_failed|stream_http_error|stream_transport_error|stream_response_too_large|stream_timeout|invalid_stream_chunk|truncated_stream|missing_done|empty_stream_content|gsm8k_eval_failed|micro_e2e_failed|gsm8k_gate_failed|mla_metadata_shape_mismatch|runtime_setup_failed|unknown)
                 reason="$raw_reason"
                 ;;
               *)
@@ -601,6 +601,7 @@ jobs:
               "server_startup_failed",
               "server_readiness_timeout",
               "chat_probe_failed",
+              "long_prefill_probe_failed",
               "stream_probe_failed",
               "stream_http_error",
               "stream_transport_error",

@@ -11,6 +11,7 @@ STARTUP = (
     "server_startup_failed",
     "server_readiness_timeout",
     "chat_probe_failed",
+    "long_prefill_probe_failed",
     "stream_probe_failed",
     "stream_http_error",
     "stream_transport_error",
