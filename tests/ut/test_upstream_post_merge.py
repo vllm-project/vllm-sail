@@ -1059,6 +1059,7 @@ def test_gate6_ls_remote_dual_polling_sliding_window_and_rc_routing(tmp_path, ca
     shutil.copyfile(REPO_ROOT / "csrc" / "upstream" / "manifest.toml", manifest_copy)
     bump_meta = post_merge.prepare_pin_bump(repo_root=fake_repo, target_sha=sha_main_2)
     assert bump_meta["changed"] == "true"
+    assert "Reset `scripts/ci/patch_drift_acceptance.json` to `[]`" in bump_meta["body"]
     assert pin_file.read_text(encoding="utf-8") == sha_main_2 + "\n"
     from vllm_sail.native import manifest as kernel_manifest_mod
 
@@ -6437,6 +6438,240 @@ def _make_pin_repo(tmp_path, pin):
     return pin_repo
 
 
+def test_revoked_review_cannot_fall_back_to_an_earlier_pass(tmp_path, cursor_dag):
+    repo, pin, a, b, c, _, _ = cursor_dag
+    sail = _make_pin_repo(tmp_path, pin)
+    pin_file = sail / ".github/vllm-main-verified.commit"
+    policy = sail / "scripts/ci/patch_drift_acceptance.json"
+    policy.parent.mkdir(parents=True)
+    target = "vllm.reviewed"
+    opaque = post_merge.opaque_target_id(target)
+    policy.write_text(
+        json.dumps(
+            [
+                {
+                    "verified_commit": pin,
+                    "target": target,
+                    "fingerprint": "a" * 64,
+                    "reason": "Reviewed.",
+                }
+            ]
+        )
+    )
+    digest = hashlib.sha256(policy.read_bytes()).hexdigest()
+    cpu = tmp_path / "cpu.json"
+    cpu.write_text(
+        json.dumps(
+            {
+                "status": "pass",
+                "reviewed_drift_count": 1,
+                "reviewed_targets": [opaque],
+                "patch_fingerprints": {},
+            }
+        )
+    )
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps({"patch_fingerprints": {target: "a" * 64, opaque: "a" * 64}})
+    )
+    for sha in (a, b):
+        public = tmp_path / sha
+        assert (
+            _cli_call(
+                "publish",
+                gear="probe",
+                status="pass",
+                sail_sha=_sha(900),
+                upstream_sha=sha,
+                ppu_status="pass",
+                verified_pin_file=pin_file,
+                cpu_result_json=cpu,
+                public_dir=public,
+                cursor_in=path,
+                acceptance_digest=digest,
+            )
+            == 0
+        )
+        path = public / "cursor.json"
+    cursor = _read_json(path)
+    assert cursor["reviewed_passes"] == {a: f"{pin}:{digest}", b: f"{pin}:{digest}"}
+    assert cursor["patch_fingerprints"] == {}
+    assert target not in path.read_text()
+    route = partial(
+        post_merge.route_three_gears,
+        verified_pin=pin,
+        release_baseline_tag="v0.34.0",
+        ls_remote_data={"main_sha": b},
+    )
+    assert (
+        route(cursor=cursor, acceptance_digest=digest)["ppu_skip_reason"]
+        == "already_tested"
+    )
+    assert (
+        route(cursor=cursor, acceptance_digest=digest, requested_gear="daily_pin_bump")[
+            "target_sha"
+        ]
+        == b
+    )
+
+    policy.write_text("[]\n")
+    revoked = hashlib.sha256(policy.read_bytes()).hexdigest()
+    decision = route(
+        cursor=cursor,
+        acceptance_digest=revoked,
+        last_green_sha_override=a,
+        changed_paths_since_ppu=["docs/note.md"],
+    )
+    assert decision["run_cpu"] and decision["run_ppu"]
+    assert decision["last_green_sha"] == decision["fallback_green_shas"] == pin
+    failed = post_merge.advance_cursor(
+        cursor,
+        verified_pin=pin,
+        selected_gear="probe",
+        target_sha=b,
+        status="fail",
+        cpu_status="fail",
+        ppu_status="skipped",
+        ppu_skip_reason="cpu_fast_check_failed",
+        acceptance_digest=revoked,
+    )
+    assert failed["last_cpu_green_sha"] == failed["last_ppu_green_sha"] == pin
+    for state in (cursor, failed):
+        for override in ("", a):
+            assert not route(
+                cursor=state,
+                acceptance_digest=revoked,
+                requested_gear="daily_pin_bump",
+                upstream_ref_override=override,
+            )["target_sha"]
+            assert (
+                post_merge.prepare_pin_bump(
+                    repo_root=sail, cursor=state, target_sha=override, vllm_repo=repo
+                )["changed"]
+                == "false"
+            )
+
+    # Both bisect entry points merge explicit controls with cursor history.
+    probe = f'test "$CANDIDATE_SHA" = "{pin}"'
+    result = tmp_path / "bisect.json"
+    assert (
+        _cli_call(
+            "bisect",
+            vllm_repo=repo,
+            last_green_sha=b,
+            fallback_green_shas=a,
+            cursor_file=path,
+            verified_pin_file=pin_file,
+            red_sha=c,
+            probe_cmd=probe,
+            acceptance_digest=revoked,
+            output_json=result,
+        )
+        == 0
+    )
+    assert _read_json(result)["history"][0]["sha"] == pin
+    triage = post_merge.run_source_only_build_triage(
+        vllm_repo=repo,
+        sail_root=REPO_ROOT,
+        target_sha=c,
+        verified_pin=pin,
+        last_green_sha=b,
+        fallback_green_shas=[a],
+        cursor=cursor,
+        acceptance_digest=revoked,
+        output_dir=tmp_path / "triage",
+        probe_cmd=probe,
+    )
+    assert triage["bisect"]["history"][0]["sha"] == pin
+    fresh = _record_probe(failed, a, pin=pin, acceptance_digest=revoked)
+    assert (
+        route(cursor=fresh, acceptance_digest=revoked, requested_gear="daily_pin_bump")[
+            "target_sha"
+        ]
+        == a
+    )
+
+
+def test_stale_review_inherited_by_docs_and_replayed_history():
+    pin, a, b, c = (_sha(i) for i in range(31, 35))
+    digest = "a" * 64
+    cur = _record_probe(None, a, pin=pin)
+    cur = _record_probe(
+        cur,
+        b,
+        pin=pin,
+        acceptance_digest=digest,
+        reviewed_targets=[post_merge.opaque_target_id("vllm.reviewed")],
+    )
+    cur = post_merge.advance_cursor(
+        cur,
+        verified_pin=pin,
+        target_sha=c,
+        selected_gear="probe",
+        cpu_status="pass",
+        ppu_status="skipped",
+        ppu_skip_reason="allowlisted_non_ppu_changes",
+        acceptance_digest=digest,
+    )
+    # Replaying an older independent pass cannot reinstate B as C's control.
+    replay = _record_probe(cur, a, pin=pin, acceptance_digest="b" * 64)
+    assert replay["last_ppu_green_sha"] == a
+    assert replay["last_cpu_green_sha"] == c
+    for state in (cur, replay):
+        decision = post_merge.route_three_gears(
+            ls_remote_data={"main_sha": c},
+            cursor=state,
+            verified_pin=pin,
+            release_baseline_tag="v0.34.0",
+            requested_gear="daily_pin_bump",
+            acceptance_digest="b" * 64,
+        )
+        assert decision["target_sha"] == a
+    with pytest.raises(ValueError, match="reviewed_passes"):
+        _record_probe({"reviewed_passes": {a: "malformed"}}, c, pin=pin)
+
+
+def test_reviewed_rc_requalifies_without_losing_independent_controls():
+    pin, a, b = _sha(20), _sha(21), _sha(22)
+    tag, branch = "v0.35.0rc1", "releases/v0.35.0"
+    cur = _record_probe(None, a, pin=pin)
+    for ref in (tag, branch):
+        cur = post_merge.advance_cursor(
+            cur,
+            verified_pin=pin,
+            selected_gear="rc_qualify",
+            target_sha=b,
+            rc_tag=ref,
+            cpu_status="pass",
+            ppu_status="pass",
+            acceptance_digest="a" * 64,
+            reviewed_targets=[post_merge.opaque_target_id("vllm.reviewed")],
+        )
+    for tags in ({tag: b}, {}):
+        refs = {"main_sha": a, "tags": tags, "release_branches": {branch: b}}
+        assert (
+            _poll_release(refs, cur, pin=pin, acceptance_digest="a" * 64)[
+                "selected_gear"
+            ]
+            == "probe"
+        )
+        decision = _poll_release(refs, cur, pin=pin, acceptance_digest="b" * 64)
+        assert decision["selected_gear"] == "rc_qualify"
+        assert decision["target_sha"] == b
+        assert decision["last_green_sha"] == a
+        assert b not in decision["fallback_green_shas"]
+
+
+def test_legacy_drift_report_excludes_reviewed_fingerprints():
+    report = {
+        "reviewed_drifted": ["vllm.reviewed"],
+        "fingerprints": {"vllm.reviewed": "a" * 64, "vllm.clean": "b" * 64},
+    }
+    assert post_merge._parse_cpu_drift_report(report)[-1] == {
+        post_merge.opaque_target_id("vllm.clean"): "b" * 64
+    }
+
+
 def test_shared_cpu_failure_revokes_probe_docs_skip_and_pin_bump(tmp_path, cursor_dag):
     repo, pin, sha_a, sha_b, sha_c, _, sha_side = cursor_dag
     branch = "releases/v0.35.0"
@@ -9270,7 +9505,7 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
 
 
 @pytest.mark.parametrize(
-    "topic,has_policy", [(False, True), (True, True), (True, False)]
+    "topic,has_policy", [(False, True), (False, False), (True, True), (True, False)]
 )
 def test_canary_reads_acceptance_and_pin_from_same_main_commit(
     tmp_path, canary_jobs, topic, has_policy
@@ -9307,10 +9542,10 @@ def test_canary_reads_acceptance_and_pin_from_same_main_commit(
     (checkout / policy).write_text("unreviewed")
     sha = _commit(checkout, "proposed policy") if topic else verified_sha
     output = tmp_path / "output"
-    subprocess.run(
+    resolved = subprocess.run(
         ["bash", "-c", resolve],
         cwd=checkout,
-        check=True,
+        capture_output=True,
         env={
             **os.environ,
             "GITHUB_SHA": sha,
@@ -9318,10 +9553,17 @@ def test_canary_reads_acceptance_and_pin_from_same_main_commit(
             "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
         },
     )
+    if not topic and not has_policy:
+        assert resolved.returncode != 0
+        assert b"patch_drift_acceptance.json" in resolved.stderr
+        assert not output.exists()
+        return
+    resolved.check_returncode()
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert outputs["sail_main_sha"] == verified_sha
     # The CPU job runs in a fresh checkout after main has moved on.
     (main / pin).write_text("c" * 40)
+    (main / policy).parent.mkdir(parents=True, exist_ok=True)
     (main / policy).write_text("new policy")
     _commit(main, "advance main")
     cpu = tmp_path / "cpu"
@@ -9334,12 +9576,17 @@ def test_canary_reads_acceptance_and_pin_from_same_main_commit(
             **os.environ,
             "VERIFIED_PIN": outputs["verified_pin"],
             "SAIL_MAIN_SHA": outputs["sail_main_sha"],
+            "ACCEPTANCE_DIGEST": outputs["acceptance_digest"],
             "GITHUB_REF": "refs/heads/topic" if topic else "refs/heads/main",
         },
     )
     assert (tmp_path / "out/verified.commit").read_text().strip() == VERIFIED_PIN
     assert _read_json(tmp_path / "out/acceptance.json") == (
         ["reviewed"] if has_policy else []
+    )
+    assert (
+        outputs["acceptance_digest"]
+        == hashlib.sha256((tmp_path / "out/acceptance.json").read_bytes()).hexdigest()
     )
 
 
@@ -9706,6 +9953,9 @@ def test_cpu_patch_checks_are_independent(
     assert checks["patch_drift"]["status"] == statuses[drift_rc]
     assert data["known_soft_drift_count"] == int(drift_rc in (0, 1))
     assert data["reviewed_drift_count"] == int(drift_rc in (0, 1))
+    assert data["reviewed_targets"] == (
+        [post_merge.opaque_target_id("vllm.reviewed")] if drift_rc in (0, 1) else []
+    )
     assert not (tmp_path / "patch-drift-eval.json").exists()
     log = capsys.readouterr().err
     assert "/tmp/private" not in log + result.read_text()
