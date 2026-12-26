@@ -335,8 +335,11 @@ jobs:
               by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
               for entry in matrix["include"]:
                   by_hardware[entry.get("hardware", "zhenwu_m890")].append(entry)
-              # Overlap the two longest full-weight evaluations first.
-              long_evaluations = {"minimax-m3-810e", "minimax-m3.1-flash-810e"}
+              # Run long MiniMax evaluations first, preserving request order within groups.
+              long_evaluations = {
+                  "minimax-m3-810e", "minimax-m3-decode-810e",
+                  "minimax-m3.1-flash-810e", "minimax-m3.1-flash-decode-810e",
+              }
               by_hardware["zhenwu_810e"].sort(key=lambda entry: entry["key"] not in long_evaluations)
               for hardware, suffix in (("zhenwu_m890", ""), ("zhenwu_810e", "_810e")):
                   entries = by_hardware[hardware]

@@ -68,6 +68,14 @@ hardware_overrides:
       - '{"cudagraph_mode": "PIECEWISE"}'
     extra_env: {}
 presets:
+  # Match 810E prefill limits while exercising BF16 TP2 on the same checkpoint.
+  decode:
+    hardware: zhenwu_810e
+    variants: [default]
+    tp: 2
+    args:
+      - --max-num-seqs
+      - "32"
   prefill:
     hardware: zhenwu_810e
     variants: [default]

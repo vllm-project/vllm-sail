@@ -2083,7 +2083,7 @@ def expression(value, context):
     """Evaluate only the Boolean/context subset used by these workflow guards."""
     value = value.removeprefix("${{").removesuffix("}}").strip()
     value = re.sub(
-        r"\b(?:inputs|github|needs|steps|vars|matrix)(?:\.[\w*-]+)+",
+        r"\b(?:inputs|github|needs|steps|vars|matrix|env)(?:\.[\w*-]+)+",
         lambda match: repr(context.get(match[0])),
         value,
     )
@@ -2750,35 +2750,7 @@ def test_accuracy_nightly_routes_selected_models(
     assert bool(expression(recipe["if"], context)) == (recipe_slugs is not None)
     assert recipe["with"]["models"] == "${{ needs.select.outputs.recipe_models }}"
 
-    lane_810e = jobs["recipe-model-sanity-810e"]
-    assert lane_810e["uses"] == recipe["uses"]
-    assert lane_810e["secrets"] == recipe["secrets"]
-    assert lane_810e["needs"] == ["build", "select", "resolve-image"]
-    assert "selected_matrix" not in lane_810e["with"]
-    assert lane_810e["with"] == {
-        **recipe["with"],
-        "hardware": "zhenwu_810e",
-        "models": "${{ needs.select.outputs.recipe_810e_models }}",
-    }
-    assert "recipe-model-sanity-810e" in jobs["notify-summary"]["needs"]
-    entries_810e = json.loads(values["recipe_810e_matrix"])["include"]
-    keys_810e = [entry["key"] for entry in entries_810e]
-    if recipe_slugs == "":
-        assert len(keys_810e) == 8
-        assert keys_810e[:2] == ["minimax-m3-810e", "minimax-m3.1-flash-810e"]
-    elif "minimax-m3.1-flash-810e" in models:
-        assert keys_810e == [
-            "minimax-m3.1-flash-810e",
-            "minimax-m3-810e",
-            "qwen3.8-27b-810e",
-        ]
-    elif models == "recipe:qwen3.8-27b-810e":
-        assert keys_810e == ["qwen3.8-27b-810e"]
-    else:
-        assert keys_810e == []
-    assert all(entry["hardware"] == "zhenwu_810e" for entry in entries_810e)
     assert values.get("recipe_models", "") == (recipe_slugs or "")
-
     lane_810e = jobs["recipe-model-sanity-810e"]
     assert lane_810e["uses"] == recipe["uses"]
     assert lane_810e["secrets"] == recipe["secrets"]
@@ -2794,8 +2766,13 @@ def test_accuracy_nightly_routes_selected_models(
     entries = json.loads(payload)["include"]
     keys = [entry["key"] for entry in entries]
     if recipe_slugs == "":
-        assert len(keys) == 8
-        assert keys[:2] == ["minimax-m3-810e", "minimax-m3.1-flash-810e"]
+        assert len(keys) == 12
+        assert keys[:4] == [
+            "minimax-m3-810e",
+            "minimax-m3-decode-810e",
+            "minimax-m3.1-flash-810e",
+            "minimax-m3.1-flash-decode-810e",
+        ]
     elif "minimax-m3.1-flash-810e" in models:
         assert keys == [
             "minimax-m3.1-flash-810e",
@@ -2840,6 +2817,39 @@ def test_accuracy_nightly_routes_selected_models(
         check=True,
     )
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
+
+
+@pytest.mark.parametrize(
+    "slug, long",
+    [
+        ("minimax-m3-810e", True),
+        ("minimax-m3-decode-810e", True),
+        ("minimax-m3.1-flash-810e", True),
+        ("minimax-m3.1-flash-decode-810e", True),
+        ("deepseek-v4-flash-decode-810e", False),
+        ("qwen3.8-27b-tp2-810e", False),
+        ("minimax-m3-dp-ep", False),
+    ],
+)
+def test_nightly_minimax_timeouts(slug, long):
+    job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    timeout = "SAIL_K8S_RECIPE_TIMEOUT_MINUTES"
+    step = next(s for s in job["steps"] if timeout in s.get("env", {}))
+    context = {
+        "inputs.hardware": "zhenwu_810e" if slug.endswith("-810e") else "zhenwu_m890",
+        "matrix.model.key": slug,
+        "inputs.light_perf": False,
+    }
+    value = expression(job["env"]["LONG_810E_EVAL"], context)
+    context["env.LONG_810E_EVAL"] = str(value).lower()
+    assert expression(step["env"][timeout], context) == ("195" if long else "110")
+    assert expression(step["with"]["timeout_minutes"], context) == (
+        120 if long else 210
+    )
+    execution = step["with"]["execution_timeout_minutes"]
+    assert expression(execution, context) == (210 if long else 120)
+    context["inputs.light_perf"] = True
+    assert expression(step["env"][timeout], context) == ""
 
 
 def test_pr_nightly_allows_time_for_the_mount_probe():
@@ -3366,7 +3376,7 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     assert values["recipe_models"] == ""
     assert values["run_recipe"] == "true"
     assert values["run_recipe_810e"] == "true"
-    assert len(json.loads(values["recipe_810e_matrix"])["include"]) == 8
+    assert len(json.loads(values["recipe_810e_matrix"])["include"]) == 12
     assert values["full_run"] == "true"
     assert len(values["target_sha"]) == 40
     prebuilt_ctx = {

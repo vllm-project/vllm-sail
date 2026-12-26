@@ -1922,6 +1922,46 @@ def test_chat_probe_accepts_reasoning_only_completion(monkeypatch, field):
         )
 
 
+NIGHTLY_ONLY_810E = {
+    "qwen3.8-27b-tp2-810e": ("qwen3.8-27b-810e", 2, None, 0),
+    "minimax-m3.1-flash-decode-810e": ("minimax-m3.1-flash-810e", 8, "dspark", 7),
+    "deepseek-v4-flash-decode-810e": ("deepseek-v4-flash-810e", 16, "dspark", 5),
+    "minimax-m3-decode-810e": ("minimax-m3-810e", 16, "eagle3", 3),
+}
+
+
+@pytest.mark.parametrize("slug", NIGHTLY_ONLY_810E)
+def test_810e_nightly_decode(slug):
+    base, devices, method, tokens = NIGHTLY_ONLY_810E[slug]
+    flags = _nightly_launch(base, slug, "decode", devices, hardware="zhenwu_810e")
+    policy = yaml.safe_load((POLICY_DIR / "models" / f"{slug}.yaml").read_text())
+    assert set(policy["tiers"]) == {"model_sanity"}
+    if method is None:
+        prefill = ppu_recipe.resolve_recipe(
+            ROOT / policy["recipe"],
+            policy_path=POLICY_DIR / "models" / f"{base}.yaml",
+            tier="model_sanity",
+        )
+        assert flags == {
+            **_flag_values(prefill["argv"][3:]),
+            "--tensor-parallel-size": "2",
+        }
+        assert flags["--max-num-seqs"] == "32"
+        stages = policy["tiers"]["model_sanity"]["stages"]
+        evaluation = next(s for s in stages if s["kind"] == "evalscope")
+        assert evaluation["eval_batch_size"] == 32
+        return
+    assert policy["variant"] == "w8a8_int8"
+    assert flags["--data-parallel-size"] == str(devices)
+    assert "--enable-expert-parallel" in flags
+    assert flags["--all2all-backend"] == "deepep_low_latency"
+    spec = json.loads(flags["--speculative-config"])
+    assert spec["method"] == method
+    assert spec["num_speculative_tokens"] == tokens
+    if method == "eagle3":
+        assert spec["model"] == "Inferact/MiniMax-M3-EAGLE3"
+
+
 def test_810e_recipe_admission_and_golden_identity() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 
@@ -1943,9 +1983,15 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
     nightly = ppu_e2e_select.build_recipe_matrix(
         "", "model_sanity", hardware="zhenwu_810e"
     )["include"]
-    assert {row["key"] for row in nightly} == pr_810e - {"deepseek-v4.1-flash-810e"}
-    assert len(nightly) == 8
+    expected = pr_810e - {"deepseek-v4.1-flash-810e"}
+    assert expected.isdisjoint(NIGHTLY_ONLY_810E)
+    assert {row["key"] for row in nightly} == expected | NIGHTLY_ONLY_810E.keys()
+    assert len(nightly) == 12
     for row in nightly:
+        # The golden serving digest belongs to the original launch. The decode
+        # cases above compare the complete evaluation to that same launch.
+        if row["key"] in NIGHTLY_ONLY_810E:
+            continue
         golden_path = (
             ROOT
             / "tests/e2e/models/_golden"
@@ -4599,15 +4645,14 @@ def test_bf16_supported_across_hardware_and_respects_hardware_pins(
     qwen_doc = yaml.safe_load((RECIPES_DIR / "Qwen" / "Qwen3.8-27B.yaml").read_text())
     qwen_pol = yaml.safe_load((POLICY_DIR / "models" / "qwen3.8-27b.yaml").read_text())
 
-    # 1a. Checked-in Qwen3.8-27B (unpinned BF16 without hardware_overrides) enumerates
-    #     both zhenwu_m890 and zhenwu_810e in catalog and parser validation; unpinned
-    #     presets also expand both chips without needing hardware_overrides.
+    # Portable BF16 with two 810E-only presets and an M890-only TP1 probe.
     qwen_entries = ppu_recipe.iter_recipe_catalog_entries(
         RECIPES_DIR / "Qwen" / "Qwen3.8-27B.yaml", qwen_doc
     )
     assert [(e["variant"], e["preset"], e["hardware"]) for e in qwen_entries] == [
         ("default", None, "zhenwu_m890"),
         ("default", None, "zhenwu_810e"),
+        ("default", "decode", "zhenwu_810e"),
         ("default", "prefill", "zhenwu_810e"),
         ("tp1", None, "zhenwu_m890"),
     ]
