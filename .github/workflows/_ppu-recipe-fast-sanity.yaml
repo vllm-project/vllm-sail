@@ -150,7 +150,7 @@ jobs:
       (inputs.pr_mode && needs.prepare.result == 'skipped' && (inputs.recipe_matrix || '') != '')) &&
       (inputs.recipe_matrix || needs.prepare.outputs.matrix || '{"include":[]}') != '{"include":[]}' }}
     runs-on: sail-cluster
-    timeout-minutes: 120
+    timeout-minutes: 150
     container:
       image: ghcr.io/actions/actions-runner:latest
     strategy:
@@ -406,7 +406,7 @@ jobs:
           nproc_per_node: ${{ matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: 60
+          timeout_minutes: 90
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}

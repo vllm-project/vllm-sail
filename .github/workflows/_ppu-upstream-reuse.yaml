@@ -817,7 +817,7 @@ jobs:
     needs: [plan, cpu, upstream-reuse]
     if: always()
     runs-on: sail-cluster
-    timeout-minutes: 5
+    timeout-minutes: 15
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:

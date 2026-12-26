@@ -5373,12 +5373,11 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
     assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
     assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
-    assert sanity["timeout-minutes"] == 120
-    assert (
-        int(worker["with"]["timeout_minutes"])
-        + int(worker["with"]["execution_timeout_minutes"])
-        < sanity["timeout-minutes"]
-    )
+    queue = int(worker["with"]["timeout_minutes"])
+    execution = int(worker["with"]["execution_timeout_minutes"])
+    assert (queue, execution) == (90, 45)
+    assert sanity["timeout-minutes"] == 150
+    assert sanity["timeout-minutes"] - queue - execution >= 15
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board in (
         ("zhenwu_m890", "ZW-M890P"),
@@ -7665,6 +7664,7 @@ def test_reuse_queue_and_setup_have_separate_timeouts(tmp_path, pr_mode):
     assert (queue, execution) == ((60, "45") if pr_mode else (100, ""))
     assert queue + int(execution or 0) < ppu["timeout-minutes"] == 120
     assert expression(jobs["cpu"]["timeout-minutes"], ctx) == (45 if pr_mode else 90)
+    assert jobs["summarize"]["timeout-minutes"] == 15
 
     fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": 'echo "$REUSE_TEST_BUDGET"\n'})
     result = run_shell(
