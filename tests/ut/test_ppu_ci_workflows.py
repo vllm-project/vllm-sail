@@ -26,7 +26,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
 NIGHTLY_BOT = "t-head-pr-security-bot[bot]"
-NIGHTLY_ACTORS = {"github.actor": NIGHTLY_BOT, "github.triggering_actor": NIGHTLY_BOT}
+NIGHTLY_BOT_ID = "339566145"
+NIGHTLY_ACTORS = {
+    "github.actor_id": NIGHTLY_BOT_ID,
+    "github.actor": NIGHTLY_BOT,
+    "github.triggering_actor": NIGHTLY_BOT,
+}
 CPU_UT_IMAGE_ACTION = "./.github/actions/build-cpu-ut-image"
 DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
 EXPECTED_SHA = "${{ inputs.pr_head_sha || github.sha }}"
@@ -2867,23 +2872,26 @@ def test_accuracy_nightly_notification_requires_official_repo_and_branch(
 
 @pytest.mark.parametrize("notify_input", [None, False, True])
 @pytest.mark.parametrize(
-    "actor,triggering_actor,expected",
+    "actor_id,actor,triggering_actor,expected",
     [
-        (NIGHTLY_BOT, NIGHTLY_BOT, True),
-        (NIGHTLY_BOT, "human", False),
-        ("human", NIGHTLY_BOT, False),
-        ("human", "human", False),
-        ("github-actions[bot]", "github-actions[bot]", False),
-        (NIGHTLY_BOT, None, False),
+        (NIGHTLY_BOT_ID, NIGHTLY_BOT, NIGHTLY_BOT, True),
+        (NIGHTLY_BOT_ID, NIGHTLY_BOT, "human", False),
+        ("1", "human", NIGHTLY_BOT, False),
+        ("1", "human", "human", False),
+        ("2", "github-actions[bot]", "github-actions[bot]", False),
+        (NIGHTLY_BOT_ID, NIGHTLY_BOT, None, False),
+        ("3", NIGHTLY_BOT, NIGHTLY_BOT, False),
+        (None, NIGHTLY_BOT, NIGHTLY_BOT, False),
     ],
 )
 def test_nightly_notification_requires_bot_even_on_reruns(
-    notify_input, actor, triggering_actor, expected
+    notify_input, actor_id, actor, triggering_actor, expected
 ):
     condition = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]["if"]
     context = {
         "github.repository": "vllm-project/vllm-sail",
         "github.ref": "refs/heads/main",
+        "github.actor_id": actor_id,
         "github.actor": actor,
         "github.triggering_actor": triggering_actor,
         "github.event_name": "workflow_dispatch",
@@ -2998,6 +3006,8 @@ def test_accuracy_nightly_notification_configured_step_enforces_exact_case(
             **os.environ,
             "GITHUB_REPOSITORY": repository,
             "GITHUB_REF": ref,
+            "GITHUB_ACTOR": NIGHTLY_BOT,
+            "GITHUB_TRIGGERING_ACTOR": NIGHTLY_BOT,
             "PPU_CI_NOTIFY_WEBHOOK_URL": webhook,
             "PPU_CI_NOTIFY_TARGETS_JSON": targets_json,
         },
@@ -3006,6 +3016,29 @@ def test_accuracy_nightly_notification_configured_step_enforces_exact_case(
     assert result.returncode == 0
     published = read_github_file(output) if output.exists() else {}
     assert (published.get("enabled") == "true") is expected
+
+
+@pytest.mark.parametrize(
+    "actor,trigger",
+    [("human", "human"), (NIGHTLY_BOT, "human"), (NIGHTLY_BOT.upper(), NIGHTLY_BOT)],
+)
+def test_nightly_configuration_rejects_unexpected_logins(tmp_path, actor, trigger):
+    steps = workflow("ppu-accuracy-nightly.yaml")["jobs"]["notify-summary"]["steps"]
+    output = tmp_path / "output"
+    run_shell(
+        find_step(steps, id="configured")["run"],
+        output=output,
+        env={
+            **os.environ,
+            "GITHUB_REPOSITORY": "vllm-project/vllm-sail",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_ACTOR": actor,
+            "GITHUB_TRIGGERING_ACTOR": trigger,
+            "PPU_CI_NOTIFY_WEBHOOK_URL": "https://example.invalid",
+        },
+        check=True,
+    )
+    assert not output.exists()
 
 
 def test_accuracy_nightly_notification_passes_targets_json_secret():

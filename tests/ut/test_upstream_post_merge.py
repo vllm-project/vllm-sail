@@ -5670,6 +5670,36 @@ def node_bin():
     return node
 
 
+_DRIFT_ISSUE_DRIVER = """
+const {script, payload, issues} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const calls = [];
+const api = {
+  listForRepo: () => { throw Error("Expected pagination"); },
+  update: args => calls.push(["update", args]),
+  create: args => calls.push(["create", args]),
+};
+const github = {
+  rest: {issues: api},
+  paginate(method, args) {
+    if (method !== api.listForRepo) throw Error("Unexpected endpoint");
+    calls.push(["paginate", args]);
+    return issues;
+  },
+};
+function loadModule(name) {
+  if (name !== "fs") throw Error("Unexpected module");
+  return {
+    existsSync: path => path.endsWith("/issue-payload.json"),
+    readFileSync: () => JSON.stringify(payload),
+  };
+}
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+new AsyncFunction("github", "context", "require", script)(
+  github, {repo: {owner: "fixture", repo: "fixture"}}, loadModule
+).then(() => console.log(JSON.stringify(calls)));
+"""
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_drift_issue_search_includes_later_pages_and_ignores_prs(
     canary_jobs, node_bin, tmp_path, existing
@@ -5680,34 +5710,29 @@ def test_drift_issue_search_includes_later_pages_and_ignores_prs(
         if step.get("name", "").startswith("Open or update bucketed")
     )
     payload = {"should_file_sail_issue": True, "title": "drift", "body": "details"}
-    (tmp_path / "issue-payload.json").write_text(json.dumps(payload))
-    driver = """
-const assert = require("node:assert/strict");
-const context = {repo: {owner: "owner", repo: "repo"}};
-const issues = {
-  listForRepo() { throw Error("missing pagination"); },
-  update: args => console.log(JSON.stringify(["update", args.issue_number])),
-  create: args => console.log(JSON.stringify(["create", args.title])),
-};
-const github = {rest: {issues}, paginate: async (method, args) => {
-  assert.equal(method, issues.listForRepo);
-  assert.deepEqual(args, {...context.repo, state: "open", per_page: 100});
-  const first = Array(100).fill({number: 1, title: "drift", pull_request: {}});
-  return process.argv[1] === "True" ? [...first, {number: 101, title: "drift"}] : first;
-}};
-(async () => {
-"""
-    result = subprocess.check_output(
-        [
-            node_bin,
-            "-e",
-            driver + script.replace("/tmp/post-merge-public/", "./") + "})();",
-            str(existing),
-        ],
+    issues = [
+        {"number": n, "title": "drift", "pull_request": {}} for n in range(1, 101)
+    ]
+    if existing:
+        issues.append({"number": 101, "title": "drift"})
+    result = subprocess.run(
+        [node_bin, "-e", _DRIFT_ISSUE_DRIVER],
+        input=json.dumps({"script": script, "payload": payload, "issues": issues}),
         cwd=tmp_path,
         text=True,
+        capture_output=True,
     )
-    assert json.loads(result) == (["update", 101] if existing else ["create", "drift"])
+    assert result.returncode == 0, result.stderr
+    repo = {"owner": "fixture", "repo": "fixture"}
+    expected = (
+        ["update", {**repo, "issue_number": 101, "body": "details"}]
+        if existing
+        else ["create", {**repo, "title": "drift", "body": "details"}]
+    )
+    assert json.loads(result.stdout) == [
+        ["paginate", {**repo, "state": "open", "per_page": 100}],
+        expected,
+    ]
 
 
 @pytest.fixture(scope="module")

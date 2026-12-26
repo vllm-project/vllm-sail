@@ -94,7 +94,7 @@ def test_qwen_smoke_catalog_targets_both_boards(key: str, board: str) -> None:
 # --- matrix selector ---------------------------------------------------------
 
 
-def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path):
+def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path, capsys):
     policy = "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
     recipe = yaml.safe_load((ROOT / policy).read_text())["recipe"]
     for path in (policy, recipe, "tests/ppu/policy/datasets/gsm8k.yaml"):
@@ -103,11 +103,8 @@ def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path):
         target.write_bytes((ROOT / path).read_bytes())
     candidate = (tmp_path / policy).with_name("new-model.yaml")
     (tmp_path / policy).rename(candidate)
-    result = subprocess.check_output(
+    status = _load_select().main(
         [
-            sys.executable,
-            "-I",
-            str(SELECT),
             "--recipes",
             "new-model",
             "model_sanity",
@@ -115,9 +112,10 @@ def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path):
             "all",
             "--repo-root",
             str(tmp_path),
-        ],
-        text=True,
+        ]
     )
+    assert status == 0
+    result = capsys.readouterr().out
     (row,) = json.loads(result.removeprefix("recipe_matrix="))["include"]
     assert (row["key"], row["hardware"]) == ("new-model", "zhenwu_810e")
 

@@ -167,8 +167,8 @@ class NotifySummaryTest(unittest.TestCase):
         condition = " ".join(job["if"].split())
         self.assertTrue(condition.startswith("always() && !cancelled() &&"))
         self.assertNotIn("inputs.notify", condition)
-        for actor in ("github.actor", "github.triggering_actor"):
-            self.assertIn(f"{actor} == 't-head-pr-security-bot[bot]'", condition)
+        self.assertIn("github.actor_id == '339566145'", condition)
+        self.assertIn("github.triggering_actor == github.actor", condition)
         self.assertIn("github.event_name == 'workflow_dispatch' &&", condition)
         self.assertNotIn("schedule", condition)
         self.assertIn("needs.select.result == 'success' &&", condition)
