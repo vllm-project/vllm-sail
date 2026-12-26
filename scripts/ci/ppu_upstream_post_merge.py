@@ -1555,7 +1555,7 @@ def _resolve_rc_last_green_sha(
 
 
 def is_safe_ppu_skip_path(path: str) -> bool:
-    norm = path.strip().lstrip("./")
+    norm = path.strip().removeprefix("./")
     if not norm or ".." in norm.split("/"):
         return False
     base = norm.rsplit("/", 1)[-1]

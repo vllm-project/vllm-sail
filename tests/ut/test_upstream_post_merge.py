@@ -3462,6 +3462,13 @@ def test_probe_cmd_requires_executed_stub_and_attributed_build_failure(tmp_path)
         assert pub["issue_payload"]["upstream_reproducer_markdown"] != ""
 
 
+def test_ppu_skip_preserves_dot_directory_names():
+    paths = [".github/workflows/ci.yml", "./.buildkite/test.yaml"]
+    assert post_merge.should_skip_ppu_for_paths(paths)
+    assert not post_merge.should_skip_ppu_for_paths([*paths, "vllm/engine.py"])
+    assert not post_merge.should_skip_ppu_for_paths(["../docs/guide.md"])
+
+
 def test_runtime_file_renamed_to_allowlisted_path_still_needs_ppu(tmp_path):
     # --- 1. [P1] Rename from runtime path (`vllm/v1/worker/`) into `examples/` must NOT skip PPU ---
     wf_raw = CANARY_WORKFLOW.read_text(encoding="utf-8")
