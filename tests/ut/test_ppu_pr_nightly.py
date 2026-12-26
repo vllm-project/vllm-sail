@@ -399,15 +399,19 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
     for raw_diag, expected_reason in (
         ("SYNTHETIC_TOKEN /private/model.log", "unknown"),
         ("gsm8k_gate_failed", "gsm8k_gate_failed"),
+        ("private_retention_failed", "unknown"),
+        ("light_perf_measurement_failed", "unknown"),
     ):
-        diag_dir = tmp_path / f"diag-{expected_reason}"
+        diag_dir = tmp_path / f"diag-{raw_diag.split()[0]}"
         (diag_dir / "scripts/ci").mkdir(parents=True)
         (diag_dir / "scripts/ci/ppu_recipe_diagnostics.py").write_text(
-            f"print({raw_diag!r})\n"
+            (ROOT / "scripts/ci/ppu_recipe_diagnostics.py").read_text()
+            + "\nprint('SYNTHETIC_TOKEN /private/model.log')\n"
+            + f"def failure_reason(source, tier): return {raw_diag!r}\n"
         )
-        public_dir = tmp_path / f"public-{expected_reason}"
+        public_dir = diag_dir / "public"
         public_dir.mkdir()
-        step_summary = tmp_path / f"summary-{expected_reason}.md"
+        step_summary = diag_dir / "summary.md"
         pub = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", publish_step["run"]],
             env={

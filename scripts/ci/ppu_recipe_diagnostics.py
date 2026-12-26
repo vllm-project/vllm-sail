@@ -28,6 +28,16 @@ PHASES = {
     "gsm8k_eval": "gsm8k_eval_failed",
     "micro_e2e": "micro_e2e_failed",
 }
+# Light Perf publishes its own summary. Retention failures come from the
+# trusted retention step, never from runtime diagnostic text.
+MODEL_FAILURE_REASONS = frozenset(PHASES.values()).difference(
+    {PHASES["light_perf_measurement"]}
+) | {
+    "gsm8k_gate_failed",
+    "mla_metadata_shape_mismatch",
+    "runtime_setup_failed",
+    "unknown",
+}
 
 
 def _read_file(path: Path, limit: int, *, tail: bool = False) -> str:

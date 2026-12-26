@@ -53,7 +53,38 @@ permissions:
 cache-mode: none
 
 jobs:
+  # The runner needs the image before the build container can start. Read
+  # the workflow revision here, never the separately supplied PR checkout.
+  sdk:
+    name: Resolve SDK build image
+    runs-on: sail-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ inputs.build_image || steps.sdk.outputs.build_image }}
+    steps:
+      - name: Require disabled cache access
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (process.env.ACTIONS_CACHE_MODE !== 'none') {
+              core.setFailed('PPU CI requires cache-mode: none');
+            }
+      - uses: actions/checkout@v4
+        if: inputs.build_image == ''
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - id: sdk
+        if: inputs.build_image == ''
+        run: python3 -I scripts/ci/ppu_ci_images.py --build-image --github-output "$GITHUB_OUTPUT"
+
   build:
+    needs: sdk
     name: PPU wheel build
     runs-on: sail-cluster
     timeout-minutes: 180
@@ -65,13 +96,9 @@ jobs:
       branch: ${{ steps.source.outputs.branch }}
       tag: ${{ steps.source.outputs.tag }}
     container:
-      image: >-
-        ${{ inputs.build_image ||
-        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
+      image: ${{ needs.sdk.outputs.image }}
     env:
-      VLLM_SAIL_BUILD_IMAGE: >-
-        ${{ inputs.build_image ||
-        'download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b' }}
+      VLLM_SAIL_BUILD_IMAGE: ${{ needs.sdk.outputs.image }}
       VLLM_REF: ${{ inputs.vllm_ref }}
       PYTORCH_SAIL_ARCH: ${{ inputs.pytorch_sail_arch || 'ppu_15;ppu_10' }}
       ARTIFACT_DIR: ${{ github.workspace }}/artifacts

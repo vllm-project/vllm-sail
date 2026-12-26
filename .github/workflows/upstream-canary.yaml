@@ -57,6 +57,7 @@ jobs:
         shell: bash
     timeout-minutes: 15
     outputs:
+      build_image: ${{ steps.sdk.outputs.build_image }}
       verified_pin: ${{ steps.pin.outputs.verified_pin }}
       sail_main_sha: ${{ steps.pin.outputs.sail_main_sha }}
       acceptance_digest: ${{ steps.pin.outputs.acceptance_digest }}
@@ -78,6 +79,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Resolve SDK build image
+        id: sdk
+        run: python3 -I scripts/ci/ppu_ci_images.py --build-image --github-output "$GITHUB_OUTPUT"
 
       - name: Resolve the verified upstream pin from SAIL main
         id: pin
@@ -107,205 +112,12 @@ jobs:
 
       - name: Discover prior cursor
         id: prior
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const fs = require("fs");
-            fs.mkdirSync("state", { recursive: true });
-            const { owner, repo } = context.repo;
-            const retryBaseMs = Number(process.env.CURSOR_DISCOVERY_RETRY_MS || 200);
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-            async function withRetry(label, fn, attempts = 3) {
-              let lastErr;
-              for (let i = 1; i <= attempts; i++) {
-                try {
-                  return await fn();
-                } catch (err) {
-                  lastErr = err;
-                  if (i < attempts && retryBaseMs > 0) {
-                    await sleep(retryBaseMs * i);
-                  }
-                }
-              }
-              throw new Error(
-                `${label} failed after ${attempts} attempts: ${lastErr && lastErr.message ? lastErr.message : lastErr}`
-              );
-            }
-
-            // Discover globally newest non-expired post-merge cursor artifact across the
-            // retention window (including late reruns of older workflow runs), failing closed
-            // on any unrecovered GitHub REST error instead of falling back to stale/empty state.
-            const perPage = 100;
-            const nowMs = Date.now();
-            const maxRunCreatedAgeMs = 65 * 24 * 60 * 60 * 1000;
-            const maxRunUpdatedAgeMs = 32 * 24 * 60 * 60 * 1000;
-
-            function isBetterCursor(cand, best) {
-              if (!best) return true;
-              if (cand.runId === best.runId && cand.attempt !== best.attempt) {
-                return cand.attempt > best.attempt;
-              }
-              if (
-                Number.isFinite(cand.createdMs) &&
-                Number.isFinite(best.createdMs) &&
-                cand.createdMs !== best.createdMs
-              ) {
-                return cand.createdMs > best.createdMs;
-              }
-              if (cand.id > 0 && best.id > 0 && cand.id !== best.id) {
-                return cand.id > best.id;
-              }
-              if (cand.runId !== best.runId) {
-                return cand.runId > best.runId;
-              }
-              return cand.attempt > best.attempt;
-            }
-
-            let best = null;
-            async function scanRunCursorArtifacts(runId, maxExclusiveAttempt = 0) {
-              let artPage = 1;
-              let seenArts = 0;
-              while (true) {
-                const artsRes = await withRetry(
-                  `listWorkflowRunArtifacts(run_id=${runId}, page=${artPage})`,
-                  () =>
-                    github.rest.actions.listWorkflowRunArtifacts({
-                      owner,
-                      repo,
-                      run_id: runId,
-                      per_page: 100,
-                      page: artPage,
-                    })
-                );
-                const artData = (artsRes && artsRes.data) || {};
-                const artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
-                for (const a of artifacts) {
-                  if (!a || a.expired || typeof a.name !== "string") continue;
-                  if (!a.name.startsWith("upstream-post-merge-cursor-")) continue;
-                  const m = a.name.match(/-(\d+)$/);
-                  const cand = {
-                    runId,
-                    name: a.name,
-                    id: Number(a.id || 0),
-                    attempt: Number((m && m[1]) || 0),
-                    createdMs: a.created_at ? Date.parse(a.created_at) : NaN,
-                  };
-                  if (maxExclusiveAttempt > 0 && cand.attempt >= maxExclusiveAttempt) {
-                    continue;
-                  }
-                  if (isBetterCursor(cand, best)) {
-                    best = cand;
-                  }
-                }
-                seenArts += artifacts.length;
-                const totalArts = typeof artData.total_count === "number" ? artData.total_count : null;
-                if (artifacts.length < 100 || (totalArts !== null && seenArts >= totalArts)) {
-                  break;
-                }
-                artPage += 1;
-              }
-            }
-
-            // Include this workflow run's own committed prior attempts when running a full rerun
-            // (active runs have status="in_progress" and are omitted from status="completed").
-            let scannedOwnRun = false;
-            const inProgRes = await withRetry(
-              "listWorkflowRuns(upstream-canary.yaml, in_progress)",
-              () =>
-                github.rest.actions.listWorkflowRuns({
-                  owner,
-                  repo,
-                  workflow_id: "upstream-canary.yaml",
-                  branch: "main",
-                  status: "in_progress",
-                  per_page: perPage,
-                  page: 1,
-                })
-            );
-            const inProgRuns = Array.isArray(inProgRes && inProgRes.data && inProgRes.data.workflow_runs)
-              ? inProgRes.data.workflow_runs
-              : [];
-            const selfActive = inProgRuns.find((r) => r && r.id === context.runId);
-            if (selfActive) {
-              scannedOwnRun = true;
-              const ownAttempt = Number(
-                process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || selfActive.run_attempt || 0
-              );
-              await scanRunCursorArtifacts(selfActive.id, ownAttempt);
-            }
-
-            let page = 1;
-            let seenRuns = 0;
-            let reachedRetentionHorizon = false;
-            while (!reachedRetentionHorizon) {
-              const canaryRes = await withRetry(
-                `listWorkflowRuns(upstream-canary.yaml, page=${page})`,
-                () =>
-                  github.rest.actions.listWorkflowRuns({
-                    owner,
-                    repo,
-                    workflow_id: "upstream-canary.yaml",
-                    branch: "main",
-                    status: "completed",
-                    per_page: perPage,
-                    page,
-                  })
-              );
-              const data = (canaryRes && canaryRes.data) || {};
-              const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-              if (runs.length === 0) break;
-
-              for (const run of runs) {
-                if (!run || typeof run.id !== "number") continue;
-                if (run.id === context.runId) {
-                  if (!scannedOwnRun) {
-                    scannedOwnRun = true;
-                    const ownAttempt = Number(
-                      process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || run.run_attempt || 0
-                    );
-                    await scanRunCursorArtifacts(run.id, ownAttempt);
-                  }
-                  continue;
-                }
-
-                const runCreatedMs = run.created_at ? Date.parse(run.created_at) : NaN;
-                const runUpdatedMs = run.updated_at ? Date.parse(run.updated_at) : NaN;
-                if (Number.isFinite(runCreatedMs) && nowMs - runCreatedMs > maxRunCreatedAgeMs) {
-                  reachedRetentionHorizon = true;
-                  break;
-                }
-                const latestTouchMs = Number.isFinite(runUpdatedMs) ? runUpdatedMs : runCreatedMs;
-                if (Number.isFinite(latestTouchMs) && nowMs - latestTouchMs > maxRunUpdatedAgeMs) {
-                  continue;
-                }
-                if (
-                  best &&
-                  Number.isFinite(best.createdMs) &&
-                  run.run_attempt === 1 &&
-                  Number.isFinite(runUpdatedMs) &&
-                  runUpdatedMs + 60000 < best.createdMs
-                ) {
-                  continue;
-                }
-
-                await scanRunCursorArtifacts(run.id, 0);
-              }
-
-              seenRuns += runs.length;
-              const totalRuns = typeof data.total_count === "number" ? data.total_count : null;
-              if (runs.length < perPage || (totalRuns !== null && seenRuns >= totalRuns)) {
-                break;
-              }
-              page += 1;
-            }
-
-            if (best) {
-              core.setOutput("prior_canary_run_id", String(best.runId));
-              core.setOutput("prior_cursor_artifact", best.name);
-            } else {
-              core.setOutput("prior_canary_run_id", "");
-              core.setOutput("prior_cursor_artifact", "");
-            }
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci/ppu_upstream_post_merge.py discover-cursor \
+            --repository "$GITHUB_REPOSITORY" --current-run-id "$GITHUB_RUN_ID" \
+            --current-run-attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT"
 
       - name: Restore prior cursor artifact when available
         if: steps.prior.outputs.prior_canary_run_id != ''
@@ -434,7 +246,7 @@ jobs:
     with:
       pr_head_sha: ${{ github.sha }}
       # Candidate wheels and the canary's CPU/PPU checks share this SDK.
-      build_image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
+      build_image: ${{ needs.route.outputs.build_image }}
       vllm_ref: ${{ needs.route.outputs.target_sha }}
       resolve_native_donors: true
       diagnostics_mode: public
@@ -456,7 +268,7 @@ jobs:
       has_cpu_artifact: ${{ steps.cpu_meta.outputs.has_cpu_artifact }}
       cpu_artifact_name: ${{ steps.cpu_meta.outputs.cpu_artifact_name }}
     container:
-      image: download.t-head.cn/docker_release/pytorch@sha256:d339b143cdb53f9ae686d2c6fb501c295e41da2025e66c285552339bd305764b
+      image: ${{ needs.route.outputs.build_image }}
     env:
       SAIL_PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
       MAX_JOBS: "16"
@@ -943,7 +755,10 @@ jobs:
             }
             const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
-            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
+            const sdkConfig = keys === 'build_image,runtime_image,schema' &&
+              typeof parsed.build_image === 'string' &&
+              /^download\.t-head\.cn\/docker_release\/pytorch@sha256:[0-9a-f]{64}$/.test(parsed.build_image);
+            if ((!sdkConfig && keys !== 'runtime_image,schema') || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
             const image = parsed.runtime_image;
@@ -2028,6 +1843,7 @@ jobs:
       issues: write
     steps:
       - name: Check out vLLM SAIL
+        id: publisher-checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -2037,6 +1853,7 @@ jobs:
         id: latest_cursor
         if: >-
           always() &&
+          steps.publisher-checkout.outcome == 'success' &&
           needs.route.result == 'success' &&
           needs.route.outputs.target_sha != '' &&
           (needs.route.outputs.selected_gear == 'probe' || needs.route.outputs.selected_gear == 'rc_qualify')
@@ -2045,263 +1862,12 @@ jobs:
           SELECTED_GEAR: ${{ needs.route.outputs.selected_gear || 'probe' }}
           RUN_CPU: ${{ needs.route.outputs.run_cpu || 'false' }}
           RUN_PPU: ${{ needs.route.outputs.run_ppu || 'false' }}
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const retryBaseMs = Number(process.env.CURSOR_DISCOVERY_RETRY_MS || 200);
-            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-            async function withRetry(label, fn, attempts = 3) {
-              let lastErr;
-              for (let i = 1; i <= attempts; i++) {
-                try {
-                  return await fn();
-                } catch (err) {
-                  lastErr = err;
-                  if (i < attempts && retryBaseMs > 0) {
-                    await sleep(retryBaseMs * i);
-                  }
-                }
-              }
-              throw new Error(
-                `${label} failed after ${attempts} attempts: ${lastErr && lastErr.message ? lastErr.message : lastErr}`
-              );
-            }
-
-            const perPage = 100;
-            const nowMs = Date.now();
-            const maxRunCreatedAgeMs = 65 * 24 * 60 * 60 * 1000;
-            const maxRunUpdatedAgeMs = 32 * 24 * 60 * 60 * 1000;
-
-            function isBetterCursor(cand, best) {
-              if (!best) return true;
-              if (cand.runId === best.runId && cand.attempt !== best.attempt) {
-                return cand.attempt > best.attempt;
-              }
-              if (
-                Number.isFinite(cand.createdMs) &&
-                Number.isFinite(best.createdMs) &&
-                cand.createdMs !== best.createdMs
-              ) {
-                return cand.createdMs > best.createdMs;
-              }
-              if (cand.id > 0 && best.id > 0 && cand.id !== best.id) {
-                return cand.id > best.id;
-              }
-              if (cand.runId !== best.runId) {
-                return cand.runId > best.runId;
-              }
-              return cand.attempt > best.attempt;
-            }
-
-            let best = null;
-            async function scanRunCursorArtifacts(runId, maxExclusiveAttempt = 0) {
-              let artPage = 1;
-              let seenArts = 0;
-              while (true) {
-                const artsRes = await withRetry(
-                  `listWorkflowRunArtifacts(run_id=${runId}, page=${artPage})`,
-                  () =>
-                    github.rest.actions.listWorkflowRunArtifacts({
-                      owner,
-                      repo,
-                      run_id: runId,
-                      per_page: 100,
-                      page: artPage,
-                    })
-                );
-                const artData = (artsRes && artsRes.data) || {};
-                const artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
-                for (const a of artifacts) {
-                  if (!a || a.expired || typeof a.name !== "string") continue;
-                  if (!a.name.startsWith("upstream-post-merge-cursor-")) continue;
-                  const m = a.name.match(/-(\d+)$/);
-                  const cand = {
-                    runId,
-                    name: a.name,
-                    id: Number(a.id || 0),
-                    attempt: Number((m && m[1]) || 0),
-                    createdMs: a.created_at ? Date.parse(a.created_at) : NaN,
-                  };
-                  if (maxExclusiveAttempt > 0 && cand.attempt >= maxExclusiveAttempt) {
-                    continue;
-                  }
-                  if (isBetterCursor(cand, best)) {
-                    best = cand;
-                  }
-                }
-                seenArts += artifacts.length;
-                const totalArts = typeof artData.total_count === "number" ? artData.total_count : null;
-                if (artifacts.length < 100 || (totalArts !== null && seenArts >= totalArts)) {
-                  break;
-                }
-                artPage += 1;
-              }
-            }
-
-            // Include this workflow run's own committed prior attempts when running a full rerun
-            // (active runs have status="in_progress" and are omitted from status="completed").
-            let scannedOwnRun = false;
-            const inProgRes = await withRetry(
-              "listWorkflowRuns(upstream-canary.yaml, in_progress)",
-              () =>
-                github.rest.actions.listWorkflowRuns({
-                  owner,
-                  repo,
-                  workflow_id: "upstream-canary.yaml",
-                  branch: "main",
-                  status: "in_progress",
-                  per_page: perPage,
-                  page: 1,
-                })
-            );
-            const inProgRuns = Array.isArray(inProgRes && inProgRes.data && inProgRes.data.workflow_runs)
-              ? inProgRes.data.workflow_runs
-              : [];
-            const selfActive = inProgRuns.find((r) => r && r.id === context.runId);
-            if (selfActive) {
-              scannedOwnRun = true;
-              const ownAttempt = Number(
-                process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || selfActive.run_attempt || 0
-              );
-              await scanRunCursorArtifacts(selfActive.id, ownAttempt);
-            }
-
-            let page = 1;
-            let seenRuns = 0;
-            let reachedRetentionHorizon = false;
-            while (!reachedRetentionHorizon) {
-              const canaryRes = await withRetry(
-                `listWorkflowRuns(upstream-canary.yaml, page=${page})`,
-                () =>
-                  github.rest.actions.listWorkflowRuns({
-                    owner,
-                    repo,
-                    workflow_id: "upstream-canary.yaml",
-                    branch: "main",
-                    status: "completed",
-                    per_page: perPage,
-                    page,
-                  })
-              );
-              const data = (canaryRes && canaryRes.data) || {};
-              const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
-              if (runs.length === 0) break;
-
-              for (const run of runs) {
-                if (!run || typeof run.id !== "number") continue;
-                if (run.id === context.runId) {
-                  if (!scannedOwnRun) {
-                    scannedOwnRun = true;
-                    const ownAttempt = Number(
-                      process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || run.run_attempt || 0
-                    );
-                    await scanRunCursorArtifacts(run.id, ownAttempt);
-                  }
-                  continue;
-                }
-
-                const runCreatedMs = run.created_at ? Date.parse(run.created_at) : NaN;
-                const runUpdatedMs = run.updated_at ? Date.parse(run.updated_at) : NaN;
-                if (Number.isFinite(runCreatedMs) && nowMs - runCreatedMs > maxRunCreatedAgeMs) {
-                  reachedRetentionHorizon = true;
-                  break;
-                }
-                const latestTouchMs = Number.isFinite(runUpdatedMs) ? runUpdatedMs : runCreatedMs;
-                if (Number.isFinite(latestTouchMs) && nowMs - latestTouchMs > maxRunUpdatedAgeMs) {
-                  continue;
-                }
-                if (
-                  best &&
-                  Number.isFinite(best.createdMs) &&
-                  run.run_attempt === 1 &&
-                  Number.isFinite(runUpdatedMs) &&
-                  runUpdatedMs + 60000 < best.createdMs
-                ) {
-                  continue;
-                }
-
-                await scanRunCursorArtifacts(run.id, 0);
-              }
-
-              seenRuns += runs.length;
-              const totalRuns = typeof data.total_count === "number" ? data.total_count : null;
-              if (runs.length < perPage || (totalRuns !== null && seenRuns >= totalRuns)) {
-                break;
-              }
-              page += 1;
-            }
-
-            const routePrior = process.env.ROUTE_PRIOR_CURSOR_ARTIFACT || "";
-            const observedOwnAttempt = Number((selfActive && selfActive.run_attempt) || 0);
-            const effectiveAttempt = Number(
-              process.env.GITHUB_RUN_ATTEMPT || context.runAttempt || observedOwnAttempt || 1
-            );
-            if (best && best.name !== routePrior) {
-              // A committed earlier attempt of this run may already include an
-              // external verdict. Keep that parent even on a publisher-only retry.
-              if (effectiveAttempt > 1 && best.runId !== context.runId) {
-                const isRc = process.env.SELECTED_GEAR === "rc_qualify";
-                const runCpu = isRc || process.env.RUN_CPU === "true";
-                const runPpu = isRc || process.env.RUN_PPU === "true";
-                const required = new Set();
-                if (runCpu || runPpu) required.add("Build candidate wheels & reuse SAIL .so");
-                if (runCpu) required.add("SDK container CPU fast check & static bisect");
-                if (isRc) {
-                  required.add("RC PPU pin unit tests");
-                  required.add("RC PPU recipe fast sanity");
-                  required.add("RC PPU recipe model sanity");
-                } else if (runPpu) {
-                  required.add("PPU 1-card sliding-window smoke & bisect");
-                }
-                const gateCount = required.size;
-                // The build and CPU gate use route's exact target SHA. Rerunning
-                // the CPU gate also reruns its dependent RC jobs and their matrices.
-                for (let jobPage = 1; required.size; jobPage += 1) {
-                  const { data } = await withRetry(
-                    `listJobsForWorkflowRunAttempt(run_id=${context.runId}, attempt=${effectiveAttempt}, page=${jobPage})`,
-                    () =>
-                      github.rest.actions.listJobsForWorkflowRunAttempt({
-                        owner,
-                        repo,
-                        run_id: context.runId,
-                        attempt_number: effectiveAttempt,
-                        per_page: perPage,
-                        page: jobPage,
-                      })
-                  );
-                  const jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
-                  for (const j of jobs) {
-                    if (
-                      !j || typeof j.name !== "string" || j.status !== "completed" ||
-                      !["success", "failure"].includes(j.conclusion) ||
-                      (j.run_attempt != null && Number(j.run_attempt) !== effectiveAttempt)
-                    ) continue;
-                    for (const gate of required) {
-                      if (j.name === gate || j.name.startsWith(gate + " / ")) {
-                        required.delete(gate);
-                      }
-                    }
-                  }
-                  if (jobs.length < perPage || jobPage * perPage >= data.total_count) break;
-                }
-                if (required.size) {
-                  const reason = required.size === gateCount
-                    ? "publisher-only retry (retested_lanes=0)"
-                    : "partial retry (missing " + [...required].join(", ") + ")";
-                  throw new Error(
-                    `Refusing ${reason} in attempt ${effectiveAttempt} after newer cursor ${best.name}; dispatch a fresh workflow run for the target SHA.`
-                  );
-                }
-              }
-              core.setOutput("has_newer_external_cursor", "true");
-              core.setOutput("latest_canary_run_id", String(best.runId));
-              core.setOutput("latest_cursor_artifact", best.name);
-            } else {
-              core.setOutput("has_newer_external_cursor", "false");
-              core.setOutput("latest_canary_run_id", "");
-              core.setOutput("latest_cursor_artifact", "");
-            }
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/ci/ppu_upstream_post_merge.py discover-cursor \
+            --repository "$GITHUB_REPOSITORY" --current-run-id "$GITHUB_RUN_ID" \
+            --current-run-attempt "$GITHUB_RUN_ATTEMPT" --github-output "$GITHUB_OUTPUT" \
+            --route-prior "$ROUTE_PRIOR_CURSOR_ARTIFACT"
 
       - name: Download latest committed cursor when superseded
         if: >-
@@ -2477,7 +2043,7 @@ jobs:
           always() &&
           needs.route.result == 'success' &&
           needs.route.outputs.target_sha != '' &&
-          (steps.latest_cursor.outcome == 'success' || steps.latest_cursor.outcome == 'skipped') &&
+          steps.latest_cursor.outcome == 'success' &&
           steps.publish.outcome == 'success' &&
           (needs.route.outputs.selected_gear == 'probe' || needs.route.outputs.selected_gear == 'rc_qualify') &&
           steps.publish.outputs.final_status != 'noop'

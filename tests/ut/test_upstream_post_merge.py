@@ -27,10 +27,13 @@ import io
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import types
+import urllib.error
+import urllib.parse
 import zipfile
 from functools import partial
 from pathlib import Path
@@ -1236,7 +1239,19 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
     for job in jobs.values():
         assert "statuses" not in job.get("permissions", {})
 
-    assert "pytorch@sha256:" in jobs["cpu-fast-check"]["container"]["image"]
+    assert (
+        jobs["cpu-fast-check"]["container"]["image"]
+        == jobs["build"]["with"]["build_image"]
+    )
+    assert (
+        jobs["build"]["with"]["build_image"] == "${{ needs.route.outputs.build_image }}"
+    )
+    assert (
+        jobs["route"]["outputs"]["build_image"]
+        == "${{ steps.sdk.outputs.build_image }}"
+    )
+    sdk = next(s for s in jobs["route"]["steps"] if s.get("id") == "sdk")
+    assert "ppu_ci_images.py --build-image" in sdk["run"]
     job = jobs["ppu-probe-smoke"]
     assert job["runs-on"] == "sail-cluster"
     assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
@@ -5620,6 +5635,12 @@ def test_route_failure_cannot_publish_reset_cursor(release, canary_jobs):
         for s in wf["publish-and-triage"]["steps"]
         if s.get("name") == "Upload persistent post-merge cursor artifact"
     )
+    latest = next(
+        s for s in wf["publish-and-triage"]["steps"] if s.get("id") == "latest_cursor"
+    )
+    assert "steps.publisher-checkout.outcome == 'success'" in latest["if"]
+    assert "steps.latest_cursor.outcome == 'success'" in cursor_upload["if"]
+    assert "steps.latest_cursor.outcome == 'skipped'" not in cursor_upload["if"]
     assert "needs.route.result == 'success'" in cursor_upload["if"]
     assert "needs.route.outputs.target_sha != ''" in cursor_upload["if"]
 
@@ -5652,11 +5673,10 @@ def node_bin():
 @pytest.fixture(scope="module")
 def discovery_scripts(canary_jobs):
     def script(job, step):
-        return next(
-            s["with"]["script"]
-            for s in canary_jobs[job]["steps"]
-            if s.get("id") == step
-        )
+        entry = next(s for s in canary_jobs[job]["steps"] if s.get("id") == step)
+        assert entry["env"]["GH_TOKEN"] == "${{ github.token }}"
+        assert "ppu_upstream_post_merge.py discover-cursor" in entry["run"]
+        return entry["run"]
 
     return script("route", "prior"), script("publish-and-triage", "latest_cursor")
 
@@ -5671,70 +5691,71 @@ def _cursor_artifact(run_id, attempt, art_id, created_at=None):
     }
 
 
-_DISCOVERY_DRIVER = """
-const { script, runs, error, transient_count, recover, run_id, run_attempt, attempt_jobs } =
-  JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const outputs = {}, calls = [];
-let transientLeft = transient_count || 0;
-function failIf(key, operation) {
-  if (key !== error) return;
-  if (transientLeft-- > 0) throw new Error(`503 transient while listing ${operation}`);
-  if (!recover) throw new Error(`503 while listing ${operation}`);
-}
-function page(items, key, { page = 1, per_page = 100 }) {
-  return { data: { total_count: items.length, [key]: items.slice((page - 1) * per_page, page * per_page) } };
-}
-const actions = {
-  async listWorkflowRuns(input) {
-    if (input.workflow_id !== 'upstream-canary.yaml') {
-      process.exitCode = 1;
-      throw new Error(`Unexpected workflow query: ${input.workflow_id}`);
-    }
-    calls.push(['listRuns', input.page || 1, input.per_page]);
-    failIf('runs', 'workflow runs');
-    const rows = runs.filter(r => !r.status || r.status === input.status).map(({ artifacts, ...run }) => run);
-    return page(rows, 'workflow_runs', input);
-  },
-  async listWorkflowRunArtifacts(input) {
-    calls.push(['listArtifacts', input.run_id, input.page || 1]);
-    failIf(input.run_id, 'run artifacts');
-    return page(runs.find(r => r.id === input.run_id).artifacts, 'artifacts', input);
-  },
-};
-if (attempt_jobs !== undefined) actions.listJobsForWorkflowRunAttempt = async () => ({ data: { jobs: attempt_jobs } });
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-new AsyncFunction('github', 'context', 'core', 'require', script)(
-  { rest: { actions } }, { repo: { owner: 'fixture', repo: 'fixture' }, runId: run_id, runAttempt: run_attempt },
-  { setOutput: (k, v) => { outputs[k] = v; } }, require
-).then(() => console.log(JSON.stringify({ ok: true, outputs, calls }))).catch(e => {
-  console.error(e.message);
-  console.log(JSON.stringify({ ok: false, message: e.message, outputs, calls }));
-  process.exitCode = 1;
-});
-"""
-
-
 @pytest.fixture
-def run_discovery_js(tmp_path, node_bin):
-    def run(script, runs, *, run_id=9999, extra_env=None, **scenario):
-        return subprocess.run(
-            [node_bin, "-e", _DISCOVERY_DRIVER],
-            input=json.dumps(dict(script=script, runs=runs, run_id=run_id, **scenario)),
-            cwd=tmp_path,
-            env={
-                **{k: v for k, v in os.environ.items() if k != "GITHUB_RUN_ATTEMPT"},
-                "CURSOR_DISCOVERY_RETRY_MS": "2",
-                **(extra_env or {}),
-            },
-            text=True,
-            capture_output=True,
-        )
+def run_discovery(tmp_path, monkeypatch):
+    # Freeze the retention clock just after the fixture runs.
+    monkeypatch.setattr(post_merge.time, "time", lambda: 1_795_800_000)
+    monkeypatch.setenv("GH_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fixture/fixture")
+    monkeypatch.setenv("CURSOR_DISCOVERY_RETRY_MS", "0")
+
+    def run(
+        script,
+        runs,
+        *,
+        run_id=9999,
+        run_attempt=1,
+        extra_env=None,
+        error=None,
+        transient_count=None,
+        attempt_jobs=None,
+    ):
+        output = tmp_path / "outputs"
+        output.write_text("")
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(run_attempt))
+        for key, value in (extra_env or {}).items():
+            monkeypatch.setenv(key, value)
+
+        def urlopen(request, timeout):
+            nonlocal transient_count
+            url = urllib.parse.urlsplit(request.full_url)
+            query = dict(urllib.parse.parse_qsl(url.query))
+            assert query["per_page"] == "100"
+            start = (int(query["page"]) - 1) * 100
+            if url.path.endswith("/workflows/upstream-canary.yaml/runs"):
+                assert query["branch"] == "main"
+                key, field = "runs", "workflow_runs"
+                rows = [
+                    r for r in runs if r.get("status", "completed") == query["status"]
+                ]
+            elif url.path.endswith("/artifacts"):
+                key, field = int(url.path.split("/")[-2]), "artifacts"
+                rows = next(r["artifacts"] for r in runs if r["id"] == key)
+            else:
+                assert url.path.endswith(f"/runs/{run_id}/attempts/{run_attempt}/jobs")
+                key, field, rows = "jobs", "jobs", attempt_jobs
+            if key == error and transient_count != 0:
+                if transient_count is not None:
+                    transient_count -= 1
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Unavailable", {}, None
+                )
+            page = {"total_count": len(rows), field: rows[start : start + 100]}
+            return io.BytesIO(json.dumps(page).encode())
+
+        monkeypatch.setattr(post_merge.urllib.request, "urlopen", urlopen)
+        args = shlex.split(os.path.expandvars(script.replace("\\\n", "")))
+        assert args[:2] == ["python3", "scripts/ci/ppu_upstream_post_merge.py"]
+        assert post_merge.main(args[2:]) == 0
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
     return run
 
 
 def test_cursor_discovery_pagination_retries_and_late_reruns(
-    discovery_scripts, run_discovery_js, release
+    discovery_scripts, run_discovery, release
 ):
     prior_script, latest_script = discovery_scripts
     main_cursor = release.publish("main-cursor", None, "probe", release.main_green)
@@ -5754,32 +5775,20 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
     ]
 
     # [P1 r4702066251] Persistent 503 on artifact listing or run listing MUST fail closed:
-    p_art_503 = run_discovery_js(prior_script, base_runs, error=12)
-    assert p_art_503.returncode != 0
-    assert "503 while listing run artifacts" in p_art_503.stderr
+    for error in (12, "runs"):
+        with pytest.raises(RuntimeError, match="failed after 3 attempts: HTTP 503"):
+            run_discovery(prior_script, base_runs, error=error)
 
-    p_runs_503 = run_discovery_js(prior_script, base_runs, error="runs")
-    assert p_runs_503.returncode != 0
-    assert "503 while listing workflow runs" in p_runs_503.stderr
-
-    # Transient single/double 503 recovers cleanly via retry:
-    p_rec_art = run_discovery_js(
-        prior_script, base_runs, error=12, transient_count=2, recover=True
-    )
-    assert p_rec_art.returncode == 0, p_rec_art.stderr
-    assert (
-        json.loads(p_rec_art.stdout)["outputs"]["prior_cursor_artifact"]
-        == "upstream-post-merge-cursor-12-1"
-    )
+    recovered = run_discovery(prior_script, base_runs, error=12, transient_count=2)
+    assert recovered["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # 20 and 125 cursorless runs (spanning 2 pages of per_page=100) still recover run 12:
     for cursorless_n in (20, 125):
         padded = [
             {"id": 2000 - idx, "artifacts": []} for idx in range(cursorless_n)
         ] + base_runs
-        p_pad = run_discovery_js(prior_script, padded)
-        assert p_pad.returncode == 0, p_pad.stderr
-        out_pad = json.loads(p_pad.stdout)["outputs"]
+        p_pad = run_discovery(prior_script, padded)
+        out_pad = p_pad
         assert out_pad["prior_canary_run_id"] == "12"
         assert out_pad["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
         dec_pad = release.route(
@@ -5797,17 +5806,12 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
         }
         for idx in range(110)
     ] + [_cursor_artifact(12, 1, 12)]
-    p_art_pages = run_discovery_js(prior_script, [{"id": 12, "artifacts": noise_arts}])
-    assert p_art_pages.returncode == 0, p_art_pages.stderr
-    assert (
-        json.loads(p_art_pages.stdout)["outputs"]["prior_cursor_artifact"]
-        == "upstream-post-merge-cursor-12-1"
-    )
+    p_art_pages = run_discovery(prior_script, [{"id": 12, "artifacts": noise_arts}])
+    assert p_art_pages["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # Genuine first run (0 cursors across successful listings) outputs empty strings:
-    p_empty = run_discovery_js(prior_script, [{"id": 50, "artifacts": []}])
-    assert p_empty.returncode == 0
-    assert json.loads(p_empty.stdout)["outputs"] == {
+    p_empty = run_discovery(prior_script, [{"id": 50, "artifacts": []}])
+    assert p_empty == {
         "prior_canary_run_id": "",
         "prior_cursor_artifact": "",
     }
@@ -5829,9 +5833,8 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
             "artifacts": [_cursor_artifact(12, 2, 14), _cursor_artifact(12, 1, 12)],
         },
     ]
-    p_late = run_discovery_js(prior_script, runs_late)
-    assert p_late.returncode == 0, p_late.stderr
-    assert json.loads(p_late.stdout)["outputs"] == {
+    p_late = run_discovery(prior_script, runs_late)
+    assert p_late == {
         "prior_canary_run_id": "12",
         "prior_cursor_artifact": "upstream-post-merge-cursor-12-2",
     }
@@ -5848,7 +5851,7 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
     assert after_c["last_ppu_green_sha"] == release.a
 
     # Partial failed-job rerun on run 12 (`route` did not re-run; saw `11-1` while run 13 published `13-1`):
-    p_superseded = run_discovery_js(
+    p_superseded = run_discovery(
         latest_script,
         [
             {"id": 13, "artifacts": [_cursor_artifact(13, 1, 13)]},
@@ -5858,26 +5861,23 @@ def test_cursor_discovery_pagination_retries_and_late_reruns(
         run_id=12,
         extra_env={"ROUTE_PRIOR_CURSOR_ARTIFACT": "upstream-post-merge-cursor-11-1"},
     )
-    assert p_superseded.returncode == 0, p_superseded.stderr
-    assert json.loads(p_superseded.stdout)["outputs"] == {
+    assert p_superseded == {
         "has_newer_external_cursor": "true",
         "latest_canary_run_id": "13",
         "latest_cursor_artifact": "upstream-post-merge-cursor-13-1",
     }
     # A rerun whose route already loaded the latest cursor needs no replacement.
-    p_same_ext = run_discovery_js(
+    p_same_ext = run_discovery(
         latest_script,
         [
             {"id": 12, "artifacts": [_cursor_artifact(12, 1, 12)]},
             {"id": 11, "artifacts": [_cursor_artifact(11, 1, 11)]},
         ],
         run_id=12,
+        run_attempt=2,
         extra_env={"ROUTE_PRIOR_CURSOR_ARTIFACT": "upstream-post-merge-cursor-12-1"},
     )
-    assert p_same_ext.returncode == 0
-    assert (
-        json.loads(p_same_ext.stdout)["outputs"]["has_newer_external_cursor"] == "false"
-    )
+    assert p_same_ext["has_newer_external_cursor"] == "false"
 
 
 def test_untagged_branch_revocation_survives_history_limit(tmp_path, release):
@@ -6150,16 +6150,15 @@ def test_daily_pin_does_not_target_stale_route_or_context(canary_jobs):
 
 
 def test_cursor_discovery_run_attempt_isolation(
-    tmp_path, canary_jobs, discovery_scripts, run_discovery_js
+    canary_jobs, discovery_scripts, run_discovery
 ):
-    discover_js, latest_js = discovery_scripts
-    (tmp_path / "state").mkdir()
+    prior_script, latest_script = discovery_scripts
 
     def run_attempt(
         script, records, *, current, run_attempt, prior="", attempt_jobs=None
     ):
         scenario = {} if attempt_jobs is None else {"attempt_jobs": attempt_jobs}
-        proc = run_discovery_js(
+        return run_discovery(
             script,
             records,
             run_id=current,
@@ -6174,7 +6173,6 @@ def test_cursor_discovery_run_attempt_isolation(
                 "RUN_PPU": "true",
             },
         )
-        return json.loads(proc.stdout)
 
     # 1. Full rerun of active run 12 (`status="in_progress"`, `attempt=2`) restores `12-1`:
     in_prog_records = [
@@ -6195,11 +6193,8 @@ def test_cursor_discovery_run_attempt_isolation(
             "artifacts": [_cursor_artifact(11, 1, 11, "2026-11-26T00:11:00Z")],
         },
     ]
-    own_res = run_attempt(discover_js, in_prog_records, current=12, run_attempt=2)
-    assert own_res["ok"] is True
-    assert (
-        own_res["outputs"]["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
-    )
+    own_res = run_attempt(prior_script, in_prog_records, current=12, run_attempt=2)
+    assert own_res["prior_cursor_artifact"] == "upstream-post-merge-cursor-12-1"
 
     # 2. Publisher-only partial retry (`retested_lanes == 0`) after external `13-1` fails closed:
     partial_records = [
@@ -6213,22 +6208,21 @@ def test_cursor_discovery_run_attempt_isolation(
         },
         *in_prog_records,
     ]
-    pub_only_res = run_attempt(
-        latest_js,
-        partial_records,
-        current=12,
-        prior="upstream-post-merge-cursor-11-1",
-        run_attempt=2,
-        attempt_jobs=[
-            {
-                "name": "Publish allowlisted summary & dual-track triage",
-                "status": "in_progress",
-                "conclusion": None,
-            }
-        ],
-    )
-    assert pub_only_res["ok"] is False
-    assert "retested_lanes=0" in pub_only_res["message"]
+    with pytest.raises(RuntimeError, match="retested_lanes=0"):
+        run_attempt(
+            latest_script,
+            partial_records,
+            current=12,
+            prior="upstream-post-merge-cursor-11-1",
+            run_attempt=2,
+            attempt_jobs=[
+                {
+                    "name": "Publish allowlisted summary & dual-track triage",
+                    "status": "in_progress",
+                    "conclusion": None,
+                }
+            ],
+        )
 
     def completed_job(job_key: str, leaf: str = "") -> dict[str, str]:
         return {
@@ -6244,32 +6238,34 @@ def test_cursor_discovery_run_attempt_isolation(
         completed_job("rc-fast-sanity", " / Fast sanity glm-5.3"),
         completed_job("rc-model-sanity", " / Model sanity & micro-E2E glm-5.3"),
     ]
-    for attempt_jobs in (rc_gates[-1:], rc_gates[:2], rc_gates[:2] + rc_gates[3:]):
-        partial_res = run_attempt(
-            latest_js,
-            partial_records,
-            current=12,
-            prior="upstream-post-merge-cursor-11-1",
-            run_attempt=2,
-            attempt_jobs=attempt_jobs,
-        )
-        assert partial_res["ok"] is False
+    for attempt_jobs in (
+        rc_gates[-1:],
+        rc_gates[:2],
+        rc_gates[:2] + rc_gates[3:],
+        [completed_job("build", " / Resolve SDK build image"), *rc_gates[1:]],
+        [dict(rc_gates[0], run_attempt=1), *rc_gates[1:]],
+    ):
+        with pytest.raises(RuntimeError, match="partial retry"):
+            run_attempt(
+                latest_script,
+                partial_records,
+                current=12,
+                prior="upstream-post-merge-cursor-11-1",
+                run_attempt=2,
+                attempt_jobs=attempt_jobs,
+            )
 
     # In the same run and attempt all required gates allow adopting the external parent.
     retested_res = run_attempt(
-        latest_js,
+        latest_script,
         partial_records,
         current=12,
         prior="upstream-post-merge-cursor-11-1",
         run_attempt=2,
-        attempt_jobs=rc_gates,
+        attempt_jobs=[{}] * 100 + rc_gates,
     )
-    assert retested_res["ok"] is True
-    assert retested_res["outputs"]["has_newer_external_cursor"] == "true"
-    assert (
-        retested_res["outputs"]["latest_cursor_artifact"]
-        == "upstream-post-merge-cursor-13-1"
-    )
+    assert retested_res["has_newer_external_cursor"] == "true"
+    assert retested_res["latest_cursor_artifact"] == "upstream-post-merge-cursor-13-1"
 
     # Attempt 2 already adopted run 13. Retrying just the publisher must
     # retain that parent even if route's old output still points at run 11.
@@ -6282,18 +6278,17 @@ def test_cursor_discovery_run_attempt_isolation(
         ],
     }
     same_run_retry = run_attempt(
-        latest_js,
+        latest_script,
         [partial_records[0], self_at_three, in_prog_records[1]],
         current=12,
         prior="upstream-post-merge-cursor-11-1",
         run_attempt=3,
         attempt_jobs=[],
     )
-    assert same_run_retry["ok"] is True
-    assert same_run_retry["outputs"]["latest_cursor_artifact"] == (
+    assert same_run_retry["latest_cursor_artifact"] == (
         "upstream-post-merge-cursor-12-2"
     )
-    assert same_run_retry["outputs"]["has_newer_external_cursor"] == "true"
+    assert same_run_retry["has_newer_external_cursor"] == "true"
 
 
 @pytest.fixture(scope="module")

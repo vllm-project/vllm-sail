@@ -194,7 +194,10 @@ jobs:
             }
             const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
-            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
+            const sdkConfig = keys === 'build_image,runtime_image,schema' &&
+              typeof parsed.build_image === 'string' &&
+              /^download\.t-head\.cn\/docker_release\/pytorch@sha256:[0-9a-f]{64}$/.test(parsed.build_image);
+            if ((!sdkConfig && keys !== 'runtime_image,schema') || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
             let image = parsed.runtime_image;

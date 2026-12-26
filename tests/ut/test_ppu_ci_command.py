@@ -1568,6 +1568,11 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
         elif isinstance(node, ast.ImportFrom):
             if filename == "ppu_ci_command.py" and node.module == "scripts.ci":
                 assert [alias.name for alias in node.names] == ["ppu_ci_plan"]
+            elif (
+                filename == "ppu_ci_command.py"
+                and node.module == "scripts.ci.ppu_wheel_manifest"
+            ):
+                assert [alias.name for alias in node.names] == ["NATIVE_INPUTS"]
             else:
                 assert node.module.split(".")[0] in sys.stdlib_module_names
 
@@ -4168,8 +4173,13 @@ def test_skip_ppu_constants_synced_with_selector_neutral_companion_set():
     from scripts.ci import ppu_e2e_select
 
     mod = module()
-    assert mod.SKIP_PPU_FILES <= ppu_e2e_select.NEUTRAL_COMPANION_FILES
-    assert set(mod.SKIP_PPU_PREFIXES) <= set(ppu_e2e_select.NEUTRAL_COMPANION_PREFIXES)
+    neutral = ppu_e2e_select._is_neutral_companion
+    assert all(neutral(path) for path in mod.SKIP_PPU_FILES)
+    assert all(neutral(prefix + "x") for prefix in mod.SKIP_PPU_PREFIXES)
+    assert neutral("tests/ut/test_unlisted.py")
+    assert not mod.plan.skip_ppu(["tests/ut/test_unlisted.py"])
+    assert not neutral("vllm_sail/platform.py")
+    assert "scripts/ci/ppu_ci_pyyaml.sh" in mod.CI_REUSE_FILES
 
 
 @pytest.mark.parametrize("mode", ["validate", "report"])

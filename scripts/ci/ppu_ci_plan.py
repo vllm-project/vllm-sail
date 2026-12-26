@@ -3,7 +3,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from typing import NamedTuple
 
 MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 REUSE_LAUNCHERS = ".github/vllm-main-verified.commit .github/workflows/_ppu-upstream-reuse.yaml .github/workflows/ppu-build-and-test.yaml .github/workflows/ppu-pr-ci.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_ci_plan.py scripts/ci/ppu_ci_deps.sh scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_image_stack.py scripts/ci/ppu_k8s_pod_entrypoint.sh scripts/ci/ppu_reuse_pytest.py scripts/ci/ppu_reuse_runner.py scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_upstream_reuse.py scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_wheel_manifest.py".split()
@@ -102,8 +102,8 @@ def equivalent_lanes(paths):
     return tuple(lane for lane in LANES if not paths & LANE_INPUTS[lane])
 
 
-@dataclass(frozen=True)
-class Preview:
+# The standalone selector also imports this module on Python 3.6 hosts.
+class Preview(NamedTuple):
     run: dict
     lanes: tuple
     url: str

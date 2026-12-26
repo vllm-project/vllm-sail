@@ -101,6 +101,8 @@ def read_github_file(path):
 def fake_ci_checkout(path, scripts=None):
     ci_dir = path / "scripts/ci"
     ci_dir.mkdir(parents=True)
+    for helper in ("ppu_ci_pyyaml.sh", "ppu_ci_plan.py"):
+        shutil.copy2(ROOT / "scripts/ci" / helper, ci_dir)
     for name, text in (scripts or {}).items():
         (ci_dir / name).write_text(text, encoding="utf-8")
     return path
@@ -600,7 +602,9 @@ def test_every_pr_checkout_verifies_the_requested_sha_before_execution(name, job
     for job_id in job_ids:
         job = config["jobs"][job_id]
         checkout = next(
-            step for step in checkouts(job) if step.get("id") != "donor-checkout"
+            step
+            for step in checkouts(job)
+            if step.get("id") not in {"donor-checkout", "bootstrap-checkout"}
         )
         assert checkout["with"]["ref"] == EXPECTED_SHA
         index = job["steps"].index(checkout)
@@ -1523,7 +1527,9 @@ def test_labeled_preview_propagates_merge_sha_to_build_and_test_checkouts(
     for job_id in job_ids:
         job = workflow(leaf_name)["jobs"][job_id]
         checkout = next(
-            step for step in checkouts(job) if step.get("id") != "donor-checkout"
+            step
+            for step in checkouts(job)
+            if step.get("id") not in {"donor-checkout", "bootstrap-checkout"}
         )
         assert expression(checkout["with"]["ref"], context) == merge_sha
         verify = job["steps"][job["steps"].index(checkout) + 1]
@@ -3441,6 +3447,7 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
         i
         for i, step in enumerate(select_steps)
         if step.get("uses", "").startswith("actions/checkout@")
+        and step.get("id") != "bootstrap-checkout"
     )
     assert verify_idx < checkout_idx
     verify_script = select_steps[verify_idx]["with"]["script"]
@@ -4259,6 +4266,7 @@ def test_recipe_retention_and_publication(
             "RETENTION": retention,
             "MODEL_KEY": "glm-5.3",
             "TIER": tier,
+            "TRUSTED_CI_DIR": str(ROOT),
             "PPU_CI_SOURCE_DIR": str(ROOT),
             "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
             "PRIVATE_DIR": str(private_dir),
@@ -4422,6 +4430,7 @@ def test_failed_recipe_retains_logs_without_summary(
         ["bash", "-e", "-c", publish["run"]],
         env={
             **env,
+            "TRUSTED_CI_DIR": str(ROOT),
             "RETENTION_OUTCOME": "success",
             "RETENTION": "retained",
             "PRIVATE_DIR": str(private_dir),
@@ -4479,7 +4488,7 @@ def test_nightly_public_summary_drops_missing_and_unsafe_metrics(
             "RETENTION": "failed",
             "MODEL_KEY": "deepseek-v4-flash",
             "TIER": "model_sanity",
-            "PPU_CI_SOURCE_DIR": str(ROOT),
+            "TRUSTED_CI_DIR": str(ROOT),
             "PRIVATE_DIR": str(private_dir),
             "PUBLIC_DIR": str(tmp_path),
             "GITHUB_STEP_SUMMARY": str(job_summary),
@@ -5258,6 +5267,57 @@ def test_preview_falls_back_to_run_all_without_first_parent(build_jobs, tmp_path
     )
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert values == {"run_all": "true"}
+
+
+def test_selector_bootstrap_uses_workflow_revision():
+    helper = "scripts/ci/ppu_ci_pyyaml.sh"
+    for filename, job in (
+        ("_ppu-recipe-fast-sanity.yaml", "prepare"),
+        ("_ppu-recipe-model-sanity.yaml", "prepare"),
+        ("ppu-accuracy-nightly.yaml", "select"),
+    ):
+        steps = workflow(filename)["jobs"][job]["steps"]
+        checkout = find_step(steps, id="bootstrap-checkout")
+        assert checkout["with"]["ref"] == "${{ github.sha }}"
+        assert checkout["with"]["persist-credentials"] is False
+        assert checkout["with"]["sparse-checkout"] == helper
+        install = find_step(steps, name="Install Recipe selector dependency")
+        assert install["run"] == f"bash {checkout['with']['path']}/{helper}"
+        assert install.get("if") == checkout.get("if")
+        assert (
+            steps.index(checkout)
+            < steps.index(install)
+            < steps.index(find_step(steps, name="Check out vLLM SAIL"))
+        )
+    for filename in (
+        "ppu-build-and-test.yaml",
+        "ppu-pr-nightly.yaml",
+        "recipe-validate.yaml",
+    ):
+        assert helper in (WORKFLOWS / filename).read_text()
+
+
+def test_selector_bootstrap_prefers_venv_and_rechecks_isolated_import(tmp_path):
+    script = ROOT / "scripts/ci/ppu_ci_pyyaml.sh"
+    venv = tmp_path / "venv"
+    python = tmp_path / "python3"
+    python.write_text(
+        """#!/bin/bash
+set -eu
+[[ "$PWD" = / ]]
+case "$*" in
+    "-I -c import yaml") [[ "$0" == "$VENV/bin/python" && -f "$VENV/installed" ]] ;;
+    "-I -m venv $VENV") mkdir -p "$VENV/bin"; cp "$0" "$VENV/bin/python" ;;
+    "-I -m pip install --quiet --no-cache-dir PyYAML==6.0.3") touch "$VENV/installed" ;;
+    *) exit 2 ;;
+esac
+"""
+    )
+    python.chmod(0o755)
+    env = dict(os.environ, VENV=str(venv), PATH=f"{tmp_path}:{os.environ['PATH']}")
+    result = subprocess.check_output(["bash", script, venv], env=env, text=True)
+    assert result.strip() == str(venv / "bin/python")
+    assert (venv / "installed").exists()
 
 
 def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(

@@ -76,6 +76,19 @@ jobs:
               core.setFailed('PPU CI requires cache-mode: none');
             }
 
+      # The selected revision can predate the bootstrap helper.
+      - name: Check out selector bootstrap
+        id: bootstrap-checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu_ci_pyyaml.sh
+          sparse-checkout-cone-mode: false
+          path: .ppu-bootstrap
+          persist-credentials: false
+      - name: Install Recipe selector dependency
+        run: bash .ppu-bootstrap/scripts/ci/ppu_ci_pyyaml.sh
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
@@ -111,32 +124,6 @@ jobs:
             extra_args+=(--pr-default)
           fi
           set -euo pipefail
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            if python3 -m pip --version >/dev/null 2>&1; then
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          python3 -I -c 'import yaml'
           python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
@@ -332,7 +319,10 @@ jobs:
             }
             const parsed = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
             const keys = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? Object.keys(parsed).sort().join(',') : '';
-            if (keys !== 'runtime_image,schema' || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
+            const sdkConfig = keys === 'build_image,runtime_image,schema' &&
+              typeof parsed.build_image === 'string' &&
+              /^download\.t-head\.cn\/docker_release\/pytorch@sha256:[0-9a-f]{64}$/.test(parsed.build_image);
+            if ((!sdkConfig && keys !== 'runtime_image,schema') || parsed.schema !== 1 || typeof parsed.runtime_image !== 'string') {
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
             let image = parsed.runtime_image;

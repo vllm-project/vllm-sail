@@ -24,81 +24,6 @@ SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
     "zhenwu_810e": 16,
 }
-NEUTRAL_COMPANION_PREFIXES = (
-    "docs/",
-    ".github/ISSUE_TEMPLATE/",
-    "LICENSES/",
-    ".agents/",
-    "tests/ut/",
-    "tests/ut/fixtures/",
-)
-NEUTRAL_COMPANION_FILES = frozenset(
-    {
-        ".github/CODEOWNERS",
-        ".github/SECURITY.md",
-        ".github/pull_request_template.md",
-        ".github/release.yml",
-        ".github/workflows/publish-public-wiki.yaml",
-        ".github/workflows/recipe-validate.yaml",
-        ".github/workflows/ut.yaml",
-        ".gitignore",
-        ".pre-commit-config.yaml",
-        "AGENTS.md",
-        "CODEOWNERS",
-        "CONTRIBUTING.md",
-        "LICENSE",
-        "README.md",
-        "SECURITY.md",
-        "THIRD_PARTY_NOTICES.md",
-        "benchmarks/README.md",
-        "benchmarks/kernels/fusedmoe_tuning_tools/README.md",
-        "codecov.yml",
-        "scripts/ci/ppu_notify_nightly.py",
-        "scripts/ci/ppu_notify_summary.py",
-        "scripts/ci/public_docs.py",
-        "tests/e2e/models/_golden/.gitignore",
-        "tests/e2e/models/_golden/.gitkeep",
-        "tests/e2e/models/_golden/README.md",
-        "tests/e2e/models/_reports/.gitignore",
-        "tests/e2e/perf/baselines/.gitignore",
-        "tests/e2e/perf/baselines/.gitkeep",
-        "tests/e2e/perf/baselines/README.md",
-        "tests/ppu/AUTHORING.md",
-        "tests/ppu/README.md",
-        "tests/upstream_reuse/README.md",
-        "tests/ut/test_build_gate.py",
-        "tests/ut/test_build_ppu_pipeline.py",
-        "tests/ut/test_e2e_ppu_pipeline.py",
-        "tests/ut/test_envs.py",
-        "tests/ut/test_gsm8k_readiness.py",
-        "tests/ut/test_maintenance_tools.py",
-        "tests/ut/test_model_checkpoint_resolution.py",
-        "tests/ut/test_model_generation_sanity.py",
-        "tests/ut/test_model_golden_identity.py",
-        "tests/ut/test_model_sanity_runner.py",
-        "tests/ut/test_nightly_wheels_workflow.py",
-        "tests/ut/test_perf_baseline_cv.py",
-        "tests/ut/test_ppu_ci_command.py",
-        "tests/ut/test_ppu_ci_workflows.py",
-        "tests/ut/test_ppu_notify_summary.py",
-        "tests/ut/test_ppu_ops_pipeline.py",
-        "tests/ut/test_ppu_ops_runner.py",
-        "tests/ut/test_ppu_ops_select.py",
-        "tests/ut/test_ppu_pin_operator.py",
-        "tests/ut/test_ppu_pr_nightly.py",
-        "tests/ut/test_ppu_recipe_provenance.py",
-        "tests/ut/test_ppu_runtime_container.py",
-        "tests/ut/test_ppu_sanity.py",
-        "tests/ut/test_ppu_wheel_manifest.py",
-        "tests/ut/test_public_docs.py",
-        "tests/ut/test_pytest_collection.py",
-        "tests/ut/test_upgrade_sampling.py",
-        "tests/ut/test_upstream_post_merge.py",
-        "tests/ut/test_ppu_upstream_reuse.py",
-        "tools/render_env_docs.py",
-        "vllm_sail/patch/README.md",
-    }
-)
 _DP_EP_FILES = frozenset(
     {
         "vllm_sail/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py",
@@ -371,9 +296,14 @@ def _normalize_repo_path(raw: str) -> str:
 
 
 def _is_neutral_companion(path: str) -> bool:
-    return path in NEUTRAL_COMPANION_FILES or path.startswith(
-        NEUTRAL_COMPANION_PREFIXES
-    )
+    # Isolated (-I) selector invocations must load policy from the selector's
+    # own checkout, even when --repo-root points at the candidate.
+    if str(CI_DIR) not in sys.path:
+        sys.path.insert(0, str(CI_DIR))
+    from ppu_ci_plan import skip_ppu
+
+    # All unit tests are neutral companions, but only listed ones skip PPU.
+    return path.startswith("tests/ut/") or skip_ppu([path])
 
 
 def _is_model_scoped_test_asset(path: str) -> bool:

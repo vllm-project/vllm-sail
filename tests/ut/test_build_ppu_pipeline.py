@@ -346,13 +346,26 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
 
     from scripts.ci import ppu_ci_images
 
-    image = str(ppu_ci_images.load_ci_images()["runtime_image"])
+    images = ppu_ci_images.load_ci_images()
+    image = images["runtime_image"]
     for wf_path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+        assert images["build_image"] not in wf_path.read_text()
         assert image not in wf_path.read_text(), (
             f"{wf_path.name} must read runtime_image from scripts/ci/ppu_ci_images.json"
         )
     workflow = yaml.safe_load(WORKFLOW.read_text())
     build = workflow["jobs"]["build"]
+    sdk = workflow["jobs"]["sdk"]
+    assert build["needs"] == "sdk"
+    assert (
+        sdk["outputs"]["image"]
+        == "${{ inputs.build_image || steps.sdk.outputs.build_image }}"
+    )
+    checkout = next(s for s in sdk["steps"] if s.get("uses") == "actions/checkout@v4")
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert "ppu_ci_images.py --build-image" in sdk["steps"][-1]["run"]
+    assert build["container"]["image"] == "${{ needs.sdk.outputs.image }}"
     assert build["env"]["VLLM_SAIL_BUILD_IMAGE"] == build["container"]["image"]
     assert "secrets" not in workflow[True]["workflow_call"]
     wheel_callers = {
@@ -495,6 +508,13 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
     assert out_file.read_text() == f"runtime_image={checked_in_ref}\n"
     assert env_file.read_text() == f"PPU_CI_RUNTIME_IMAGE={checked_in_ref}\n"
 
+    sdk_out = tmp_path / "sdk"
+    assert ppu_ci_images.main(["--build-image", "--github-output", str(sdk_out)]) == 0
+    assert sdk_out.read_text() == f"build_image={checked_in['build_image']}\n"
+    assert checked_in["build_image"].startswith(
+        "download.t-head.cn/docker_release/pytorch@sha256:"
+    )
+
     valid_refs = [
         checked_in_ref,
         "registry.internal:5000/team/vllm-nightly:main_20261201",
@@ -508,6 +528,12 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
     long_repo = "download.t-head.cn/" + ("a" * 245)
     assert len(long_repo) > 255
     invalid_payloads = [
+        {
+            **checked_in,
+            "build_image": "download.t-head.cn/docker_release/pytorch:latest",
+        },
+        {**checked_in, "build_image": "other.example/registry/sdk@sha256:" + "a" * 64},
+        {**checked_in, "build_image": checked_in["build_image"] + "\nOUTPUT=bad"},
         {"schema": 2, "runtime_image": valid_refs[0]},
         {"schema": True, "runtime_image": valid_refs[0]},
         {"schema": 1, "runtime_image": valid_refs[0], "extra": "nope"},
@@ -575,7 +601,7 @@ def test_ppu_ci_images_cli_and_js_parity(tmp_path):
             encoding="utf-8",
         )
         for ref in valid_refs:
-            payload = json.dumps({"schema": 1, "runtime_image": ref}).encode("utf-8")
+            payload = json.dumps({**checked_in, "runtime_image": ref}).encode("utf-8")
             proc = subprocess.run(
                 [node, str(harness)],
                 env={

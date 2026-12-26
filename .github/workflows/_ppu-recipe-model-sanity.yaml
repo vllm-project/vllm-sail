@@ -98,6 +98,21 @@ jobs:
               core.setFailed('PPU CI requires cache-mode: none');
             }
 
+      # The selected revision can predate the bootstrap helper.
+      - name: Check out selector bootstrap
+        id: bootstrap-checkout
+        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci/ppu_ci_pyyaml.sh
+          sparse-checkout-cone-mode: false
+          path: .ppu-bootstrap
+          persist-credentials: false
+      - name: Install Recipe selector dependency
+        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
+        run: bash .ppu-bootstrap/scripts/ci/ppu_ci_pyyaml.sh
+
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
         with:
@@ -108,37 +123,6 @@ jobs:
         env:
           EXPECTED_SHA: ${{ inputs.pr_head_sha || github.sha }}
         run: test "$(git -c safe.directory="$PWD" rev-parse HEAD)" = "$EXPECTED_SHA"
-
-      - name: Install Recipe selector dependency
-        if: inputs.selected_matrix == '' && inputs.light_perf_matrix == ''
-        run: |
-          set -euo pipefail
-          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
-            if python3 -m pip --version >/dev/null 2>&1; then
-              elevate=()
-              if (( EUID != 0 )); then elevate=(/usr/bin/sudo -n -H); fi
-              (cd / && "${elevate[@]}" python3 -m pip install --quiet --no-cache-dir --break-system-packages PyYAML==6.0.3)
-            else
-              apt_prefix=()
-              if (( EUID != 0 )); then apt_prefix=(/usr/bin/sudo -n); fi
-              (
-                cd / &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get update -qq
-                ) &&
-                (
-                  "${apt_prefix[@]}" env DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml ||
-                  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    "${apt_prefix[@]}" env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                    DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends python3-yaml
-                )
-              )
-            fi
-          fi
-          python3 -I -c 'import yaml'
 
       - name: Select recipe model sanity models
         id: select
@@ -552,7 +536,6 @@ jobs:
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           RETENTION: ${{ steps.retain.outputs.retention }}
           TRUSTED_CI_DIR: ${{ steps.runtime.outputs.trusted }}
-          PPU_CI_SOURCE_DIR: ${{ steps.runtime.outputs.source }}
           MODEL_KEY: ${{ matrix.model.key }}
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
@@ -569,21 +552,8 @@ jobs:
             retained|not_configured|failed) retention="$RETENTION" ;;
             *) if [[ "$status" == not_run && "$RETENTION_OUTCOME" == skipped ]]; then retention=not_configured; else retention=failed; fi ;;
           esac
-          reason=not_applicable
-          if [[ "$RECIPE_OUTCOME" == failure ]]; then
-            raw_reason=$(python3 -I "${TRUSTED_CI_DIR:-$PPU_CI_SOURCE_DIR}/scripts/ci/ppu_recipe_diagnostics.py" 2>/dev/null || true)
-            case "$raw_reason" in
-              wheel_verification_failed|runtime_dependencies_failed|platform_check_failed|model_cache_check_failed|recipe_validation_failed|server_startup_failed|server_readiness_timeout|chat_probe_failed|stream_probe_failed|stream_http_error|stream_transport_error|stream_response_too_large|stream_timeout|invalid_stream_chunk|truncated_stream|missing_done|empty_stream_content|gsm8k_eval_failed|micro_e2e_failed|gsm8k_gate_failed|mla_metadata_shape_mismatch|runtime_setup_failed|unknown)
-                reason="$raw_reason"
-                ;;
-              *)
-                reason=unknown
-                ;;
-            esac
-          elif [[ "$RECIPE_OUTCOME" == success && "$RETENTION_OUTCOME" != success ]]; then
-            reason=private_retention_failed
-          fi
-          python3 -I - "$status" "$retention" "$reason" <<'PY'
+          python3 -I - "$status" "$retention" <<'PY'
+          import contextlib
           import json
           import os
           import re
@@ -591,33 +561,18 @@ jobs:
           import sys
           from pathlib import Path
 
-          ALLOWED_REASONS = {
-              "not_applicable",
-              "wheel_verification_failed",
-              "runtime_dependencies_failed",
-              "platform_check_failed",
-              "model_cache_check_failed",
-              "recipe_validation_failed",
-              "server_startup_failed",
-              "server_readiness_timeout",
-              "chat_probe_failed",
-              "stream_probe_failed",
-              "stream_http_error",
-              "stream_transport_error",
-              "stream_response_too_large",
-              "stream_timeout",
-              "invalid_stream_chunk",
-              "truncated_stream",
-              "missing_done",
-              "empty_stream_content",
-              "gsm8k_eval_failed",
-              "micro_e2e_failed",
-              "gsm8k_gate_failed",
-              "mla_metadata_shape_mismatch",
-              "private_retention_failed",
-              "runtime_setup_failed",
-              "unknown",
-          }
+          def model_failure_reason():
+              try:
+                  sys.path.insert(0, str(Path(os.environ["TRUSTED_CI_DIR"]) / "scripts/ci"))
+                  from ppu_recipe_diagnostics import MODEL_FAILURE_REASONS, failure_reason
+
+                  reason = failure_reason(Path(os.environ["PRIVATE_DIR"]), os.environ["TIER"])
+                  if reason in MODEL_FAILURE_REASONS:
+                      return reason
+              except Exception:
+                  # Never include raw diagnostics or private paths in the public report.
+                  pass
+              return "unknown"
 
           def mapping(value):
               return value if isinstance(value, dict) else {}
@@ -683,7 +638,12 @@ jobs:
           model = os.environ["MODEL_KEY"]
           if baseline not in ("baseline_established", "baseline_incomplete"):
               baseline = "not_available"
-          safe_reason = sys.argv[3] if sys.argv[3] in ALLOWED_REASONS else "unknown"
+          safe_reason = "not_applicable"
+          if os.environ["RECIPE_OUTCOME"] == "failure":
+              with contextlib.redirect_stdout(None), contextlib.redirect_stderr(None):
+                  safe_reason = model_failure_reason()
+          elif os.environ["RECIPE_OUTCOME"] == "success" and os.environ["RETENTION_OUTCOME"] != "success":
+              safe_reason = "private_retention_failed"
           public = {
               "model_key": model if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", model) else None,
               "status": sys.argv[1],

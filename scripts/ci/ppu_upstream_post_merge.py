@@ -8062,6 +8062,104 @@ def _is_better_cursor(cand: dict[str, Any], best: dict[str, Any] | None) -> bool
     return cand["attempt"] > best["attempt"]
 
 
+def _cursor_api(
+    repository: str, retry_base_s: float
+) -> Callable[[str], dict[str, Any]]:
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("GH_TOKEN is required for cursor discovery")
+
+    def _github_get(path: str) -> dict[str, Any]:
+        url = f"https://api.github.com/repos/{repository}/{path}"
+        last_err = "unknown error"
+        for attempt in range(1, 4):
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                last_err = f"HTTP {exc.code}: {exc.reason}"
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                ValueError,
+            ) as exc:
+                last_err = type(exc).__name__
+            if attempt < 3 and retry_base_s > 0:
+                time.sleep(retry_base_s * attempt)
+        raise RuntimeError(f"GitHub API {path} failed after 3 attempts: {last_err}")
+
+    return _github_get
+
+
+def _require_retested_gates(
+    fetch_api: Callable[[str], dict[str, Any]], run_id: int, attempt: int, parent: str
+) -> None:
+    """A retry can adopt a different run's newer verdict only after retesting."""
+    rc = os.environ["SELECTED_GEAR"] == "rc_qualify"
+    cpu = rc or os.environ["RUN_CPU"] == "true"
+    ppu = rc or os.environ["RUN_PPU"] == "true"
+    required = []
+    if cpu or ppu:
+        required.append("Build candidate wheels & reuse SAIL .so")
+    if cpu:
+        required.append("SDK container CPU fast check & static bisect")
+    if rc:
+        required.extend(
+            (
+                "RC PPU pin unit tests",
+                "RC PPU recipe fast sanity",
+                "RC PPU recipe model sanity",
+            )
+        )
+    elif ppu:
+        required.append("PPU 1-card sliding-window smoke & bisect")
+
+    missing = required.copy()
+    page = 1
+    while missing:
+        data = fetch_api(
+            f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}"
+        )
+        jobs = data["jobs"]
+        for job in jobs:
+            if (
+                not isinstance(job, dict)
+                or job.get("status") != "completed"
+                or job.get("conclusion") not in ("success", "failure")
+                or (
+                    job.get("run_attempt") is not None
+                    and int(job["run_attempt"]) != attempt
+                )
+            ):
+                continue
+            gate, _, leaf = str(job.get("name")).partition(" / ")
+            # Resolving the SDK alone does not count as a wheel build.
+            if gate in missing and leaf != "Resolve SDK build image":
+                missing.remove(gate)
+        if len(jobs) < 100 or page * 100 >= data.get("total_count", math.inf):
+            break
+        page += 1
+    if missing:
+        reason = (
+            "publisher-only retry (retested_lanes=0)"
+            if missing == required
+            else f"partial retry (missing {', '.join(missing)})"
+        )
+        raise RuntimeError(
+            f"Refusing {reason} in attempt {attempt} after newer cursor {parent}; "
+            "dispatch a fresh workflow run for the target SHA."
+        )
+
+
 def discover_latest_cursor_artifact(
     *,
     repository: str,
@@ -8074,43 +8172,7 @@ def discover_latest_cursor_artifact(
     api_get: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Find the globally newest non-expired cursor artifact within retention bounds."""
-    if api_get is None:
-        token = os.environ.get("GH_TOKEN", "").strip()
-        if not token:
-            raise RuntimeError("GH_TOKEN is required for cursor discovery")
-
-        def _github_get(path: str) -> dict[str, Any]:
-            url = f"https://api.github.com/repos/{repository}/{path}"
-            last_err = "unknown error"
-            for attempt in range(1, 4):
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "Accept": "application/vnd.github+json",
-                        "Authorization": f"Bearer {token}",
-                        "X-GitHub-Api-Version": "2022-11-28",
-                    },
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        return json.loads(resp.read().decode("utf-8"))
-                except urllib.error.HTTPError as exc:
-                    last_err = f"HTTP {exc.code}: {exc.reason}"
-                except (
-                    urllib.error.URLError,
-                    TimeoutError,
-                    OSError,
-                    ValueError,
-                ) as exc:
-                    last_err = type(exc).__name__
-                if attempt < 3 and retry_base_s > 0:
-                    time.sleep(retry_base_s * attempt)
-            raise RuntimeError(f"GitHub API {path} failed after 3 attempts: {last_err}")
-
-        fetch_api = _github_get
-    else:
-        fetch_api = api_get
-
+    fetch_api = api_get or _cursor_api(repository, retry_base_s)
     ref_now_ms = time.time() * 1000.0 if now_ms is None else float(now_ms)
     best: dict[str, Any] | None = None
 
@@ -10386,6 +10448,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_disc.add_argument("--current-run-attempt", type=int, default=1)
     p_disc.add_argument("--workflow-file", default="upstream-canary.yaml")
     p_disc.add_argument("--branch", default="main")
+    p_disc.add_argument("--github-output", type=Path)
+    p_disc.add_argument(
+        "--route-prior", help="Revalidate before publishing, even if empty"
+    )
 
     p_cpu_probe = sub.add_parser("cpu-bisect-probe")
     p_cpu_probe.add_argument("--vllm-repo", type=Path, required=True)
@@ -10434,14 +10500,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "discover-cursor":
+        retry_base_s = float(os.environ.get("CURSOR_DISCOVERY_RETRY_MS") or 200) / 1000
+        fetch_api = _cursor_api(args.repository, retry_base_s)
         found = discover_latest_cursor_artifact(
+            api_get=fetch_api,
             repository=args.repository,
             current_run_id=args.current_run_id,
             current_run_attempt=args.current_run_attempt,
             workflow_file=args.workflow_file,
             branch=args.branch,
         )
-        print(json.dumps(found, sort_keys=True))
+        if args.github_output is None:
+            print(json.dumps(found, sort_keys=True))
+            return 0
+
+        if args.route_prior is None:
+            outputs = {
+                "prior_canary_run_id": found.get("run_id", ""),
+                "prior_cursor_artifact": found.get("name", ""),
+            }
+        else:
+            newer = bool(found and found["name"] != args.route_prior)
+            # A committed earlier attempt may already include an external verdict.
+            if (
+                newer
+                and args.current_run_attempt > 1
+                and found["run_id"] != args.current_run_id
+            ):
+                _require_retested_gates(
+                    fetch_api,
+                    args.current_run_id,
+                    args.current_run_attempt,
+                    found["name"],
+                )
+            outputs = {
+                "has_newer_external_cursor": newer,
+                "latest_canary_run_id": found["run_id"] if newer else "",
+                "latest_cursor_artifact": found["name"] if newer else "",
+            }
+        _write_github_outputs(args.github_output, outputs)
         return 0
 
     if args.command == "cpu-bisect-probe":

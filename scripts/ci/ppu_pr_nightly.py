@@ -37,18 +37,15 @@ TITLE = re.compile(
 )
 CASE_STATUSES = {"pass", "fail", "cancelled", "not_run"}
 REASONS = {
-    *ppu_recipe_diagnostics.PHASES.values(),
+    *ppu_recipe_diagnostics.MODEL_FAILURE_REASONS,
+    ppu_recipe_diagnostics.PHASES["light_perf_measurement"],
     "artifact_collection_failed",
     "completeness_failed",
     "eval_incomplete",
     "golden_config_mismatch",
     "golden_identity_mismatch",
-    "gsm8k_gate_failed",
-    "mla_metadata_shape_mismatch",
     "private_retention_failed",
-    "runtime_setup_failed",
     "server_not_ready",
-    "unknown",
 }
 
 
