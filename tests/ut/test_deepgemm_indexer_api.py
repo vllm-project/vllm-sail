@@ -175,3 +175,40 @@ def test_varlen_device_rows_preserve_explicit_request_ids_and_padding():
     assert torch.equal(lens, contexts)
     assert torch.equal(expanded_tables, tables)
     assert torch.equal(ids, request_ids)
+
+
+@pytest.mark.parametrize("rows", [64, 128])
+def test_flat_verify_rows_require_device_owners(rows):
+    platform = NS(is_ppu=lambda: True, is_device_capability=lambda cap: cap == 89)
+    allowed = function(
+        INDEXER,
+        "_can_prepare_flat_indexer_rows",
+        {"current_platform": platform, "torch": NS(int32="i32")},
+    )
+
+    def tensor(*shape):
+        return NS(
+            shape=shape,
+            ndim=len(shape),
+            is_contiguous=lambda: True,
+            dtype="i32",
+            is_cuda=True,
+            device=0,
+        )
+
+    seq, table = tensor(rows, 1), tensor(rows, 1024)
+    lens, ids = tensor(rows), tensor(rows)
+    assert allowed(seq, table, lens, ids)
+    assert not allowed(seq, table, lens, None)
+    assert not allowed(seq, table, lens, tensor(rows - 1))
+    assert not allowed(seq, tensor(rows, 0), lens, ids)
+    for value in (seq, table, lens, ids):
+        for field, bad in (("dtype", "i64"), ("device", 1), ("is_cuda", False)):
+            good = getattr(value, field)
+            setattr(value, field, bad)
+            assert not allowed(seq, table, lens, ids)
+            setattr(value, field, good)
+    ids.is_contiguous = lambda: False
+    assert not allowed(seq, table, lens, ids)
+    platform.is_ppu = lambda: False
+    assert not allowed(seq, table, lens, tensor(rows))
