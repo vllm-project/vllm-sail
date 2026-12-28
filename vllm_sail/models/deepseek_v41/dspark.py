@@ -27,6 +27,28 @@ class DSparkDeepseekV41ForCausalLM(UpstreamDSparkV41, SupportsQuant):
     # The loader preserves V4.1 expert counts and TP slicing, adapting only scale names.
     hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper("fp4", "weight_scale")
 
+    def sample_markov_chain(
+        self,
+        speculator,
+        base_logits,
+        prev,
+        idx_map,
+        sample_pos,
+        out_tokens,
+        *,
+        prev_indices=None,
+    ):
+        """Allow the native speculator to fall back before any token is written."""
+        from vllm_sail import envs
+
+        if not envs.VLLM_SAIL_DSV41_GREEDY_MARKOV:
+            return None
+        from .greedy_markov import greedy_chain
+
+        return greedy_chain(
+            self, speculator, base_logits, prev, out_tokens, prev_indices
+        )
+
     @staticmethod
     def _resolve_scale_name(name, params_dict):
         """Resolve scale suffixes against target parameters for INT8 and mixed precision."""

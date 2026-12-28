@@ -155,3 +155,48 @@ def test_qkv_layout(rows, pitch, expected):
     )
     assert compatible(cache, rows) is expected
     assert not compatible(cache, rows + 1)
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3, 5, 8])
+def test_greedy_chain_uses_the_actual_draft_axis(steps):
+    import numpy as np
+
+    from tests.support.source import function
+
+    w = np.arange(13 * 7).reshape(13, 7)
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            markov_head=SimpleNamespace(markov_w1=SimpleNamespace(weight=w))
+        ),
+        markov_embed=lambda prev: w[prev],
+        markov_bias=lambda embedding: np.zeros((len(embedding), len(w))),
+    )
+
+    def column(x, b, y):
+        y[:] = (x + b).argmax(axis=1)
+        return y
+
+    def pair(x, b, y, weight):
+        return y, weight[column(x, b, y)]
+
+    fn = function(
+        "vllm_sail/models/deepseek_v41/greedy_markov.py",
+        "greedy_chain",
+        {
+            "torch": SimpleNamespace(stack=lambda xs, dim: np.stack(xs, axis=dim)),
+            "_eligible": lambda *unused: True,
+            "_column": column,
+            "_next_pair": pair,
+        },
+    )
+    logits = np.random.default_rng(17).normal(size=(7, steps, 13))
+    prev = np.arange(9)
+    idx = np.arange(8, 1, -1)
+    dest = np.full((7, steps + 2), -1)
+    embed = fn(model, None, logits, prev, dest[:, :steps], idx)
+    expected = logits.argmax(axis=-1)
+    np.testing.assert_array_equal(dest[:, :steps], expected)
+    assert (dest[:, steps:] == -1).all()
+    np.testing.assert_array_equal(
+        embed, w[np.column_stack((prev[idx], expected[:, :-1]))]
+    )
