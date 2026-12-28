@@ -2,14 +2,19 @@
 # Source before importing DeepGEMM or capturing graphs. Use a fresh process for each profile.
 _dsv41_profile() {
     case "${1:-}" in
-        decode|prefill) ;;
+        decode|prefill|prefill_ep8) ;;
         *) [[ "${1:-}" =~ ^d[1-9][0-9]*$ ]] || {
-            echo 'Expected d<batch-size>, decode or prefill' >&2
+            echo 'Expected d<batch-size>, decode, prefill or prefill_ep8' >&2
             return 2
         } ;;
     esac
     local enabled=1 pf=0
-    if [[ "$1" == prefill ]]; then enabled=0; pf=1; fi
+    if [[ "$1" == prefill* ]]; then enabled=0; pf=1; fi
+    if [[ "$1" == prefill_ep8 ]]; then
+        export VLLM_SAIL_SIMULATE_UNIFORM_EXPERTS=0
+        export VLLM_SAIL_SIMULATE_ROUND_ROBIN_EXPERTS=0
+        export VLLM_MOE_ROUTING_SIMULATION_STRATEGY=
+    fi
     local key
     for key in MASK_I32 VERIFY_POS WV_O HS64 MHC_FP8 Q_NORM_FP8 GROUP_QKV GREEDY_MARKOV; do
         export "VLLM_SAIL_DSV41_${key}=$enabled"
