@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DSV41_MASK_I32: bool = False
     VLLM_SAIL_DSV41_VERIFY_POS: bool = False
     VLLM_SAIL_DSV41_MHC_FP8: bool = False
+    VLLM_SAIL_DSV41_Q_NORM_FP8: bool = False
     VLLM_SAIL_DSV41_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
@@ -133,6 +134,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DSV41_MASK_I32: bool = False
     VLLM_PPU_DSV41_VERIFY_POS: bool = False
     VLLM_PPU_DSV41_MHC_FP8: bool = False
+    VLLM_PPU_DSV41_Q_NORM_FP8: bool = False
     VLLM_PPU_DSV41_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
@@ -547,6 +549,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Consume token FP8 outputs from the 1224 mHC ABI on verified target layers.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_Q_NORM_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Fuse Q-A normalization and FP8 quantization on eligible verification rows.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_WV_O",
