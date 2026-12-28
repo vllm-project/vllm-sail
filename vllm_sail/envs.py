@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DSV41_SGL_MHC_FP8: bool = False
     VLLM_SAIL_DSV41_Q_NORM_FP8: bool = False
     VLLM_SAIL_DSV41_GROUP_QKV: bool = False
+    VLLM_SAIL_DSV41_GREEDY_MARKOV: bool = False
     VLLM_SAIL_DSV41_SGL_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
@@ -137,6 +138,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DSV41_SGL_MHC_FP8: bool = False
     VLLM_PPU_DSV41_Q_NORM_FP8: bool = False
     VLLM_PPU_DSV41_GROUP_QKV: bool = False
+    VLLM_PPU_DSV41_GREEDY_MARKOV: bool = False
     VLLM_PPU_DSV41_SGL_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
@@ -533,6 +535,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Reuse a padding mask within the same verified DSpark graph and tensor view.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_GREEDY_MARKOV",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Fuse greedy DSpark bias reduction with the next token lookup for the 1017 head.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_MASK_I32",
