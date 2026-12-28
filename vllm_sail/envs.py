@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DSV41_Q_NORM_FP8: bool = False
     VLLM_SAIL_DSV41_GROUP_QKV: bool = False
     VLLM_SAIL_DSV41_PREFILL_PAIR: bool = False
+    VLLM_SAIL_DSV41_PREFILL_BLOCK: bool = False
     VLLM_SAIL_DSV41_GREEDY_MARKOV: bool = False
     VLLM_SAIL_DSV41_SGL_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
@@ -140,6 +141,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DSV41_Q_NORM_FP8: bool = False
     VLLM_PPU_DSV41_GROUP_QKV: bool = False
     VLLM_PPU_DSV41_PREFILL_PAIR: bool = False
+    VLLM_PPU_DSV41_PREFILL_BLOCK: bool = False
     VLLM_PPU_DSV41_GREEDY_MARKOV: bool = False
     VLLM_PPU_DSV41_SGL_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
@@ -579,6 +581,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Use paired MXFP4 Index Q on supported full and bounded replay windows.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_PREFILL_BLOCK",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Enable two-row Index Q when the prefill contains at least two requests.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_SGL_WV_O",

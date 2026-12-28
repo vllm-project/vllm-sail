@@ -244,6 +244,26 @@ class PrefillPairIndexer(FlashIndexer):
             self.n_head**-0.5,
         )
         if _supported(positions, q, cs, indexer_weights, self.indexer_weights_dtype):
+            from vllm_sail import envs
+
+            width = self._sail_pair_spec[1]
+            if envs.VLLM_SAIL_DSV41_PREFILL_BLOCK and q.shape[0] >= 2 * width:
+                from . import prefill_index_block as block
+
+                lane = "full" if width == 4224 else "replay"
+                if block.eligible(
+                    torch,
+                    positions,
+                    q,
+                    cs,
+                    indexer_weights,
+                    self.indexer_weights_dtype,
+                    lane,
+                ):
+                    (packed, scales), weights = block.run(
+                        torch, *args, self.indexer_weights_dtype, lane
+                    )
+                    return packed, scales, weights
             (packed, scales), weights = run(torch, *args, self.indexer_weights_dtype)
         else:
             # Reuse the completed projection even if the physical layout requires fallback.

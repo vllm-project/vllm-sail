@@ -42,6 +42,7 @@ BOOL_DEFAULTS = {
     "DSV41_Q_NORM_FP8": False,
     "DSV41_GROUP_QKV": False,
     "DSV41_PREFILL_PAIR": False,
+    "DSV41_PREFILL_BLOCK": False,
     "DSV41_GREEDY_MARKOV": False,
     "DSV41_SGL_WV_O": False,
     "STRICT_COMPAT": False,
