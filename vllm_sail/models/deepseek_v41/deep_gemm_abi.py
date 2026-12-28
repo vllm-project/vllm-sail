@@ -153,3 +153,31 @@ def mhc_fp4_output():
 
 def legacy_mhc_scales():
     return envs.VLLM_SAIL_DSV41_MHC_FP8 and _mhc_policy() == "legacy"
+
+
+@cache
+def grouped_qkv():
+    source = _header("ppu_v41f_qkv_lora.cuh")
+    if not all(
+        token in source
+        for token in ("page_stride", "args.eps", "q_a_scale", "kV41SlotBytes")
+    ):
+        return None
+    if _rounding(source) not in ("legacy", "exact"):
+        return None
+    return _op(
+        "v41f_qkv_lora",
+        (
+            "x",
+            "qkv_weight",
+            "q_b_weight",
+            "q_norm_weight",
+            "kv_norm_weight",
+            "positions",
+            "cos_sin",
+            "slots",
+            "q",
+            "cache",
+            "eps",
+        ),
+    )
