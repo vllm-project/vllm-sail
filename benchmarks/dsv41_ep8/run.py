@@ -43,9 +43,11 @@ def main():
     dest.mkdir(parents=True, exist_ok=True)
     import torch
     import torch.utils.deterministic
+    from index_q import eligible, vector
     from layout import load_layout
     from placement import install
     from stable_topk import canonical
+    from vllm.models.deepseek_v41 import attention
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_sail.attention.ops import mla_sparse
@@ -54,6 +56,7 @@ def main():
     bench = importlib.import_module("vllm.benchmarks.forward.main")
     original_load = GPUModelRunner.load_model
     original_case = bench.run_case
+    original_index = attention.fused_indexer_q_rope_quant
     native = deep_select.deep_select_topk
     assert native is mla_sparse.deep_select_topk
     prefixes, plans = load_layout(
@@ -83,6 +86,20 @@ def main():
         return canonical(
             logits, topk, end, output_idx, indices_dtype, block=block, warps=warps
         )
+
+    def index(*pos, **kw):
+        if (
+            len(pos) == 6
+            and kw.keys() == {"use_fp4", "weights_out_dtype"}
+            and kw["use_fp4"]
+        ):
+            p, q, c, w, sm, hs = pos
+            dtype = kw["weights_out_dtype"]
+            if eligible(p, q, c, w, dtype):
+                if torch.cuda.is_current_stream_capturing():
+                    stats["h2w1"] = stats.get("h2w1", 0) + 1
+                return vector(p, q, c, w, sm, hs, dtype, 2, 1)
+        return original_index(*pos, **kw)
 
     def trial(runner, case, args, sampling_params):
         assert (
@@ -115,6 +132,7 @@ def main():
         for module, name, fn in (
             (GPUModelRunner, "load_model", load),
             (bench, "run_case", trial),
+            (attention, "fused_indexer_q_rope_quant", index),
             (mla_sparse, "deep_select_topk", choose),
             (deep_select, "deep_select_topk", choose),
         ):
