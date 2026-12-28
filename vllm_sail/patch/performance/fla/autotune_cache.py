@@ -7,7 +7,8 @@ modules. This enables Triton's disk cache of tuning results, in addition to
 its normal process-local cache.
 
 The plugin rebuilds each Autotuner through the live ``triton.autotune`` API
-with the same configuration plus ``cache_results=True`` and retains any
+with disk caching when available. On V900 the KKT tuner also excludes one
+launch that the PPU compiler cannot lower. The plugin retains any
 surrounding Heuristics wrappers. Same-module launcher wrappers resolve the
 kernel name through module globals at call time, so the
 rebind takes effect everywhere.
@@ -114,8 +115,26 @@ def _autotuner_chain(kernel):
     return wrappers, kernel
 
 
-def _with_cache_results(tuner):
-    """Rebuild ``tuner`` with identical settings plus cache_results=True.
+def _supported_configs(kernel_name, configs):
+    if kernel_name != "chunk_scaled_dot_kkt_fwd_kernel":
+        return configs
+
+    from vllm_sail.utils.deep_gemm import is_ppu_17
+
+    if not is_ppu_17():
+        return configs
+    # The BF16 self-dot in KKT fails in llvm-irformatter for this launch.
+    # Keep the original config objects, order and all other tuning choices.
+    allowed = [
+        c
+        for c in configs
+        if (c.kwargs.get("BK"), c.num_warps, c.num_stages) != (32, 8, 2)
+    ]
+    return allowed if len(allowed) != len(configs) else configs
+
+
+def _with_cache_results(tuner, kernel_name):
+    """Rebuild the tuner with supported configurations and optional caching.
 
     PPU triton builds expose a different ``autotune`` signature than
     upstream Triton (required positionals, no ``cache_results``), so the
@@ -160,9 +179,12 @@ def _with_cache_results(tuner):
         return has_varkw or name in params
 
     kwargs = {name: value for name, value in preserved.items() if accepted(name)}
+    configs = _supported_configs(kernel_name, tuner.configs)
+    if configs is not tuner.configs:
+        kwargs["configs"] = configs
     if accepted("cache_results"):
         kwargs["cache_results"] = True
-    else:
+    elif configs is tuner.configs:
         logger.warning(
             "vllm-sail: this triton autotune() has no cache_results parameter; "
             "skipping the FLA autotune cache patch."
@@ -216,7 +238,7 @@ def _install() -> None:
                 continue
             wrappers, tuner = chain
             try:
-                rebuilt = _with_cache_results(tuner)
+                rebuilt = _with_cache_results(tuner, kernel_name)
             except TypeError as exc:
                 logger.warning(
                     "vllm-sail: cannot rebuild %s.%s with this triton's "
@@ -242,13 +264,12 @@ def _install() -> None:
                     "Fork adds cache_results=True to this kernel's "
                     "@triton.autotune so benchmark results are cached across "
                     "calls. The decorator cannot be mutated after the fact, so "
-                    "the autotuner is rebuilt with the same configuration plus "
-                    "cache_results=True. UNCONDITIONAL in the fork (all "
-                    "platforms), reproduced as-in-fork."
+                    "the autotuner is rebuilt. On V900, KKT also excludes a "
+                    "launch that fails to compile during GDN prefill."
                 ),
                 remove_when=(
                     "upstream enables cache_results on the FLA autotune sites, "
-                    "or the fork drops the cache_results additions."
+                    "and the V900 compiler handles every KKT configuration."
                 ),
             )(rebuilt)
 

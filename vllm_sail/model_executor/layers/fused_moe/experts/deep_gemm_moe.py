@@ -219,6 +219,33 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         return is_deep_gemm_supported()
 
     @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if not supported:
+            return supported, reason
+        # Both BF16 grouped GEMMs require K aligned to 64 on V900.
+        # The down projection consumes the local shard after activation.
+        if (
+            weight_key is None
+            and activation_key is None
+            and moe_config.in_dtype == torch.bfloat16
+            and is_ppu_17()
+            and (
+                moe_config.hidden_dim % 64
+                or moe_config.intermediate_size_per_partition % 64
+            )
+        ):
+            return (
+                False,
+                "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
+            )
+        return True, None
+
+    @staticmethod
     def _supports_no_act_and_mul() -> bool:
         return False
 
@@ -1177,6 +1204,179 @@ class PPUDeepGemmExpertsMXFP4(mk.FusedMoEExpertsModular):
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             inv_perm=inv_perm,
+            expert_map=expert_map,
+            output=output,
+        )
+
+
+class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
+    """Standard SiTU experts with group-32 activation and weight scales."""
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return is_ppu_17() and dg_has_renamed_entries() and is_deep_gemm_supported()
+
+    @staticmethod
+    def _supports_activation(activation):
+        return activation == MoEActivation.SITU
+
+    @staticmethod
+    def _supports_quant_scheme(weight_key, activation_key):
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp8Dynamic,
+        )
+
+        return (weight_key, activation_key) == (kMxfp4Static, kMxfp8Dynamic)
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # The legacy permute assumes one scale per token or packed FP4.
+        # Scatter BF16 first, then quantize each aligned row in groups of 32.
+        return True
+
+    @staticmethod
+    def _row_alignment() -> int:
+        # The mixed MX kernel can select a 256-row tile even when the
+        # generic alignment query returns 128. A tile reads one expert ID.
+        # Never let the next expert share the second half of that tile.
+        from math import lcm
+
+        return lcm(256, get_mk_alignment_for_contiguous_layout(is_mxfp4=True)[0])
+
+    @staticmethod
+    def _gemm(x, weight, scale, output, expert_ids):
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            _mxfp8_e4m3_quantize_triton,
+        )
+
+        # The generic fallback materializes full FP32 routed activations.
+        # Fuse the per-group reduction and cast into a single kernel.
+        a = _mxfp8_e4m3_quantize_triton(x)
+        m_grouped_fp4_gemm_nt_nopad(
+            a,
+            (weight, scale),
+            None,
+            output,
+            expert_ids,
+            recipe_a=(1, 32),
+            recipe_b=(1, 32),
+        )
+
+    # Bound routed activations during long prefills. Padding for all local
+    # experts is still required independently in every chunk.
+    _CHUNK_SIZE = 2048
+
+    def workspace_shapes(
+        self,
+        M,
+        N,
+        K,
+        topk,
+        global_num_experts,
+        local_num_experts,
+        expert_tokens_meta,
+        activation,
+    ):
+        rows = compute_aligned_M(
+            min(M, self._CHUNK_SIZE),
+            topk,
+            local_num_experts,
+            self._row_alignment(),
+            None,
+        )
+        width = max(self.adjust_N_for_activation(N, activation), K)
+        # The modular kernel can alias output with the start of workspace13.
+        # Reserve all output rows before scratch so later chunks cannot
+        # overwrite results of earlier chunks.
+        return ((M + rows, width), (rows, N), (M, K))
+
+    def apply(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        workspace13,
+        workspace2,
+        expert_tokens_meta,
+        apply_router_weight_on_input,
+    ):
+        assert self.quant_config.quant_dtype == "mxfp8" and a1q_scale is None
+        tokens = hidden_states.size(0)
+        scratch = workspace13[tokens:]
+        for start in range(0, tokens, self._CHUNK_SIZE):
+            sl = slice(start, start + self._CHUNK_SIZE)
+            self._apply_chunk(
+                output[sl],
+                hidden_states[sl],
+                w1,
+                w2,
+                topk_weights[sl],
+                topk_ids[sl],
+                activation,
+                expert_map,
+                scratch,
+                workspace2,
+            )
+
+    def _apply_chunk(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        expert_map,
+        workspace13,
+        workspace2,
+    ):
+        # Full-batch expert counts are invalid after slicing the token axis.
+        e, n, k_packed = w1.shape
+        k = hidden_states.shape[-1]
+        assert k == k_packed * 2 == w2.shape[1]
+        rows = compute_aligned_M(
+            topk_ids.size(0),
+            topk_ids.size(1),
+            e,
+            self._row_alignment(),
+            None,
+        )
+        x, _, ids, inv, _ = deepgemm_moe_permute(
+            aq=hidden_states,
+            aq_scale=None,
+            topk_ids=topk_ids,
+            local_num_experts=e,
+            expert_map=expert_map,
+            expert_tokens_meta=None,
+            aq_out=_resize_cache(workspace13, (rows, k)),
+            is_block_wise_quant=False,
+            is_channel_wise_quant=False,
+            row_alignment=self._row_alignment(),
+        )
+        gate_up = _resize_cache(workspace2, (rows, n))
+        self._gemm(x, w1, self.w1_scale, gate_up, ids)
+        act = _resize_cache(
+            workspace13, (rows, self.adjust_N_for_activation(n, activation))
+        )
+        self.activation(activation, act, gate_up)
+        # _gemm quantizes act into separate MXFP8 storage before writing the
+        # result. Reuse its BF16 scratch, beyond the reserved output rows.
+        down = _resize_cache(workspace13, (rows, k))
+        self._gemm(act, w2, self.w2_scale, down, ids)
+        deepgemm_unpermute_and_reduce(
+            a=down,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            inv_perm=inv,
             expert_map=expert_map,
             output=output,
         )

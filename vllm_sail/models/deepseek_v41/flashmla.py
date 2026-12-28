@@ -2,6 +2,7 @@
 """Preserve V4.1 cache sharing, projection precision and initialized PPU padding."""
 
 from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -35,6 +36,16 @@ def _query_only_swa(swa):
     return query_swa
 
 
+def _kernel_page_spec(spec, backend):
+    if spec is None or spec.block_size != 128 or not current_platform.is_ppu():
+        return spec
+    # Follow the backend's page contract before grouping. The worker cannot split
+    # interleaved 128-token pages into the two 64-token kernel views.
+    if backend.get_supported_kernel_block_sizes(spec) == [64]:
+        return replace(spec, block_size=64, page_size_padded=None)
+    return spec
+
+
 class PPUDeepseekV41FlashMLABackend(DeepseekV4FlashMLABackend):
     @classmethod
     def supports_compute_capability(cls, capability):
@@ -47,6 +58,11 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     """Upstream V4.1 attention with PPU heads, projection and output padding."""
 
     backend_cls = PPUDeepseekV41FlashMLABackend
+
+    def get_compressed_kv_cache_spec(self, vllm_config):
+        return _kernel_page_spec(
+            super().get_compressed_kv_cache_spec(vllm_config), self.backend_cls
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -72,8 +88,20 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         if current_platform.is_ppu():
+            # The V900 sparse decoder rejects eight local heads. Use
+            # upstream padding so Q, the attention sink and output agree.
+            if current_platform.is_device_capability_family(90):
+                return super().get_padded_num_q_heads(num_heads)
             return PPUV4FlashMLAAttention.get_padded_num_q_heads(num_heads)
         return super().get_padded_num_q_heads(num_heads)
+
+    def _get_prefill_num_heads(self) -> int:
+        # Prefill writes into the shared output buffer. Calling contiguous()
+        # on a sliced destination would redirect writes to a temporary.
+        # Keep the full row stride until the output projection.
+        if current_platform.is_ppu():
+            return self.padded_heads
+        return super()._get_prefill_num_heads()
 
     def forward_mqa(self, q, kv, positions, output) -> None:
         super().forward_mqa(q, kv, positions, output)
@@ -94,11 +122,13 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     def _o_proj(self, o, positions):
         if not current_platform.is_ppu():
             return super()._o_proj(o, positions)
+        # Projection weights cover only the local heads, excluding decode padding.
+        o = o[:, : self.n_local_heads]
         if self._ppu_int8 and self.wo_a.weight.dtype == torch.int8:
             from vllm_sail.models.deepseek_v4.ops.o_proj import deep_gemm_int8_o_proj
 
             return deep_gemm_int8_o_proj(
-                o[:, : self.n_local_heads],
+                o,
                 positions,
                 self.rotary_emb.cos_sin_cache,
                 self.wo_a,

@@ -20,9 +20,15 @@ def policy(modules, patch_utils_module):
         calls.append(config)
         return "upstream"
 
+    platform.v900 = True
+    modules(
+        "vllm_sail.utils.deep_gemm",
+        is_ppu_17=lambda: platform.ppu and platform.v900,
+    )
     provider = modules(
         "vllm.model_executor.models.config",
         _set_deepseek_indexer_logits_dtype=original,
+        _indexer_sparse_logits_supported=original,
     )
     modules(
         "vllm.v1.attention.backends.mla.indexer",
@@ -89,3 +95,34 @@ def test_real_model_config_hook_preserves_native_default(
         "bfloat16" if requested == "auto" else requested
     )
     assert config.attention_config.indexer_sparse_logits is True
+
+
+@pytest.mark.parametrize("ppu,v900", [(True, False), (False, True), (False, False)])
+def test_sparse_default_delegates_on_other_devices(policy, ppu, v900):
+    policy.platform.ppu = ppu
+    policy.platform.v900 = v900
+    config = make_config("auto", True)
+    assert policy.provider._indexer_sparse_logits_supported(config) == "upstream"
+    assert policy.calls == [config]
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("requested", [None, True, False])
+def test_v900_skips_only_automatic_candidate_kernel(
+    policy, upstream_source_root, requested
+):
+    path = upstream_source_root / "vllm/model_executor/models/config.py"
+    hook = function(
+        path,
+        "DeepseekV4ForCausalLMConfig.verify_and_update_config",
+        {
+            "_set_deepseek_indexer_logits_dtype": policy.provider._set_deepseek_indexer_logits_dtype,
+            "_indexer_sparse_logits_supported": policy.provider._indexer_sparse_logits_supported,
+        },
+    )
+    config = make_config("auto", True)
+    config.attention_config.indexer_sparse_logits = requested
+    hook(config)
+    assert config.attention_config.indexer_sparse_logits is (requested is True)
+    assert config.attention_config.indexer_logits_dtype == "bfloat16"
+    assert policy.calls == []

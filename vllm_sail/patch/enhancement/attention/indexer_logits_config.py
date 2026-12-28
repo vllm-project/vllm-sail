@@ -7,6 +7,24 @@ from vllm.platforms import current_platform
 from vllm_sail.patch.utils import patch
 
 _original = _config._set_deepseek_indexer_logits_dtype
+_sparse_supported = _config._indexer_sparse_logits_supported
+
+
+@patch(
+    "vllm.model_executor.models.config",
+    "_indexer_sparse_logits_supported",
+    reason=(
+        "The automatic candidate indexer uses NVIDIA-only CuTeDSL kernels "
+        "on V900. Keep the standard SAIL indexer for automatic selection."
+    ),
+    remove_when="The upstream default checks the selected platform's candidate kernels.",
+)
+def _indexer_sparse_logits_supported(vllm_config):
+    from vllm_sail.utils.deep_gemm import is_ppu_17
+
+    if is_ppu_17():
+        return False
+    return _sparse_supported(vllm_config)
 
 
 @patch(

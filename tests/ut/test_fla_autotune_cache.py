@@ -217,3 +217,36 @@ def test_reapplication_is_rejected_by_patch_framework(cache_patch):
     module._install()
     with pytest.raises(RuntimeError, match="already patched"):
         module._install()
+
+
+@pytest.mark.parametrize("v900", [True, False])
+@pytest.mark.parametrize("cache_supported", [True, False])
+def test_kkt_excludes_only_the_failing_launch(
+    cache_patch, monkeypatch, v900, cache_supported
+):
+    module, target, triton = cache_patch
+    backend = types.ModuleType("vllm_sail.utils.deep_gemm")
+    backend.is_ppu_17 = lambda: v900
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+
+    if not cache_supported:
+
+        def autotune(configs, key):
+            return lambda fn: Autotuner(fn, configs, key)
+
+        triton.autotune = autotune
+
+    name = "chunk_scaled_dot_kkt_fwd_kernel"
+    module._TARGETS = {target.__name__: (name,)}
+    configs = [
+        types.SimpleNamespace(kwargs={"BK": bk}, num_warps=w, num_stages=s)
+        for bk, w, s in [(32, 8, 2), (32, 8, 3), (32, 4, 2), (64, 8, 2)]
+    ]
+    original = Autotuner(lambda **kw: kw, configs, ["H", "K"])
+    setattr(target, name, Heuristics(original, {}))
+    module._install()
+    tuner = getattr(target, name).fn
+    assert tuner.configs == (configs[1:] if v900 else configs)
+    assert tuner.cache_results is cache_supported
+    assert tuner.keys is original.keys
+    assert original.configs is configs and len(configs) == 4

@@ -2,6 +2,7 @@
 """MiniMax's ops package can load on PPU without NVIDIA-only dependencies."""
 
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from tests.support.modules import load_patch
 
 _KERNEL = "vllm.models.minimax_m3.nvidia.ops.index_decode_score"
 _EXPORT = "minimax_m3_index_decode_score_cutedsl"
-_PATCH = "vllm_sail/patch/enhancement/models/minimax_m3_ops.py"
+_PATCH = "vllm_sail/patch/enhancement/minimax_m3_ops.py"
 
 
 @pytest.fixture
@@ -69,3 +70,12 @@ def test_upstream_ops_package_reexports_the_kernel(installation, upstream_source
     namespace = {"__package__": ops}
     exec(compile(package_init.read_text(), str(package_init), "exec"), namespace)
     assert namespace[_EXPORT] is getattr(sys.modules[_KERNEL], _EXPORT)
+
+
+def test_install_precedes_dspark_import():
+    """Attention imports DSpark, which loads the MiniMax ops package."""
+    init = Path(__file__).parents[2] / "vllm_sail/patch/enhancement/__init__.py"
+    source = init.read_text()
+    assert source.index("minimax_m3_ops.install()") < source.index(
+        "from vllm_sail.patch.enhancement import attention"
+    )

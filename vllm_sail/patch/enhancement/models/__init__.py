@@ -60,10 +60,6 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``moe_marlin_gate`` — VLLM_PPU_ENABLE_MOE_MARLIN default-off gate.
 """
 
-from vllm_sail.patch.enhancement.models import minimax_m3_ops
-
-minimax_m3_ops.install()
-
 # Capture the shared Q alias for V4.1 before V4 patches it to avoid duplicate registration.
 from vllm_sail.patch.enhancement.models import deepseek_v41_int8  # noqa: F401, I001
 from vllm_sail.patch.enhancement.models import (
