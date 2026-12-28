@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DSPARK_SHARED_OVERLAP: bool = False
     VLLM_SAIL_ENGRAM_ROW_A2A: bool = False
     VLLM_SAIL_DSV41_REUSE_GATE_MASK: bool = False
+    VLLM_SAIL_DSV41_SGL_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -124,6 +125,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DSPARK_SHARED_OVERLAP: bool = False
     VLLM_PPU_ENGRAM_ROW_A2A: bool = False
     VLLM_PPU_DSV41_REUSE_GATE_MASK: bool = False
+    VLLM_PPU_DSV41_SGL_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -513,6 +515,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Reuse a padding mask within the same verified DSpark graph and tensor view.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_SGL_WV_O",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Allow the SGLang-compatible DeepGEMM WV-O projection on verified "
+            "M890 DSpark batches. The 1224 wheel uses different FP8 rounding."
+        ),
     ),
     # -- Runtime environment -----------------------------------------------
     _str_spec(
