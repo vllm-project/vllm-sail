@@ -85,6 +85,18 @@ def _init(self, vllm_config, *args, **kwargs):
     from vllm_sail.models.deepseek_v41.flash_dispatch import overlap_role
 
     self._sail_role = overlap_role(vllm_config, prefix)
+    if (
+        getattr(envs, "VLLM_SAIL_DSV41_MASK_I32", False)
+        and self._sail_role == "target"
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability(89)
+        and self.use_native_mega_moe
+        and not self.use_mega_gate
+        and self.gate.tid2eid is None
+    ):
+        from vllm_sail.models.deepseek_v41.masked_route import mask_route
+
+        self.experts._sail_mask_route = mask_route
     draft = (
         self._sail_role == "draft"
         and envs.VLLM_SAIL_DSPARK_SHARED_OVERLAP
@@ -100,6 +112,7 @@ def _init(self, vllm_config, *args, **kwargs):
 def _schedule(layer, rows):
     from vllm.forward_context import get_forward_context, is_forward_context_available
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
     from vllm_sail.models.deepseek_v41.flash_dispatch import shared_schedule
 
     role = getattr(layer, "_sail_role", None)
@@ -111,7 +124,10 @@ def _schedule(layer, rows):
     if role == "tail":
         replay = getattr(layer, "_sail_replay", None)
         batch = getattr(replay, "replay_batch", None)
-        if batch is None or batch.forward_context.attn_metadata is not ctx.attn_metadata:
+        if (
+            batch is None
+            or batch.forward_context.attn_metadata is not ctx.attn_metadata
+        ):
             return None
     for item in ctx.attn_metadata.values():
         if isinstance(item, DeepseekSparseSWAMetadata):
@@ -154,9 +170,11 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     if schedule == "up":
         from .deepseek_v4 import _finish_shared_fp8, _supports_shared_fp8
 
-        if (not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8
-                or self._sail_shared_limit != 512
-                or not _supports_shared_fp8(self.shared_experts)):
+        if (
+            not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8
+            or self._sail_shared_limit != 512
+            or not _supports_shared_fp8(self.shared_experts)
+        ):
             schedule = None
     # PPU MODIFICATION: end
     # PPU MODIFICATION: begin
@@ -165,7 +183,10 @@ def _forward(self, hidden_states, input_ids=None, mega_gate_metadata=None):
     # PPU MODIFICATION: end
     if (
         stream is None
-        or (schedule is None and not 16 < hidden_states.shape[0] <= self._sail_shared_limit)
+        or (
+            schedule is None
+            and not 16 < hidden_states.shape[0] <= self._sail_shared_limit
+        )
         or (self._sail_role == "draft" and schedule is None)
         # PPU MODIFICATION: begin
         or (
