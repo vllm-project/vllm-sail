@@ -2,6 +2,7 @@
 """CPU contracts for the opt-in 1017 profiles."""
 
 import ast
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,43 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    "profile,decode,w12",
+    [
+        ("prefill", 0, 0),
+        ("d8", 1, 1),
+        ("d13", 1, 1),
+        ("d16", 1, 1),
+        ("d32", 1, 1),
+        ("d64", 1, 1),
+        ("d128", 1, 1),
+        ("d256", 1, 1),
+        ("decode", 1, 1),
+    ],
+)
+def test_profile(profile, decode, w12):
+    p = ROOT / "scripts/dsv41_dp32_profile.sh"
+    raw = subprocess.check_output(
+        ["bash", "-c", 'source "$1" "$2"; env', "test", str(p), profile], text=True
+    )
+    e = dict(v.split("=", 1) for v in raw.splitlines() if "=" in v)
+    for flag in (
+        "HS64",
+        "WV_O",
+        "VERIFY_POS",
+        "GROUP_QKV",
+        "GREEDY_MARKOV",
+        "MASK_I32",
+        "Q_NORM_FP8",
+        "MHC_FP8",
+    ):
+        assert int(e["VLLM_SAIL_DSV41_" + flag]) == decode
+    for flag in ("PREFILL_PAIR", "PREFILL_BLOCK", "COMPACT_HEAD"):
+        assert int(e["VLLM_SAIL_DSV41_" + flag]) == 1 - decode
+    assert int(e["DG_MEGAMOE_FP4_DECODE"]) == w12
+    assert 2 * 16 <= int(e["DG_MEGAMOE_FP4_DECODE_MAX_AVG_M"]) < 2 * 32
 
 
 def _helpers(file, names, scope):
