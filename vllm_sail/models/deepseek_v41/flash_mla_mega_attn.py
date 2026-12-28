@@ -1783,7 +1783,21 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             )
         else:
             source = None
-            positions_int32 = positions_int32.to(torch.int32)
+            if (
+                ppu_envs.VLLM_SAIL_DSV41_VERIFY_POS
+                and positions_int32.ndim == 1
+                and positions_int32.shape[0] in (64, 128)
+                and positions_int32.is_cuda
+                and positions_int32.dtype == torch.int64
+                and positions_int32.is_contiguous()
+                and getattr(self, "_sail_flash_role", None) == "verify"
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                from .verify_inputs import cast_rows
+
+                positions_int32 = cast_rows(self, positions_int32, "attention")
+            else:
+                positions_int32 = positions_int32.to(torch.int32)
             extra_cache, extra_idx, extra_len = self._decode_compressed_kv_and_topk(
                 flashmla_metadata, swa_metadata
             )
