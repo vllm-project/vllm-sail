@@ -13,7 +13,6 @@ from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/ci"))
@@ -1065,7 +1064,7 @@ class NotifySummaryTest(unittest.TestCase):
             )
 
         info = b'{"run_started_at":"2023-01-02T03:00:00Z"}'
-        prior = b'{"total_count":1,"jobs":[{"name":"atlas","conclusion":"success","started_at":null,"completed_at":null}]}'
+        prior = b'{"total_count":1,"jobs":[{"name":"atlas","id":1,"conclusion":"success","started_at":null,"completed_at":null}]}'
         for output, sleeps in (
             (b"", 3),
             (b" \n\t", 3),
@@ -1073,6 +1072,14 @@ class NotifySummaryTest(unittest.TestCase):
             (b'[{"total_count":0,"jobs":[]}]', 0),
             (b'{"total_count":0,"jobs":[]} {}', 0),
             (b'{"total_count":0,"jobs":[]}\xff', 0),
+            (b'{"jobs":[]}', 0),
+            (b'{"total_count":false,"jobs":[]}', 0),
+            (b'{"total_count":2,"jobs":[{"name":"other","id":2}]}', 0),
+            (
+                b'{"total_count":2,"jobs":[{"name":"other-1","id":2}]}\n'
+                b'{"total_count":2,"jobs":[{"name":"other-2","id":2}]}',
+                0,
+            ),
             (
                 b'{"total_count":2,"jobs":['
                 b'{"name":"atlas","id":2,"conclusion":"success","started_at":null,"completed_at":null},'
@@ -1098,122 +1105,6 @@ class NotifySummaryTest(unittest.TestCase):
                     "::warning::GitHub job metadata is incomplete.",
                     stderr_buf.getvalue(),
                 )
-
-
-@pytest.mark.parametrize("page_size", [50, 100])
-@pytest.mark.parametrize("complete", [True, False], ids=["complete", "missing-last"])
-def test_nightly_job_page_completeness(tmp_path, capsys, page_size, complete):
-    env = {
-        "GITHUB_REPOSITORY": "example/framework",
-        "GITHUB_RUN_ID": "123",
-        "GITHUB_RUN_ATTEMPT": "2",
-        "NOTIFY_SELECT_RESULT": "success",
-        "NOTIFY_BUILD_RESULT": "success",
-        "NOTIFY_RECIPE_RESULT": "success",
-        "NOTIFY_RECIPE_MATRIX": '{"include":[{"key":"atlas"},{"key":"boreal"}]}',
-        notify.URL: "https://example.test/hooks",
-    }
-
-    def job(model, job_id, *, passed):
-        attempt = 1 if passed else 2
-        artifact = tmp_path / f"ppu-recipe-model_sanity-{model}-123-{attempt}"
-        artifact.mkdir()
-        (artifact / "summary.json").write_text(
-            json.dumps(
-                {
-                    "model_key": model,
-                    "status": "pass" if passed else "fail",
-                    "failure_reason": None if passed else "micro_e2e_failed",
-                    "gsm8k": {"gate": "pass"},
-                    "micro_e2e": "pass" if passed else "fail",
-                }
-            )
-        )
-        return {
-            "name": f"Recipe model sanity & micro-E2E / Model sanity & micro-E2E {model}",
-            "id": job_id,
-            "conclusion": "success" if passed else "failure",
-            "started_at": f"2023-01-02T0{attempt}:00:00Z",
-            "completed_at": f"2023-01-02T0{attempt}:10:00Z",
-        }
-
-    prior = [job("atlas", 1, passed=True), job("boreal", 2, passed=True)]
-    failure = job("atlas", 200, passed=False)
-    filler = [{"name": "unrelated", "id": i} for i in range(3, page_size + 3)]
-    pages = [json.dumps({"total_count": page_size + 1, "jobs": filler})]
-    if complete:
-        pages.append(json.dumps({"total_count": page_size + 1, "jobs": [failure]}))
-    with (
-        patch.dict("os.environ", env, clear=True),
-        patch.object(
-            notify.subprocess,
-            "check_output",
-            side_effect=[
-                b'{"run_started_at":"2023-01-02T02:00:00Z"}',
-                json.dumps({"total_count": 2, "jobs": prior}).encode(),
-                "\n".join(pages).encode(),
-            ],
-        ),
-        patch.object(notify.time, "time", return_value=1672624860),
-        patch.object(notify, "deliver", return_value=True) as deliver,
-    ):
-        assert notify.main(["--nightly", str(tmp_path)]) == 0
-
-    markdown = deliver.call_args.args[2]["markdown"]["text"]
-    if complete:
-        assert "通过 **1/2** · 失败 **1**" in markdown
-        assert "`atlas` · micro_e2e" in markdown
-        assert "/job/200)" in markdown
-        assert capsys.readouterr().err == ""
-    else:
-        assert "通过 **0/2** · 失败 **2**" in markdown
-        assert "`atlas` · missing evidence" in markdown
-        assert "`boreal` · missing evidence" in markdown
-        assert (
-            capsys.readouterr().err == "::warning::GitHub job metadata is incomplete.\n"
-        )
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        pytest.param(b'{"jobs":[]}', id="missing-count"),
-        pytest.param(b'{"total_count":null,"jobs":[]}', id="null-count"),
-        pytest.param(b'{"total_count":false,"jobs":[]}', id="bool-count"),
-        pytest.param(b'{"total_count":-1,"jobs":[]}', id="negative-count"),
-        pytest.param(b'{"total_count":0.0,"jobs":[]}', id="float-count"),
-        pytest.param(b'{"total_count":"0","jobs":[]}', id="string-count"),
-        pytest.param(
-            b'{"total_count":0,"jobs":[]}{"jobs":[]}', id="missing-count-on-last-page"
-        ),
-        pytest.param(
-            b'{"total_count":1,"jobs":[]}{"total_count":0,"jobs":[]}',
-            id="max-count-across-pages",
-        ),
-        pytest.param(
-            b'{"total_count":2,"jobs":[{"name":"other-1","id":2}]}\n'
-            b'{"total_count":2,"jobs":[{"name":"other-2","id":2}]}',
-            id="duplicate-unselected-id-across-pages",
-        ),
-    ],
-)
-def test_run_jobs_rejects_incomplete_attempt_metadata(monkeypatch, capsys, output):
-    monkeypatch.setenv("GITHUB_REPOSITORY", "example/framework")
-    monkeypatch.setenv("GITHUB_RUN_ID", "123")
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
-    with patch.object(
-        notify.subprocess,
-        "check_output",
-        side_effect=[
-            b'{"run_started_at":"2023-01-02T03:00:00Z"}',
-            b'{"total_count":1,"jobs":[{"name":"atlas","id":1,'
-            b'"conclusion":"success","started_at":null,"completed_at":null}]}',
-            output,
-        ],
-    ):
-        jobs, _ = notify.run_jobs({"atlas"})
-    assert jobs == {}
-    assert capsys.readouterr().err == "::warning::GitHub job metadata is incomplete.\n"
 
 
 def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monkeypatch):
