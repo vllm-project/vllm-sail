@@ -189,7 +189,7 @@ FORBIDDEN_RECIPE_FLAGS = frozenset(
 )
 LIGHT_PERF_PRESETS = frozenset(
     f"{parallelism}_{scenario}"
-    for parallelism in ("TP", "DEP")
+    for parallelism in ("TP", "TEP", "DEP")
     for scenario in (
         "prefill_only",
         "decode_only",
@@ -3968,7 +3968,8 @@ def _resolve_recipe_from_doc(
             raise ValidationError(
                 f"{resolved_ctx}: light_perf does not support decode context parallelism"
             )
-        if eff_preset.startswith("DEP_"):
+        parallelism = eff_preset.partition("_")[0]
+        if parallelism == "DEP":
             if (
                 dp_val <= 1
                 or dp_local_val != dp_val
@@ -3981,11 +3982,16 @@ def _resolve_recipe_from_doc(
                     "and one device per DP rank"
                 )
         elif (
-            ep
+            ep != (parallelism == "TEP")
             or dp_val != 1
             or ppu_count < 2
             or int(_flag_value(ordered, "--tensor-parallel-size") or "1") != ppu_count
         ):
+            if parallelism == "TEP":
+                raise ValidationError(
+                    f"{resolved_ctx}: TEP requires TP+EP with DP=1 and "
+                    "at least two devices in one tensor parallel group"
+                )
             raise ValidationError(
                 f"{resolved_ctx}: TP requires tensor parallelism only"
             )
@@ -5439,6 +5445,55 @@ def _validate_light_perf_groups(groups: Any, *, context: str) -> None:
             names.add(name)
 
 
+MODEL_SANITY_DEFAULTS = {
+    "priority": 0,
+    "queue_timeout_minutes": 210,
+    "execution_timeout_minutes": 120,
+    "recipe_timeout_minutes": 110,
+}
+
+
+def model_sanity_schedule(tier: dict[str, Any], *, context: str) -> dict[str, int]:
+    """Higher priority runs first. Leave time for pod cleanup and artifact upload."""
+    schedule = MODEL_SANITY_DEFAULTS | _check_keys(
+        tier.get("scheduling", {}),
+        allowed=set(MODEL_SANITY_DEFAULTS),
+        context=f"{context}.scheduling",
+    )
+    for key, value in schedule.items():
+        minimum = 0 if key == "priority" else 1
+        if type(value) is not int or not minimum <= value <= 999:
+            raise ValidationError(
+                f"{context}.scheduling.{key} must be an integer in [{minimum}, 999]"
+            )
+    execution = schedule["execution_timeout_minutes"]
+    if schedule["recipe_timeout_minutes"] >= execution:
+        raise ValidationError(
+            f"{context}.scheduling.recipe_timeout_minutes must be below execution_timeout_minutes"
+        )
+    if schedule["queue_timeout_minutes"] + execution > 330:
+        raise ValidationError(
+            f"{context}.scheduling: queue and execution cannot exceed 330 minutes combined"
+        )
+    return schedule
+
+
+def model_sanity_overrides() -> dict[str, dict[str, int]]:
+    """Schedules from the workflow ref for older checkouts without this metadata."""
+    models_dir = DEFAULT_POLICY_ROOT / "models"
+    if not models_dir.is_dir():
+        raise FileNotFoundError(f"Expected model policy directory at {models_dir}")
+
+    # releases/v0.36.0 has the 810E policies but predates scheduling.
+    overrides = {}
+    for path in sorted(models_dir.glob("*.yaml")):
+        policy = _load_yaml(path)
+        tier = policy.get("tiers", {}).get("model_sanity", {})
+        if "scheduling" in tier:
+            overrides[path.stem] = model_sanity_schedule(tier, context=str(path))
+    return overrides
+
+
 def validate_policy_structure(
     policy: dict[str, Any],
     *,
@@ -5572,7 +5627,7 @@ def validate_policy_structure(
                     and not LIGHT_PERF_PRESETS.issuperset(names)
                 ):
                     raise ValidationError(
-                        f"{light_perf_context}.group_by_topology only supports TP and DEP scenario presets"
+                        f"{light_perf_context}.group_by_topology only supports TP, TEP and DEP scenario presets"
                     )
             elif not isinstance(light_perf["preset"], str) or not light_perf["preset"]:
                 raise ValidationError(
@@ -5642,6 +5697,12 @@ def validate_policy_structure(
             probe_context = f"{context}.tiers.fast_sanity.probe"
             if not isinstance(fs["probe"], dict):
                 raise ValidationError(f"{probe_context} must be mapping")
+            if "long_prefill_tokens" in fs["probe"]:
+                tokens = fs["probe"]["long_prefill_tokens"]
+                if type(tokens) is not int or not 1 <= tokens <= 65536:
+                    raise ValidationError(
+                        f"{probe_context}.long_prefill_tokens must be an integer in [1, 65536]"
+                    )
             if "stream" in fs["probe"]:
                 stream_context = f"{probe_context}.stream"
                 stream = _check_keys(
@@ -5675,10 +5736,11 @@ def validate_policy_structure(
         if "model_sanity" in tiers:
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages"},
+                allowed={"stages", "scheduling"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
+            model_sanity_schedule(ms, context=f"{context}.tiers.model_sanity")
             if not isinstance(ms["stages"], list):
                 raise ValidationError(
                     f"{context}.tiers.model_sanity.stages must be a list"
@@ -6650,7 +6712,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, TP and DEP each run in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
+        "- **Preset selection** follows the recipe baseline unless a policy or `--preset` selects a named preset. By default, Nightly runs one job per entry in `tiers.light_perf.presets`. With `tiers.light_perf.group_by_topology: true`, each topology (TP, TEP or DEP) runs in a separate job with presets in policy order. To resolve one command, pass `--preset` with one of the listed names.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
         "  ```bash",

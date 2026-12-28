@@ -99,13 +99,13 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     grid = (NV, HV, B) if split_batch_head_grid else (NV, B * HV)
     # PPU MODIFICATION: begin
 
-    # PLA dispatches on the activation dtype independently of the FP32
-    # state pool. Direct FLA callers bypass the layer's backend selection.
+    # PLA checks activation dtype independently of the FP32 or BF16 state
+    # pool. Direct FLA callers bypass the layer's backend selection.
     cuda_k_last_packed = get_sail_cuda_pla_k_last_packed()
     if (
         cuda_k_last_packed is not None
         and mixed_qkv.dtype in (torch.float16, torch.bfloat16)
-        and initial_state.dtype == torch.float32
+        and initial_state.dtype in (torch.float32, torch.bfloat16)
         and ssm_state_indices.dtype == torch.int32
         and B > 0
         and K == 128
@@ -261,7 +261,10 @@ def fused_sigmoid_gating_delta_rule_update(
         and beta_scale == 1.0
         and inplace_final_state
         and initial_state is not None
-        and initial_state.dtype == torch.float32
+        and (
+            initial_state.dtype == torch.float32
+            or (not is_kda and initial_state.dtype == torch.bfloat16)
+        )
         and ssm_state_indices is not None
         and ssm_state_indices.dtype == torch.int32
         and (
@@ -525,7 +528,8 @@ def _resolve_gdn_prefill_backend(
     * one of the following:
       - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
-      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
+      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
+      - SM8.x.
 
     In-tree CuteDSL GDN prefill kernel is chosen when:
     * "cutedsl" is requested; (opt-in only)
@@ -698,6 +702,8 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
+        supports_flashinfer = head_v_dim == 128
+    elif current_platform.is_device_capability_family(80) and head_k_dim == 128:
         supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
@@ -1139,6 +1145,16 @@ def __init__(self) -> None:
 
     # On XPU "sycl" bypasses this module entirely (fused whole-layer op),
     # so the chunked prefill path stays on Triton/FLA.
+
+    # FlyDSL runs the Triton/FLA prefill on steps that carry a checkpoint.
+    if use_cdna3_launchers and (
+        active_backend == "triton"
+        or (
+            active_backend == "aiter_flydsl"
+            and vllm_config.cache_config.enable_prefix_caching
+        )
+    ):
+        _register_fla_prefill_warmup(vllm_config)
 
     if active_backend == "flashinfer":
         self._forward_method = self.forward_cuda

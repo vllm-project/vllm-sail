@@ -326,6 +326,7 @@ def test_prebuilt_metadata_keeps_request_ids_after_upstream_flattens(modules):
     assert builder._sail_decode_request_ids is None
 
 
+@pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "shape,lengths,flattened,expected",
     [
@@ -445,6 +446,7 @@ def test_selected_upstream_producer_preserves_the_same_table(
 
     block_table = object()
     common = NS(
+        pcp_partitioned=False,
         num_reqs=1,
         num_actual_tokens=1,
         query_start_loc=object(),

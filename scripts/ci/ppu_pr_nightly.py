@@ -10,7 +10,7 @@ import sys
 import urllib.error
 from pathlib import Path
 
-from scripts.ci import ppu_recipe_diagnostics
+from scripts.ci import ppu_pr_canary, ppu_recipe_diagnostics
 from scripts.ci.ppu_ci_command import (
     HELP,
     Controller,
@@ -28,7 +28,8 @@ MAX_CASES = 16
 MAX_CASE_SPEC_LEN = 150
 USAGE = (
     f"Use `{COMMAND} <case>`, `{COMMAND} <case1>,<case2>`, or `{COMMAND} all` "
-    "with Recipe model_sanity policy slugs."
+    "with Recipe model_sanity policy slugs. `all` runs Zhenwu M890 only. "
+    f"For Zhenwu 810E, request explicit slugs such as `{COMMAND} qwen3.8-27b-810e`."
 )
 NIGHTLY_HELP = f"{HELP}, `{COMMAND} <case[,case...]|all>`"
 TITLE = re.compile(
@@ -37,17 +38,15 @@ TITLE = re.compile(
 )
 CASE_STATUSES = {"pass", "fail", "cancelled", "not_run"}
 REASONS = {
-    *ppu_recipe_diagnostics.PHASES.values(),
+    *ppu_recipe_diagnostics.MODEL_FAILURE_REASONS,
+    ppu_recipe_diagnostics.PHASES["light_perf_measurement"],
     "artifact_collection_failed",
     "completeness_failed",
     "eval_incomplete",
     "golden_config_mismatch",
     "golden_identity_mismatch",
-    "gsm8k_gate_failed",
-    "mla_metadata_shape_mismatch",
-    "runtime_setup_failed",
+    "private_retention_failed",
     "server_not_ready",
-    "unknown",
 }
 
 
@@ -78,7 +77,7 @@ def parse_case_spec(raw):
     canonical = ",".join(tokens)
     if len(tokens) > MAX_CASES or len(canonical) > MAX_CASE_SPEC_LEN:
         raise Rejected(
-            f"Too many Nightly cases in one request; split requests or use `{COMMAND} all`."
+            "Too many Nightly cases in one request. Split the list into smaller requests."
         )
     return tuple(tokens)
 
@@ -101,19 +100,30 @@ def nightly_command(event):
         return parse_command(event)
     except Rejected:
         body = event["comment"]["body"].strip()
+        if body == ppu_pr_canary.COMMAND or body.startswith(
+            ppu_pr_canary.COMMAND + " "
+        ):
+            return body
         if body == COMMAND or body.startswith(COMMAND + " "):
             return body
         raise
 
 
-def _run_candidate_recipe_select(source, models_csv):
+def _run_trusted_recipe_select(source, models_csv):
+    # Only named policies may opt into 810E. Keep the blanket request on M890.
     process = subprocess.run(
         [
             sys.executable,
-            str(source / "scripts/ci/ppu_e2e_select.py"),
+            "-I",
+            "-B",
+            str(Path(__file__).resolve().with_name("ppu_e2e_select.py")),
             "--recipes",
             models_csv,
             "model_sanity",
+            "--repo-root",
+            str(source),
+            "--hardware",
+            "all" if models_csv else "zhenwu_m890",
         ],
         capture_output=True,
         text=True,
@@ -136,7 +146,7 @@ def resolve_cases(source, case_spec, recipe_enabled):
     if not recipe_enabled:
         raise Rejected("Recipe model sanity is disabled.")
     if cases == ("all",):
-        selected = _run_candidate_recipe_select(source, "")
+        selected = _run_trusted_recipe_select(source, "")
         recipe_cases = []
         seen_recipe = set()
         for row in selected:
@@ -146,6 +156,8 @@ def resolve_cases(source, case_spec, recipe_enabled):
             policy = source / f"tests/ppu/policy/models/{key}.yaml"
             if not valid_case(key) or key in seen_recipe or not policy.is_file():
                 raise Rejected(f"Invalid Recipe model sanity case: {key}.")
+            if row.get("hardware") != "zhenwu_m890":
+                raise Rejected("Nightly `all` requires Zhenwu M890 policies.")
             seen_recipe.add(key)
             recipe_cases.append(key)
         if not recipe_cases:
@@ -160,7 +172,7 @@ def resolve_cases(source, case_spec, recipe_enabled):
             )
 
     recipe_cases = list(cases)
-    selected = _run_candidate_recipe_select(source, ",".join(recipe_cases))
+    selected = _run_trusted_recipe_select(source, ",".join(recipe_cases))
     if (
         len(selected) != len(recipe_cases)
         or not all(isinstance(row, dict) for row in selected)
@@ -170,6 +182,26 @@ def resolve_cases(source, case_spec, recipe_enabled):
             f"Expected exact Recipe model sanity cases: {','.join(recipe_cases)}."
         )
     return recipe_cases, {"include": selected}
+
+
+def recipe_lanes(matrix):
+    by_hardware = {"zhenwu_m890": [], "zhenwu_810e": []}
+    for row in matrix["include"]:
+        hardware = row.get("hardware")
+        if hardware not in by_hardware:
+            raise Rejected(f"Unsupported Nightly hardware for {row['key']}.")
+        by_hardware[hardware].append(row)
+    return {
+        "include": [
+            {
+                "hardware": hardware,
+                "models": ",".join(row["key"] for row in rows),
+                "selected_matrix": json.dumps({"include": rows}, separators=(",", ":")),
+            }
+            for hardware, rows in by_hardware.items()
+            if rows
+        ]
+    }
 
 
 def public_result(path):
@@ -212,7 +244,7 @@ def _format_gsm8k(score, samples):
 
 
 class NightlyController(Controller):
-    command_help = NIGHTLY_HELP
+    command_help = f"{NIGHTLY_HELP}, {ppu_pr_canary.USAGE}"
 
     def command(self):
         super().command(parse=nightly_command)
@@ -224,6 +256,10 @@ class NightlyController(Controller):
             raise Rejected("Repository write permission is required for PR Nightly.")
 
     def execute(self, action, pr, login, cid):
+        if action == ppu_pr_canary.COMMAND or action.startswith(
+            ppu_pr_canary.COMMAND + " "
+        ):
+            return ppu_pr_canary.dispatch(self, action, pr, login, cid)
         if action != COMMAND and not action.startswith(COMMAND + " "):
             return super().execute(action, pr, login, cid)
         if action == COMMAND:
@@ -328,62 +364,61 @@ class NightlyController(Controller):
         )
 
     def _latest_case_jobs(self, current_attempt):
-        if current_attempt <= 1:
-            return {}
-        run_id = self.env.get("GITHUB_RUN_ID", "")
-        if not run_id:
-            return {}
-        jobs = best_effort(
-            lambda: list(
-                self.pages(f"/actions/runs/{run_id}/jobs", "jobs", filter="latest")
-            )
-        )
-        if not jobs:
-            return {}
-        mapping = {}
-        for job in jobs:
-            if not isinstance(job, dict):
-                continue
-            name = job.get("name")
-            attempt = job.get("run_attempt")
-            if (
-                not isinstance(name, str)
-                or type(attempt) is not int
-                or not 1 <= attempt <= current_attempt
-            ):
-                continue
-            leaf = name.rsplit("/", 1)[-1].strip()
-            if leaf.startswith("Model sanity & micro-E2E "):
-                case = leaf.removeprefix("Model sanity & micro-E2E ").strip()
-            else:
-                continue
-            if valid_case(case):
-                prev = mapping.get(case)
-                if prev is None or attempt >= prev[0]:
-                    mapping[case] = (attempt, job.get("conclusion"))
-        return mapping
+        run_id = self.env.get("GITHUB_RUN_ID")
+        if current_attempt <= 1 or not run_id:
+            return None
 
-    def _resolve_case_summary(self, case, recipe_result, current_attempt, latest_jobs):
-        job_info = latest_jobs.get(case)
-        if job_info is not None:
+        def scan():
+            executions, mapping = {}, {}
+            prefix = "Model sanity & micro-E2E "
+            for number in range(1, current_attempt + 1):
+                seen = set()
+                for job in self.pages(
+                    f"/actions/runs/{run_id}/attempts/{number}/jobs", "jobs"
+                ):
+                    if not isinstance(job, dict) or not isinstance(
+                        job.get("name"), str
+                    ):
+                        raise TypeError("Expected a named job object")
+                    started_at = job.get("started_at")
+                    completed_at = job.get("completed_at")
+                    conclusion = job.get("conclusion")
+                    if any(
+                        value is not None and not isinstance(value, str)
+                        for value in (started_at, completed_at, conclusion)
+                    ):
+                        raise TypeError("Expected string or null job metadata")
+                    leaf = job["name"].rsplit("/", 1)[-1].strip()
+                    case = leaf.removeprefix(prefix).strip()
+                    if not leaf.startswith(prefix) or not valid_case(case):
+                        continue
+                    if case in seen:
+                        raise ValueError("Ambiguous job name")
+                    seen.add(case)
+                    timestamps = (started_at, completed_at)
+                    # Partial reruns can give reused jobs new IDs and attempt numbers.
+                    if (
+                        started_at
+                        and completed_at
+                        and executions.get(case) == (timestamps, conclusion)
+                    ):
+                        continue
+                    executions[case] = (timestamps, conclusion)
+                    mapping[case] = (number, conclusion)
+            # Only include cases observed in the last snapshot.
+            return {case: mapping[case] for case in seen}
+
+        return best_effort(scan)
+
+    def _resolve_case_summary(self, case, current_attempt, latest_jobs):
+        if latest_jobs is None:
+            attempt, conclusion = current_attempt, None
+        else:
+            job_info = latest_jobs.get(case)
+            if job_info is None:
+                return (None,) * 5, None
             attempt, conclusion = job_info
-            result = public_result(self._summary_path(case, attempt=attempt))
-            return result, conclusion
-        result = public_result(self._summary_path(case, attempt=current_attempt))
-        if (
-            any(item is not None for item in result)
-            or current_attempt <= 1
-            or recipe_result != "success"
-            or not self.env.get("SUMMARY_DIR")
-        ):
-            return result, None
-        # Fallback only when job metadata is unavailable and Recipe succeeded:
-        # accept only the latest prior passing summary, never a stale failure.
-        for attempt in range(current_attempt - 1, 0, -1):
-            candidate = public_result(self._summary_path(case, attempt=attempt))
-            if candidate[0] == "pass":
-                return candidate, None
-        return result, None
+        return public_result(self._summary_path(case, attempt=attempt)), conclusion
 
     def report(self):
         inputs = self.inputs()
@@ -392,7 +427,11 @@ class NightlyController(Controller):
         recipe_cases = _split_output_cases(select_outputs.get("recipe_models", ""))
         recipe_result = needs.get("recipe", {}).get("result")
         failure = {
-            "select": "Case selection failed",
+            "select": (
+                "Runtime image validation failed"
+                if select_outputs.get("image_outcome") == "failure"
+                else "Case selection failed"
+            ),
             "build": "Wheel build failed",
         }
         setup_failed = False
@@ -423,7 +462,7 @@ class NightlyController(Controller):
         latest_jobs = (
             self._latest_case_jobs(current_attempt)
             if not setup_failed and recipe_cases
-            else {}
+            else None
         )
         if setup_failed or not recipe_cases:
             lines = [
@@ -435,7 +474,7 @@ class NightlyController(Controller):
             _, reason, score, samples, micro = (None,) * 5
             if outcome in ("Passed", "Failed"):
                 (_, reason, score, samples, micro), _ = self._resolve_case_summary(
-                    case, recipe_result, current_attempt, latest_jobs
+                    case, current_attempt, latest_jobs
                 )
             lines = [
                 f"PR Nightly `{case}` at `{sha}` — **{outcome}**",
@@ -461,9 +500,7 @@ class NightlyController(Controller):
                     (
                         (status, reason, score, samples, micro),
                         conclusion,
-                    ) = self._resolve_case_summary(
-                        case, recipe_result, current_attempt, latest_jobs
-                    )
+                    ) = self._resolve_case_summary(case, current_attempt, latest_jobs)
                 else:
                     status, reason, score, samples, micro = (None,) * 5
                 if status is None:
@@ -509,7 +546,8 @@ if __name__ == "__main__":
         recipe_cases, matrix = resolve_cases(
             Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "true"
         )
+        lanes = recipe_lanes(matrix)
         print("recipe_models=" + ",".join(recipe_cases))
-        print("recipe_matrix=" + json.dumps(matrix, separators=(",", ":")))
+        print("recipe_lanes=" + json.dumps(lanes, separators=(",", ":")))
     else:
         raise SystemExit(ci_main(controller=NightlyController))

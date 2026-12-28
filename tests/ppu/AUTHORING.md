@@ -205,6 +205,13 @@ CI runners. Promotion follows three tiers:
    - The preset covers a distinct operator, parallelism, or feature execution path
      (for example, TP4 without MTP `prefill` vs TP8 with MTP `decode`, or single-node
      DP+EP).
+   For long-prefill coverage, set `tiers.fast_sanity.probe.long_prefill_tokens`
+   to an integer from 1 to 65536 below the model context limit. Fast sanity
+   sends one extra token-ID completion on the same server after the short chat
+   request. GLM-5.3 and GLM-5.3-Flash use 8192 input tokens and one generated
+   token. This checks request length and generation. Verify actual ShardQ
+   exchanges and accuracy separately with full weights.
+
    The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
    `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
    devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until
@@ -218,6 +225,15 @@ CI runners. Promotion follows three tiers:
    produce a candidate from a successful full-dataset evaluation, but the
    accuracy gate stays failing until a human reviews and promotes it. Do **not**
    duplicate Nightly GSM8K runs for serving-parameter tuning presets.
+
+   Use `tiers.model_sanity.scheduling` only for exceptions. Nightly orders
+   each hardware lane by descending `priority` (0–999, default 0) and keeps
+   selection order for ties. The default `queue_timeout_minutes` is 210,
+   `execution_timeout_minutes` is 120, and `recipe_timeout_minutes` is 110.
+   Use positive whole minutes. Keep the Recipe timeout below the execution
+   timeout and the combined queue and execution budget at or below 330 minutes
+   to leave time for cleanup and artifact upload. See the
+   [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
 
 ## 6. Reference Exemplar & Local Verification
 
