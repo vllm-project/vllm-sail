@@ -866,6 +866,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
         from .joint_query import FlashIndexer
 
+        if base is DeepseekV4Indexer and ppu_envs.VLLM_SAIL_DSV41_PREFILL_PAIR:
+            from .prefill_index_pair import PrefillPairIndexer
+
+            return PrefillPairIndexer
         return FlashIndexer if base is DeepseekV4Indexer else base
 
     def forward(self, positions, hidden_states, llama_4_scaling=None, *args, **kwargs):
@@ -1120,6 +1124,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                     getattr(hf, "kv_source_layer_ids", None)
                     or [self._sail_target_layers]
                 )
+            if self._sail_flash_target and hasattr(
+                getattr(self, "indexer", None), "_bind_prefill_pair"
+            ):
+                self.indexer._bind_prefill_pair(self)
         if self._direct_int_kv:
             if self.kv_cache_dtype != "fp8_ds_mla" or not self.kv_mxfp8:
                 raise ValueError(
