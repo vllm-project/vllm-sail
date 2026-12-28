@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
     VLLM_SAIL_FUSED_ATTN_METADATA_CACHE: bool = True
     VLLM_SAIL_FUSED_ATTN_FP4_DIRECT: bool = False
+    VLLM_SAIL_DSV41_GREEDY_MARKOV: bool = False
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
@@ -156,6 +157,7 @@ if TYPE_CHECKING:
     VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT: str | None = None
     VLLM_PPU_FUSED_ATTN_METADATA_CACHE: bool = True
     VLLM_PPU_FUSED_ATTN_FP4_DIRECT: bool = False
+    VLLM_PPU_DSV41_GREEDY_MARKOV: bool = False
 
 _TRUTHY = ("true", "1", "yes", "on")
 
@@ -636,6 +638,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=False,
         description="Require the metadata-free H64 FP4 decode path for supported M890 query geometry.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_GREEDY_MARKOV",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Fuse greedy DSpark bias reduction and embedding lookup for "
+            "compatible full-vocabulary Markov heads on Zhenwu M890."
+        ),
     ),
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends
     # that can overlap the deferred receive with other compute; setting this to
