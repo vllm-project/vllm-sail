@@ -2,11 +2,16 @@
 # Source before importing DeepGEMM or capturing graphs. Use a fresh process for each profile.
 _dsv41_profile() {
     case "${1:-}" in
-        d16|d32|decode|prefill) ;;
-        *) echo 'Expected d16, d32, decode or prefill' >&2; return 2 ;;
+        d16|d32|decode|prefill|prefill_ep8) ;;
+        *) echo 'Expected d16, d32, decode, prefill or prefill_ep8' >&2; return 2 ;;
     esac
     local enabled=1 pf=0
-    if [[ "$1" == prefill ]]; then enabled=0; pf=1; fi
+    if [[ "$1" == prefill* ]]; then enabled=0; pf=1; fi
+    if [[ "$1" == prefill_ep8 ]]; then
+        export VLLM_SAIL_SIMULATE_UNIFORM_EXPERTS=0
+        export VLLM_SAIL_SIMULATE_ROUND_ROBIN_EXPERTS=0
+        export VLLM_MOE_ROUTING_SIMULATION_STRATEGY=
+    fi
     local key
     for key in MASK_I32 VERIFY_POS SGL_WV_O SGL_HS64 SGL_MHC_FP8 Q_NORM_FP8 GROUP_QKV GREEDY_MARKOV; do
         export "VLLM_SAIL_DSV41_${key}=$enabled"
@@ -23,7 +28,7 @@ _dsv41_profile() {
     export DG_MEGAMOE_FP4_DECODE_MAX_AVG_M=44
     case "$1" in
         d16|decode) export DG_MEGAMOE_FP4_DECODE=1 ;;
-        d32|prefill) export DG_MEGAMOE_FP4_DECODE=0 ;;
+        d32|prefill|prefill_ep8) export DG_MEGAMOE_FP4_DECODE=0 ;;
     esac
 }
 _dsv41_profile "$@" || return 2
