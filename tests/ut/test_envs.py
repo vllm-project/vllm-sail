@@ -38,6 +38,7 @@ BOOL_DEFAULTS = {
     "DSV41_REUSE_GATE_MASK": False,
     "DSV41_MASK_I32": False,
     "DSV41_VERIFY_POS": False,
+    "DSV41_SGL_MHC_FP8": False,
     "DSV41_SGL_WV_O": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,

@@ -2,8 +2,8 @@
 """Compatibility checks for DeepGEMM's optional fused projection API.
 
 Legacy JIT kernels use reciprocal multiplication and clamp all-zero rows.
-Use that rounding only for the explicit SGLang-compatible WV-O mode.
-Keep the exact-scale contract for mHC and never rewrite installed headers.
+Only opt in to the legacy SGLang rounding for individually verified consumers.
+Never rewrite the installed headers.
 """
 
 import hashlib
@@ -77,6 +77,16 @@ def output_projection():
     namespace = getattr(deep_gemm._C, "experimental", None)
     op = getattr(namespace, "v41f_wv_o_proj", None)
     return op if callable(op) else None
+
+
+@cache
+def legacy_mhc_scales():
+    return envs.VLLM_SAIL_DSV41_SGL_MHC_FP8 and _has_scales(
+        {
+            "ppu_mega_mhc.cuh": "a8574e6df7fa884524cca76009ed59d5af9956f8d9edcca5562871bcdb2e69e0"
+        },
+        extension=_SGL_WV_EXTENSION,
+    )
 
 
 @cache

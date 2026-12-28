@@ -32,6 +32,12 @@ def bind_consumers(model):
                 block.hc_ffn_fn._sail_expert = weakref.ref(expert)
         if (role == "verify" or layer.layer_id < 20) and mhc_token_scales():
             block.hc_attn_fn._sail_attention = weakref.ref(layer)
+        elif role == "verify" and 2 <= layer.layer_id <= 36 and layer.layer_id != 14:
+            from .deep_gemm_abi import legacy_mhc_scales
+
+            if legacy_mhc_scales():
+                block.hc_attn_fn._sail_attention = weakref.ref(layer)
+                block.hc_attn_fn._sail_legacy_scales = True
 
 
 def take(tensor, name, owner, stream):
@@ -75,6 +81,8 @@ def emit(kwargs):
     from .flash_projection import channelwise
 
     n = y.shape[0]
+    if getattr(fn, "_sail_legacy_scales", False) and n not in (64, 128):
+        return
     if layer._sail_flash_role == "verify":
         if not verification_batch(layer, n):
             return
