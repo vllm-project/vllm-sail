@@ -260,34 +260,38 @@ class NotifySummaryTest(unittest.TestCase):
             completed_at="2023-01-02T03:00:30Z",
         )
         current = [
-            {"jobs": [retried]},
             {"jobs": [dict(prior, id=201, run_attempt=2)]},
+            {"jobs": [retried]},
         ]
-        old = [{"jobs": [retry, prior]}]
+        old = {"jobs": [retry, prior]}
 
         def github_api(command, **_):
             endpoint = command[4]
             if endpoint.endswith("/attempts/2"):
                 return b'{"run_started_at":"2023-01-02T03:00:00Z"}'
+            self.assertIn("--paginate", command)
+            self.assertNotIn("--slurp", command)
             if "/attempts/1/jobs?" in endpoint:
                 return json.dumps(old)
             if "/attempts/2/jobs?" in endpoint:
-                return json.dumps(current)
+                return separator.join(json.dumps(page) for page in current)
             raise AssertionError(endpoint)
 
-        with (
-            patch.object(notify.subprocess, "check_output", side_effect=github_api),
-            patch.object(notify.time, "time", return_value=1672628460),
-        ):
-            jobs, elapsed = notify.run_jobs({"retry", "prior"})
-        self.assertEqual(
-            {
-                "retry": notify.JobExecution("failure", 2, 202, 30),
-                "prior": notify.JobExecution("success", 1, 101, 1800),
-            },
-            jobs,
-        )
-        self.assertEqual(60, elapsed)
+        for separator in ("", "\n"):
+            with (
+                patch.object(notify.subprocess, "check_output", side_effect=github_api),
+                patch.object(notify.time, "time", return_value=1672628460),
+            ):
+                jobs, elapsed = notify.run_jobs({"retry", "prior"})
+            self.assertEqual(
+                {
+                    "retry": notify.JobExecution("failure", 2, 202, 30),
+                    "prior": notify.JobExecution("success", 1, 101, 1800),
+                },
+                jobs,
+                f"{separator=!r}",
+            )
+            self.assertEqual(60, elapsed)
 
         def original_evidence(attempt):
             if attempt != 1:
@@ -947,21 +951,27 @@ class NotifySummaryTest(unittest.TestCase):
                         command,
                         stderr=b"gh: HTTP 502: Bad Gateway (https://api.github.com/repos/example/framework/actions/runs/123/attempts/1)\n",
                     )
+                if calls["attempt"] == 2:
+                    raise subprocess.CalledProcessError(
+                        1, command, stderr=b'Post "https://api.github.com/...": EOF\n'
+                    )
                 return b'{"run_started_at":"2023-01-02T01:00:00Z"}'
             if "/attempts/1/jobs?" in endpoint:
+                self.assertIn("--paginate", command)
+                self.assertNotIn("--slurp", command)
                 calls["jobs"] += 1
                 if calls["jobs"] == 1:
                     raise subprocess.CalledProcessError(
                         1,
                         command,
-                        output=b'[{"jobs":[{"name":"HTTP 404 check"}]}]',
+                        output=b'{"jobs":[{"name":"HTTP 404 check"}]}',
                         stderr=b"gh: HTTP 502: Bad Gateway (https://api.github.com/repos/example/framework/actions/runs/123/attempts/1/jobs?page=2)\n",
                     )
                 if calls["jobs"] == 2:
                     raise subprocess.TimeoutExpired(command, 20)
                 if calls["jobs"] == 3:
-                    return b'[{"jobs":'
-                return json.dumps([{"jobs": [job_row]}]).encode("utf-8")
+                    return b'{"jobs":'
+                return b'{"jobs":[]}\n' + json.dumps({"jobs": [job_row]}).encode()
             raise AssertionError(endpoint)
 
         with (
@@ -978,9 +988,9 @@ class NotifySummaryTest(unittest.TestCase):
             jobs,
         )
         self.assertEqual(600, elapsed)
-        self.assertEqual({"attempt": 2, "jobs": 4}, calls)
+        self.assertEqual({"attempt": 3, "jobs": 4}, calls)
         self.assertEqual(
-            [1.0, 1.0, 2.0, 4.0],
+            [1.0, 2.0, 1.0, 2.0, 4.0],
             [call.args[0] for call in mock_sleep.call_args_list],
         )
         self.assertEqual("", stderr_buf.getvalue())
@@ -1025,6 +1035,9 @@ class NotifySummaryTest(unittest.TestCase):
                 ["gh", "api"],
                 stderr=b"gh: HTTP 403: Resource not accessible by integration\n",
             ),
+            subprocess.CalledProcessError(
+                1, ["gh", "api"], stderr=b"unknown flag: --slurp\n"
+            ),
             FileNotFoundError("gh"),
         ):
             with (
@@ -1043,6 +1056,35 @@ class NotifySummaryTest(unittest.TestCase):
             self.assertIn(
                 "::warning::GitHub job metadata is incomplete.", stderr_buf.getvalue()
             )
+
+        info = b'{"run_started_at":"2023-01-02T03:00:00Z"}'
+        prior = b'{"jobs":[{"name":"atlas","conclusion":"success","started_at":null,"completed_at":null}]}'
+        for output, sleeps in (
+            (b"", 3),
+            (b" \n\t", 3),
+            (b'{"jobs":[]}trailing', 3),
+            (b'[{"jobs":[]}]', 0),
+            (b'{"jobs":[]} {}', 0),
+            (b'{"jobs":[]}\xff', 0),
+        ):
+            with (
+                self.subTest(output=output),
+                patch.object(
+                    notify.subprocess,
+                    "check_output",
+                    side_effect=[info, prior, *([output] * (sleeps + 1))],
+                ) as mock_exec,
+                patch.object(notify.time, "sleep") as mock_sleep,
+                redirect_stderr(io.StringIO()) as stderr_buf,
+            ):
+                jobs, _ = notify.run_jobs({"atlas"})
+                self.assertEqual({}, jobs)
+                self.assertEqual(3 + sleeps, mock_exec.call_count)
+                self.assertEqual(sleeps, mock_sleep.call_count)
+                self.assertIn(
+                    "::warning::GitHub job metadata is incomplete.",
+                    stderr_buf.getvalue(),
+                )
 
 
 def test_nightly_joins_reusable_jobs_and_public_recipe_summaries(tmp_path, monkeypatch):
