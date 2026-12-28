@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Source before importing DeepGEMM or capturing graphs. Use a fresh process for each profile.
+_dsv41_profile() {
+    case "${1:-}" in
+        d16|d32|decode|prefill) ;;
+        *) echo 'Expected d16, d32, decode or prefill' >&2; return 2 ;;
+    esac
+    local enabled=1 pf=0
+    if [[ "$1" == prefill ]]; then enabled=0; pf=1; fi
+    local key
+    for key in MASK_I32 VERIFY_POS SGL_WV_O SGL_HS64 SGL_MHC_FP8 Q_NORM_FP8 GROUP_QKV GREEDY_MARKOV; do
+        export "VLLM_SAIL_DSV41_${key}=$enabled"
+    done
+    for key in PREFILL_PAIR PREFILL_BLOCK COMPACT_HEAD; do
+        export "VLLM_SAIL_DSV41_${key}=$pf"
+    done
+    export DG_JIT_DISABLE_SHORTCUT_CACHE=1
+    export DG_MEGAMOE_FP4_DECODE_BM=0 DG_MEGAMOE_FP4_DECODE_BM128=0
+    export DG_MEGAMOE_FP4_DECODE_BM128_MIN_AVG_M=45 DG_MEGAMOE_FP4_DECODE_BM128_MAX_AVG_M=130
+    export DG_MEGAMOE_FP4_DECODE_REG_QUANT=1 DG_MEGAMOE_L2_PIPELINE_MIN_EXPERTS=14
+    # 32 EP ranks x 4 verification rows x top-6 / 384 experts = 2 rows per request.
+    # avg_m 32 fits W12. avg_m 64 falls back to the two-stage implementation.
+    export DG_MEGAMOE_FP4_DECODE_MAX_AVG_M=44
+    case "$1" in
+        d16|decode) export DG_MEGAMOE_FP4_DECODE=1 ;;
+        d32|prefill) export DG_MEGAMOE_FP4_DECODE=0 ;;
+    esac
+}
+_dsv41_profile "$@" || return 2
+unset -f _dsv41_profile
