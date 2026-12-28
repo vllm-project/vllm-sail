@@ -41,23 +41,48 @@ def main():
     rank = int(os.environ["RANK"])
     dest = Path(sys.argv[sys.argv.index("--output-json") + 1]).resolve().parent
     dest.mkdir(parents=True, exist_ok=True)
+    import torch
+    import torch.utils.deterministic
     from layout import load_layout
     from placement import install
+    from stable_topk import canonical
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_sail.attention.ops import mla_sparse
+    from vllm_sail.utils import deep_select
 
     bench = importlib.import_module("vllm.benchmarks.forward.main")
     original_load = GPUModelRunner.load_model
     original_case = bench.run_case
+    native = deep_select.deep_select_topk
+    assert native is mla_sparse.deep_select_topk
     prefixes, plans = load_layout(
         os.getenv("DSV41_EP_PLACEMENT"), int(os.environ["WORLD_SIZE"])
     )
     stats = dict(rank=rank, prefixes=prefixes, mapped=[])
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = False
 
     def load(self, *args, **kwargs):
         result = original_load(self, *args, **kwargs)
         assert not stats.get("checks")
         install(self, plans, rank, stats)
         return result
+
+    def choose(logits, topk, end=None, output_idx=None, indices_dtype=None):
+        if (
+            topk != 512
+            or logits.dtype != torch.bfloat16
+            or logits.shape[1] < topk
+            or end is None
+        ):
+            return native(logits, topk, end, output_idx, indices_dtype)
+        if torch.cuda.is_current_stream_capturing():
+            stats["k512"] = stats.get("k512", 0) + 1
+        block, warps = (4096, 8) if logits.shape[0] <= 128 else (1024, 4)
+        return canonical(
+            logits, topk, end, output_idx, indices_dtype, block=block, warps=warps
+        )
 
     def trial(runner, case, args, sampling_params):
         assert (
@@ -90,6 +115,8 @@ def main():
         for module, name, fn in (
             (GPUModelRunner, "load_model", load),
             (bench, "run_case", trial),
+            (mla_sparse, "deep_select_topk", choose),
+            (deep_select, "deep_select_topk", choose),
         ):
             stack.enter_context(patch.object(module, name, fn))
         runpy.run_path(str(launcher), run_name="__main__")
