@@ -243,6 +243,68 @@ __global__ void per_token_quant_fp8_persistent_kernel(const BF* x, uint8_t* out,
   }
 }
 
+// Keep the same BF16 clamp, sigmoid and product rounding on both paths.
+__device__ __forceinline__ Pack clamped_product(Pack g, const Pack& u, Pair hi,
+                                                 Pair lo, Pair& max2) {
+  Pair* gates = reinterpret_cast<Pair*>(&g);
+  const Pair* ups = reinterpret_cast<const Pair*>(&u);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    Pair gate = __hmin2(gates[j], hi);
+    Pair up = __hmin2(__hmax2(ups[j], lo), hi);
+    float a = __bfloat162float(gate.x), b = __bfloat162float(gate.y);
+#if __HGGC_ARCH__ == 150
+    Pair silu = __floats2bfloat162_rn(a * __ppu_sgmdf(a), b * __ppu_sgmdf(b));
+#else
+    Pair silu =
+        __floats2bfloat162_rn(a / (1.f + expf(-a)), b / (1.f + expf(-b)));
+#endif
+    gates[j] = __hmul2(up, silu);
+    max2 = __hmax2(max2, __habs2(gates[j]));
+  }
+  return g;
+}
+
+// SGLang SAIL #971 (8c9090eb), specialized for the 2304-wide shared expert.
+// Three packed vectors per lane stay live until the row scale is known.
+constexpr int reg_threads = 96;
+constexpr int reg_width = 2304;
+__global__ __launch_bounds__(reg_threads, 2) void silu_mul_reg_fp8(
+    const BF* x, uint8_t* out, float* scales, float limit) {
+  constexpr int steps = reg_width / (reg_threads * 8);
+  static_assert(steps * reg_threads * 8 == reg_width);
+  constexpr int num_warps = reg_threads / 32;
+  __shared__ float partial[num_warps];
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  x += int64_t(row) * 2 * reg_width;
+  auto* dst = reinterpret_cast<Bytes*>(out + int64_t(row) * reg_width);
+  const Pair hi = __float2bfloat162_rn(limit);
+  const Pair lo = __float2bfloat162_rn(-limit);
+  Pair top = __float2bfloat162_rn(0.f);
+  Pack saved[steps];
+#pragma unroll
+  for (int i = 0; i < steps; ++i) {
+    const auto* p = x + (lane + i * reg_threads) * 8;
+    saved[i] = clamped_product(read_pack(p), read_pack(p + reg_width), hi, lo,
+                               top);
+  }
+  float maximum =
+      warp_max(fmaxf(__bfloat162float(top.x), __bfloat162float(top.y)));
+  if (lane % 32 == 0) partial[lane / 32] = maximum;
+  __syncthreads();
+  // Every lane can reduce the three warp maxima without a second barrier.
+  maximum = partial[0];
+#pragma unroll
+  for (int i = 1; i < num_warps; ++i) maximum = fmaxf(maximum, partial[i]);
+  float scale = fmaxf(maximum, 1e-10f) * (1.f / 448.f);
+  if (lane == 0) scales[row] = scale;
+  float inv = __fdividef(1.f, scale);
+#pragma unroll
+  for (int i = 0; i < steps; ++i)
+    dst[lane + i * reg_threads] = quant_pack(saved[i], inv);
+}
+
 // DeepSeek V4 clamp mode of SGLang SiluMulFp8TP<256,true,false>.
 // Each thread caches its eight rounded BF16 products in shared memory.
 __global__ __launch_bounds__(
@@ -260,23 +322,8 @@ __global__ __launch_bounds__(
   float maximum = 0.f;
   for (int i = threadIdx.x; i < k / 8; i += threads) {
     Pack g = read_pack(x + i * 8), u = read_pack(x + k + i * 8);
-    Pair* gates = reinterpret_cast<Pair*>(&g);
-    const Pair* ups = reinterpret_cast<const Pair*>(&u);
     Pair max2 = __float2bfloat162_rn(0.f);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      Pair gate = __hmin2(gates[j], hi);
-      Pair up = __hmin2(__hmax2(ups[j], lo), hi);
-      float a = __bfloat162float(gate.x), b = __bfloat162float(gate.y);
-#if __HGGC_ARCH__ == 150
-      Pair silu = __floats2bfloat162_rn(a * __ppu_sgmdf(a), b * __ppu_sgmdf(b));
-#else
-      Pair silu =
-          __floats2bfloat162_rn(a / (1.f + expf(-a)), b / (1.f + expf(-b)));
-#endif
-      gates[j] = __hmul2(up, silu);
-      max2 = __hmax2(max2, __habs2(gates[j]));
-    }
+    g = clamped_product(g, u, hi, lo, max2);
     products[i] = g;
     maximum = fmaxf(maximum,
                     fmaxf(__bfloat162float(max2.x), __bfloat162float(max2.y)));
@@ -377,9 +424,22 @@ void launch_sail_row_quant(const void* input, uint8_t* q, float* scales,
       row_quant<false>
           <<<rows, threads, 0, stream>>>(x, q, scales, k, upper, limit);
   } else if (fused) {
-    silu_and_mul_post_per_token_quant_fp8_kernel<<<
-        rows, threads, k * sizeof(BF) + threads / 32 * sizeof(float), stream>>>(
-        x, q, scales, k, limit);
+    // A 256-thread CTA can cover eight rows per SM in the first wave.
+    // Keep the existing launch for short decode batches and unaligned views.
+    bool use_reg = false;
+    if (k == reg_width && rows > 312 && rows <= 131072 &&
+        (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+      const auto* prop = get_device_prop();
+      use_reg = prop->multiProcessorCount == 39 && prop->major == 8 &&
+                prop->minor == 9;
+    }
+    if (use_reg) {
+      silu_mul_reg_fp8<<<rows, reg_threads, 0, stream>>>(x, q, scales, limit);
+    } else {
+      silu_and_mul_post_per_token_quant_fp8_kernel<<<
+          rows, threads, k * sizeof(BF) + threads / 32 * sizeof(float), stream>>>(
+          x, q, scales, k, limit);
+    }
   } else {
     bool launched = false;
     if (rows >= 16 * get_device_prop()->multiProcessorCount &&
