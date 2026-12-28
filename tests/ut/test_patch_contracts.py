@@ -791,6 +791,14 @@ def test_every_unresolved_installation_has_a_feature_contract():
         # Supply the unsupported CuTeDSL export without importing its optional
         # dependencies. test_minimax_m3_ops.py exercises the package export.
         ("patch/enhancement/models/minimax_m3_ops.py", "install"),
+        # test_mooncake_ep.py checks both parallel config names and verifies
+        # that an upstream-native switch is preserved.
+        (
+            "patch/enhancement/mooncake_ep.py",
+            "install",
+            "_MODULE_FUSED_MOE",
+            "f'{parallel_cls.__name__}.use_mooncake_ep_kernels'",
+        ),
         (
             "patch/enhancement/triton_moe.py",
             "_install",

@@ -506,7 +506,8 @@ def test_do_quant_fp8_passthrough_only_for_1x128(block_shape):
             do_quant(pf, (data, scales), None, NS(block_shape=block_shape))
 
 
-def test_install_wires_backend_switches_and_manager(modules):
+@pytest.mark.parametrize("config_name", ["MoEParallelConfig", "FusedMoEParallelConfig"])
+def test_install_wires_backend_switches_and_manager(modules, config_name):
     wiring = load_patch(WIRING)
 
     @dataclasses.dataclass
@@ -524,8 +525,7 @@ def test_install_wires_backend_switches_and_manager(modules):
         def activation_format(self):
             return "orig-format"
 
-    class MoEParallelConfig:
-        pass
+    parallel_cls = type(config_name, (), {})
 
     batched_experts = object()
     modules(
@@ -539,8 +539,8 @@ def test_install_wires_backend_switches_and_manager(modules):
     )
     modules(
         "vllm.model_executor.layers.fused_moe.config",
-        MoEParallelConfig=MoEParallelConfig,
         FusedMoEConfig=FusedMoEConfig,
+        **{config_name: parallel_cls},
     )
     modules(
         "vllm.model_executor.layers.fused_moe.modular_kernel",
@@ -582,7 +582,7 @@ def test_install_wires_backend_switches_and_manager(modules):
 
     assert "mooncake_ep" in get_args(parallel.All2AllBackend)
 
-    mpc = MoEParallelConfig()
+    mpc = parallel_cls()
     mpc.use_all2all_kernels = True
     mpc.all2all_backend = "mooncake_ep"
     assert mpc.use_mooncake_ep_kernels is True
