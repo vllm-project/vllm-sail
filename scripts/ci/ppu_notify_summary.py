@@ -457,29 +457,48 @@ def run_jobs(expected):
             pages = api(
                 f"{route}/{number}/jobs?per_page=100", "--paginate", paginated=True
             )
-            seen = set()
+            attempt_jobs, seen_ids = [], set()
+            max_total_count = 0
             for page in pages:
                 if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
                     raise TypeError("Expected jobs page")
+                total_count = page.get("total_count")
+                if type(total_count) is not int or total_count < 0:
+                    raise ValueError("Invalid job count")
+                max_total_count = max(max_total_count, total_count)
                 for job in page["jobs"]:
-                    name = job["name"]
-                    if name not in expected:
-                        continue
-                    if name in seen:
-                        raise ValueError("Ambiguous job name")
-                    seen.add(name)
-                    # Partial reruns can copy prior jobs with new IDs and attempt
-                    # numbers. Their original execution timestamps are retained.
-                    timestamps = job["started_at"], job["completed_at"]
-                    if executions.get(name) == timestamps:
-                        continue
-                    executions[name] = timestamps
-                    jobs[name] = JobExecution(
-                        job["conclusion"],
-                        number,
-                        job.get("id"),
-                        job_duration(*timestamps),
-                    )
+                    if not isinstance(job, dict):
+                        raise TypeError("Expected job object")
+                    job_id = job.get("id")
+                    if job_id is not None:
+                        if job_id in seen_ids:
+                            raise ValueError("Duplicate job ID")
+                        seen_ids.add(job_id)
+                    attempt_jobs.append(job)
+            # Check the whole attempt before selecting notification jobs.
+            if len(attempt_jobs) < max_total_count:
+                raise ValueError("Missing jobs pages")
+
+            seen = set()
+            for job in attempt_jobs:
+                name = job["name"]
+                if name not in expected:
+                    continue
+                if name in seen:
+                    raise ValueError("Ambiguous job name")
+                seen.add(name)
+                # Partial reruns can copy prior jobs with new IDs and attempt
+                # numbers. Their original execution timestamps are retained.
+                timestamps = job["started_at"], job["completed_at"]
+                if executions.get(name) == timestamps:
+                    continue
+                executions[name] = timestamps
+                jobs[name] = JobExecution(
+                    job["conclusion"],
+                    number,
+                    job.get("id"),
+                    job_duration(*timestamps),
+                )
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         # A later snapshot could contain a failure that supersedes an old pass.
         jobs.clear()
