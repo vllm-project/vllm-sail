@@ -321,6 +321,21 @@ def _call_fused(
 
             if fp4_direct_requested(kwargs):
                 return decode_fp4_direct(api, **kwargs)
+        if (
+            float_decode
+            and getattr(ppu_envs, "VLLM_SAIL_DSV41_HS64", False)
+            and not ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT
+            and getattr(api, "DECODE_METADATA_ABI", None) in (None, 0)
+            and callable(getattr(api, "decode", None))
+        ):
+            from .flash_dispatch import verification_batch
+
+            layer = metadata_inputs[0]
+            q = kwargs["q"]
+            if verification_batch(layer, q.shape[0]):
+                from .hs64_kv import compact_target
+
+                kwargs = compact_target(layer, kwargs)
         if float_decode and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE:
             if getattr(api, "DECODE_METADATA_ABI", None) != 1:
                 logger.warning_once(
@@ -1053,6 +1068,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 self._sail_target_layers = hf.num_hidden_layers
                 self._sail_flash_target = 0 <= self.layer_id < self._sail_target_layers
                 self._sail_decode_width = decode_width(config)
+                scheduler = config.scheduler_config
+                self._sail_hs64_capacity = min(
+                    scheduler.max_num_batched_tokens,
+                    scheduler.max_num_seqs * (self._sail_decode_width or 1),
+                )
+                self._sail_index_topk = getattr(hf, "index_topk", 0)
                 self._sail_replay_start = max(
                     getattr(hf, "kv_source_layer_ids", None)
                     or [self._sail_target_layers]
