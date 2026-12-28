@@ -356,6 +356,23 @@ def _channelwise_fp8(group):
 
 def verify_checkpoint_precision(resolved, checkpoint):
     """Check the mounted export and return its bounded prefix replay window."""
+    if resolved["model_id"] == "Qwen/Qwen4-35B-A3B":
+        config = json.loads((checkpoint / "config.json").read_text())
+        text = config.get("text_config") or {}
+        quant = (
+            config.get("quantization_config") or text.get("quantization_config") or {}
+        )
+        if (
+            resolved["precision"] != "fp8"
+            or config.get("model_type") != "qwen4_moe"
+            or quant.get("quant_method") != "fp8"
+            or quant.get("weight_block_size") != [128, 128]
+            or text.get("num_hidden_layers") != 40
+            or text.get("indexer_compress_ratio") != 4
+            or text.get("indexer_budget") != 2048
+        ):
+            raise ValueError("Expected a Qwen4-35B-A3B block FP8 checkpoint with QSA")
+        return 0
     if resolved["model_id"] == "zai-org/GLM-5.3-Flash":
         config = json.loads((checkpoint / "config.json").read_text())
         text = config.get("text_config") or {}
