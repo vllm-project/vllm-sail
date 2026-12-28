@@ -60,3 +60,9 @@ def test_forward_cast_isolation(monkeypatch):
     assert cast(1, "slots") is not again
     cuda.is_current_stream_capturing = lambda: False
     assert cast(0) is not cast(0)
+
+
+def test_compact_replay_refuses_unknown_body():
+    fns = _helpers("compact_head.py", ["_head", "_replay"], dict(ast=ast))
+    for name in ("_head", "_replay"):
+        assert not fns[name](ast.parse("def fn(): return None").body[0])
