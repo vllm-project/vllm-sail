@@ -321,6 +321,20 @@ def _call_fused(
 
             if fp4_direct_requested(kwargs):
                 return decode_fp4_direct(api, **kwargs)
+        if (
+            float_decode
+            and getattr(ppu_envs, "VLLM_SAIL_DSV41_SGL_HS64", False)
+            and not ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT
+            and getattr(api, "DECODE_METADATA_ABI", None) != 1
+        ):
+            from .flash_dispatch import verification_batch
+
+            layer = metadata_inputs[0]
+            q = kwargs["q"]
+            if q.shape[0] in (64, 128) and verification_batch(layer, q.shape[0]):
+                from .hs64_kv import compact_target
+
+                kwargs = compact_target(layer, kwargs)
         if float_decode and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE:
             if getattr(api, "DECODE_METADATA_ABI", None) != 1:
                 logger.warning_once(

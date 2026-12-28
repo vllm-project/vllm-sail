@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 # ---------------------------------------------------------------------------
 if TYPE_CHECKING:
     PPU_SDK: str = "/usr/local/PPU_SDK"
+    VLLM_SAIL_DSV41_SGL_HS64: bool = False
     VLLM_SAIL_DSV41_REUSE_TOPK: bool = False
     VLLM_SAIL_DSV41_REUSE_POSITIONS: bool = False
     VLLM_SAIL_MEGA_ATTN_BLOCK64: bool = False
@@ -117,6 +118,7 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
+    VLLM_PPU_DSV41_SGL_HS64: bool = False
     VLLM_PPU_DSV41_REUSE_TOPK: bool = False
     VLLM_PPU_DSV41_REUSE_POSITIONS: bool = False
     VLLM_PPU_MEGA_ATTN_BLOCK64: bool = False
@@ -468,6 +470,12 @@ def _sha1_commit_spec(
 
 
 ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
+    _bool_spec(
+        "VLLM_SAIL_DSV41_SGL_HS64",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Use compact HS64 KV inputs for eligible M890 DP32 DSpark verification on FlashMLA 1224.",
+    ),
     _bool_spec(
         "VLLM_SAIL_DSV41_REUSE_TOPK",
         section="DeepSeek V4.1",
