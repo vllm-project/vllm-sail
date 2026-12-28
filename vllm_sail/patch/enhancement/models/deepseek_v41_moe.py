@@ -87,6 +87,18 @@ def _init(self, vllm_config, *args, **kwargs):
     from vllm_sail.models.deepseek_v41.flash_dispatch import overlap_role
 
     self._sail_role = overlap_role(vllm_config, prefix)
+    if (
+        getattr(envs, "VLLM_SAIL_DSV41_MASK_I32", False)
+        and self._sail_role == "target"
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability(89)
+        and self.use_native_mega_moe
+        and not self.use_mega_gate
+        and self.gate.tid2eid is None
+    ):
+        from vllm_sail.models.deepseek_v41.masked_route import mask_route
+
+        self.experts._sail_mask_route = mask_route
     draft = (
         self._sail_role == "draft"
         and envs.VLLM_SAIL_DSPARK_SHARED_OVERLAP
