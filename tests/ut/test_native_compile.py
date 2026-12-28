@@ -824,6 +824,8 @@ def test_extension_options_survive_torch_config(
     prefix = "SAIL_" if sail_layout else ""
     namespace = "sail::" if sail_layout else ""
     pipeline = "__hggc_pipeline" if sail_layout else "__pipeline"
+    bf16 = "__hg_" if sail_layout else "__"
+    make_pair = "__hg_make_bfloat162" if sail_layout else "make_bfloat162"
     (root / "cub/block").mkdir(parents=True)
     (root / "cub/util_namespace.cuh").write_text(
         "#pragma once\n"
@@ -887,6 +889,12 @@ def test_extension_options_survive_torch_config(
         "#include <thrust/complex.h>\nusing Complex = thrust::complex<float>;\n"
         "#include <cooperative_groups.h>\n#include <cooperative_groups/reduce.h>\n"
         "#include <hggc_pipeline_primitives.h>\n"
+        f"constexpr float {bf16}bfloat162float(int x) {{ return x; }}\n"
+        f"constexpr int {bf16}float2bfloat16_rn(float x) {{ return int(x); }}\n"
+        f"constexpr int {bf16}bfloat16_as_ushort(int x) {{ return x; }}\n"
+        f"constexpr int {make_pair}(int x, int y) {{ return x + y; }}\n"
+        "static_assert(__bfloat162float(__float2bfloat16_rn(1.f)) == 1.f);\n"
+        "static_assert(make_bfloat162(__bfloat16_as_ushort(1), 2) == 3);\n"
         "static_assert(CUB_VERSION == 200800);\n"
         "using Scan = cub::Scan;\n"
         "namespace cg = cooperative_groups;\nusing Group = cg::Group;\n"
