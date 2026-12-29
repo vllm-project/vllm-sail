@@ -17,7 +17,9 @@ def test_unsupported_page_geometry_uses_original_scorer(monkeypatch, pages):
     score = function(OPS + "page_prune.py", "score_pages", {"sail_envs": envs})
     q = NS(is_cuda=True, shape=(2, 1, 32, 128), ndim=4)
     tables = NS(shape=(2, pages), ndim=2)
-    assert score(q, None, q, None, tables, object(), 8, pages * 64, 512, "auto") is None
+    assert (
+        score(q, None, q, None, tables, object(), 8, pages * 64, 512, "auto", 7) is None
+    )
 
 
 def test_disabled_fast_paths_do_not_inspect_inputs(monkeypatch):
@@ -26,7 +28,7 @@ def test_disabled_fast_paths_do_not_inspect_inputs(monkeypatch):
     ns = {"sail_envs": envs}
     score = function(OPS + "page_prune.py", "score_pages", ns)
     mask = function(OPS + "valid_mask.py", "try_valid_mask", ns)
-    assert score(None, None, None, None, None, None, 8, 4096, 512, "auto") is None
+    assert score(None, None, None, None, None, None, 8, 4096, 512, "auto", 7) is None
     assert not mask(None, None, None, 8, 1, 512)
 
 

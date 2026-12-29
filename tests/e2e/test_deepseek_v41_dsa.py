@@ -220,8 +220,15 @@ def test_int8_prefill_logits_against_dequantized_fp32(runtime, clean):
         starts.cuda(),
         ends.cuda(),
     )
-    result = deep_gemm.int8_mqa_logits(*args, clean_logits=clean).cpu()
-    again = deep_gemm.int8_mqa_logits(*args, clean_logits=clean).cpu()
+
+    # The INT8 interface only guarantees values inside the visible range.
+    # Check the unsupported flag explicitly rather than reading the tail.
+    if clean:
+        with pytest.raises(RuntimeError, match="clean_logits=True is not supported"):
+            deep_gemm.int8_mqa_logits(*args, clean_logits=True)
+        return
+    result = deep_gemm.int8_mqa_logits(*args, clean_logits=False).cpu()
+    again = deep_gemm.int8_mqa_logits(*args, clean_logits=False).cpu()
     expected, magnitude = logits_cpu(q, k, qs, ks, weights)
     assert result.shape == expected.shape and result.dtype == torch.float32
     for row, (start, end) in enumerate(
@@ -231,9 +238,6 @@ def test_int8_prefill_logits_against_dequantized_fp32(runtime, clean):
             result[row, start:end], expected[row, start:end], magnitude[row, start:end]
         )
         assert torch.equal(result[row, start:end], again[row, start:end])
-        if clean:
-            assert torch.isneginf(result[row, :start]).all()
-            assert torch.isneginf(result[row, end:]).all()
 
 
 def allocate_model_indexer_cache(ratio, shared, blocks):
@@ -254,6 +258,9 @@ def allocate_model_indexer_cache(ratio, shared, blocks):
         compress_ratio=ratio,
         cache_config=SimpleNamespace(block_size=128),
         sparse_logits=False,
+        rocm_mxfp4=False,
+        n_head=32,
+        q_head_dim=128,
     )
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="fp8_ds_mla"),
@@ -261,9 +268,9 @@ def allocate_model_indexer_cache(ratio, shared, blocks):
             hf_text_config=SimpleNamespace(index_n_heads=32, index_head_dim=128)
         ),
     )
-    spec = DeepseekV4IndexerCache.get_kv_cache_spec(layer, config)
+    spec = DeepseekV4IndexerCache.get_kv_cache_config(layer, config).spec
     backend = DeepseekV4IndexerCache.get_attn_backend(layer)
-    kernel_block = select_common_block_size(spec.block_size, [backend])
+    kernel_block = select_common_block_size(spec.block_size, [backend], [spec])
     assert spec.block_size == kernel_block == 64 * ratio
     layers = ["before", "indexer", "after"] if shared else ["indexer"]
     stride = spec.page_size_bytes * len(layers)
@@ -311,7 +318,7 @@ def test_int8_paged_logits_and_native_gather(runtime, shared, ratio):
     backing.copy_(host)
     table_gpu, context = table.cuda(), lengths[:, None].cuda()
     schedule = deep_gemm.get_paged_mqa_logits_metadata(
-        context, block_size, get_num_sms(), (1, 32, 128, 1)
+        context, block_size, get_num_sms(), (1, 32, 128, q.dtype)
     )
     args = (
         q[:, None].cuda(),
@@ -422,12 +429,170 @@ def test_native_topk_causal_bounds_and_ties(runtime, decode, ties):
     assert torch.equal(device_logits.cpu(), logits)
 
 
+def _check_paged_topk(reference, ends, indices):
+    """Allow ties, including masked -inf entries when fewer than k survive."""
+    k = indices.size(1)
+    assert (indices >= -1).all()
+    assert (indices < ends[:, None]).all()
+    assert torch.equal((indices >= 0).sum(1), ends.clamp(max=k))
+    ordered = indices.sort(1).values
+    assert ((ordered[:, 1:] < 0) | (ordered[:, 1:] != ordered[:, :-1])).all()
+    selected = reference.gather(1, indices.long().clamp_min(0))
+    selected.masked_fill_(indices < 0, -torch.inf)
+    assert torch.equal(
+        selected.sort(1, descending=True).values, reference.topk(k).values
+    )
+
+
+@pytest.mark.cap80
+@pytest.mark.parametrize(
+    "rows,width,k,steps",
+    [
+        (16, 8192, 512, 1),
+        (36, 32768, 1024, 4),
+        (68, 131072, 2048, 4),
+        (16, 524288, 512, 4),
+    ],
+)
+def test_int8_page_prune_matches_dense_topk(
+    runtime, monkeypatch, rows, width, k, steps
+):
+    mla, deep_gemm = runtime
+    gen = torch.Generator().manual_seed(41022)
+    pages = width // 64
+    q, keys, qs, ks, weights = logits_inputs(rows, width)
+    # Physical pages contain two planes, not one scale interleaved per token.
+    cache = (
+        torch.cat(
+            [
+                keys.view(torch.uint8).reshape(pages, -1),
+                ks.view(torch.uint8).reshape(pages, -1),
+            ],
+            dim=1,
+        )
+        .reshape(pages, 64, 1, 132)
+        .cuda()
+    )
+    q, weights = q[:, None].cuda(), (weights * qs).cuda()
+    tables = torch.stack(
+        [torch.randperm(pages, generator=gen) for _ in range(rows // steps)]
+    ).int()
+    ends = torch.randint(width + 1, (rows,), generator=gen, dtype=torch.int32)
+    ends[:16] = torch.tensor(
+        [
+            0,
+            1,
+            63,
+            64,
+            65,
+            k - 1,
+            k,
+            k + 1,
+            2047,
+            2048,
+            2049,
+            4095,
+            4096,
+            4097,
+            width - 1,
+            width,
+        ]
+    )
+    native = ends.view(-1, steps).clone()
+    counts = torch.full((rows // steps,), steps, dtype=torch.int32)
+    if steps == 4 and rows > 16:
+        # Native MTP metadata is right aligned. Packed queries are left
+        # aligned, with no valid tokens in the last two rows.
+        counts[-1] = 2
+        native[-1] = torch.tensor([0, 0, 2048, 2049])
+        ends[-4:] = torch.tensor([2048, 2049, 0, 0])
+    ctx, tables, _ = mla._paged_decode_rows(
+        native.cuda(),
+        tables.cuda(),
+        counts.cuda(),
+        steps,
+        None,
+        need_request_ids=False,
+    )
+    assert torch.equal(ctx.cpu().flatten(), ends)
+    # Leave holes between groups of selected pages. Include duplicates,
+    # padding, overflow, an empty candidate row and a partial last page.
+    ids = torch.randint(
+        width // BLOCK_SIZE, (rows, 2048), generator=gen, dtype=torch.int32
+    )
+    ids = (ids // 32) * 32 + ids % 16
+    ids[5:8, : k // BLOCK_SIZE] = torch.arange(k // BLOCK_SIZE)
+    ids[:, -5:] = torch.tensor([-1, 0, 0, 256, width // BLOCK_SIZE])
+    ids[11].fill_(-1)
+    ids[14, 0] = (width - 2) // BLOCK_SIZE
+    ids = ids.cuda()
+    hidden = torch.arange(width)[None, :] >= ends[:, None]
+    hidden_device = hidden.cuda()
+    workspace = torch.empty(
+        mla.RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"
+    )
+    reference = None
+    for prune, prefix in [(False, False), (False, True), (True, False)]:
+        monkeypatch.setenv("VLLM_SAIL_DSA_PAGE_PRUNE", str(int(prune)))
+        monkeypatch.setenv("VLLM_SAIL_DSA_VALID_MASK", str(int(prefix)))
+        scores, pruned = mla._int8_decode_logits(
+            q,
+            cache,
+            weights,
+            ctx,
+            tables,
+            None,
+            ids,
+            BLOCK_SIZE,
+            width,
+            k,
+            "torch",
+            deep_gemm.get_num_sms(),
+        )
+        assert pruned == prune
+        if not pruned:
+            masked = mla.try_valid_mask(scores, ctx.flatten(), ids, BLOCK_SIZE, 1, k)
+            assert masked == prefix
+            if not masked:
+                mla._filter_candidates(
+                    scores, None, ctx.flatten(), ids, BLOCK_SIZE, False
+                )
+        actual = scores.cpu().masked_fill_(hidden, -torch.inf)
+        if reference is None:
+            reference = actual
+            assert torch.isfinite(reference[14, width - 2])
+            assert torch.isfinite(reference[15, -1])
+        else:
+            assert torch.equal(actual, reference)
+        # clean_logits=False leaves the hidden tail unspecified. Make a
+        # length-blind consumer choose the wrong token even on short rows.
+        scores.masked_fill_(hidden_device, torch.inf)
+        indices = torch.full((rows, k), -2, device="cuda", dtype=torch.int32)
+        torch.ops._C.persistent_topk(
+            scores, ctx.view(-1, steps), indices, workspace, k, width
+        )
+        _check_paged_topk(reference, ends, indices.cpu())
+
+
 def test_reference_contract_cpu(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Device initialization is forbidden in the CPU oracle")
 
     monkeypatch.setattr(torch.cuda, "_lazy_init", forbidden)
     monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", forbidden)
+    ref = torch.tensor(
+        [[4.0, 4.0, -torch.inf, -torch.inf], [2.0, -torch.inf, -torch.inf, -torch.inf]]
+    )
+    ends = torch.tensor([3, 1])
+    _check_paged_topk(ref, ends, torch.tensor([[1, 0], [0, -1]]))
+    for bad in (
+        [[0, 0], [0, -1]],
+        [[1, 2], [0, -1]],
+        [[1, 0], [1, -1]],
+        [[1, 0], [-1, -1]],
+    ):
+        with pytest.raises(AssertionError):
+            _check_paged_topk(ref, ends, torch.tensor(bad))
     logits = torch.arange(64).float().reshape(2, 32)
     starts = torch.tensor([0, 8])
     ends = torch.tensor([9, 25])

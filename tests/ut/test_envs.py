@@ -724,6 +724,37 @@ def test_environment_reference_covers_all_declared_variables(monkeypatch) -> Non
 
 
 @pytest.mark.parametrize(
+    "setting,value,kv,fused",
+    [
+        ("VLLM_SAIL_V41_KV_LAYOUT", "v41", True, False),
+        ("SAIL_V41_MEGA_ATTN", "0", False, False),
+        ("VLLM_SAIL_V41_MEGA_ATTN", "1", True, True),
+    ],
+)
+def test_combined_options_do_not_create_explicit_flags(
+    monkeypatch, setting, value, kv, fused
+):
+    monkeypatch.setenv(setting, value)
+    assert envs.is_set(setting)
+    assert envs.VLLM_SAIL_PPU_KV_MXFP8 is kv
+    assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is fused
+    assert not envs.is_set("VLLM_SAIL_PPU_KV_MXFP8")
+    assert not envs.is_set("VLLM_PPU_PPU_KV_MXFP8")
+    assert not envs.is_set("VLLM_SAIL_FUSED_NORM_ROPE_ATTN")
+    monkeypatch.setenv("VLLM_PPU_PPU_KV_MXFP8", "0")
+    assert envs.is_set("VLLM_SAIL_PPU_KV_MXFP8")
+    assert envs.VLLM_SAIL_PPU_KV_MXFP8 is kv
+
+
+def test_is_set_does_not_resolve_conflicting_layout(monkeypatch):
+    monkeypatch.setenv("VLLM_SAIL_V41_MEGA_ATTN", "1")
+    monkeypatch.setenv("VLLM_SAIL_V41_KV_LAYOUT", "v4")
+    assert not envs.is_set("VLLM_SAIL_PPU_KV_MXFP8")
+    with pytest.raises(ValueError, match="VLLM_SAIL_V41_KV_LAYOUT"):
+        _ = envs.VLLM_SAIL_PPU_KV_MXFP8
+
+
+@pytest.mark.parametrize(
     "value,enabled,layout", [("0", False, "v4"), ("1", True, "v41")]
 )
 def test_v41_mega_attention_selects_consistent_service_layout(

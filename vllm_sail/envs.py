@@ -195,6 +195,15 @@ def _env_names(name: str) -> tuple[str, ...]:
 
 
 def _read_env(name: str) -> tuple[str, str | None]:
+    """Read explicit environment entries only, including registered aliases."""
+    for candidate in _env_names(name):
+        raw = os.getenv(candidate)
+        if raw is not None:
+            return candidate, raw
+    return name, None
+
+
+def _effective_bool(name: str) -> str | None:
     # A service owns one KV format, including any mixed prefill/decode batches.
     if name in ("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "VLLM_SAIL_PPU_KV_MXFP8"):
         switch = environment_variables["VLLM_SAIL_V41_MEGA_ATTN"]()
@@ -205,14 +214,10 @@ def _read_env(name: str) -> tuple[str, str | None]:
                 raise ValueError(
                     f"VLLM_SAIL_V41_MEGA_ATTN={switch} requires VLLM_SAIL_V41_KV_LAYOUT={expected}"
                 )
-            return "VLLM_SAIL_V41_MEGA_ATTN", switch
+            return switch
         if name == "VLLM_SAIL_PPU_KV_MXFP8" and layout is not None:
-            return "VLLM_SAIL_V41_KV_LAYOUT", "1" if layout == "v41" else "0"
-    for candidate in _env_names(name):
-        raw = os.getenv(candidate)
-        if raw is not None:
-            return candidate, raw
-    return name, None
+            return "1" if layout == "v41" else "0"
+    return _read_env(name)[1]
 
 
 def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
@@ -224,7 +229,7 @@ def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
     """
 
     def _get() -> bool:
-        _, raw = _read_env(name)
+        raw = _effective_bool(name)
         if raw is None:
             return default() if callable(default) else default
         return raw.strip().lower() in _TRUTHY

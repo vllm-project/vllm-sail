@@ -483,6 +483,7 @@ def ppu_sparse_attn_indexer(
                 decode_weights = pack_seq_triton(
                     decode_weights, decode_lens, pad_value=0
                 ).reshape(num_padded_tokens, -1)
+            num_sms = get_num_sms()
             contexts, tables, request_ids, schedule = _paged_decode_inputs(
                 attn_metadata_narrowed,
                 seq_lens,
@@ -493,6 +494,7 @@ def ppu_sparse_attn_indexer(
                 head_dim,
                 q_dtype,
                 use_fp4_cache,
+                num_sms,
             )
             flat_q = padded_q_quant_cast.reshape(
                 num_padded_tokens, 1, *padded_q_quant_cast.shape[2:]
@@ -515,7 +517,7 @@ def ppu_sparse_attn_indexer(
                     indices=request_ids,
                 )
             elif q_dtype == torch.int8:
-                logits = None
+                choices = None
                 if (
                     candidate_blocks is not None
                     and not candidate_write
@@ -525,30 +527,21 @@ def ppu_sparse_attn_indexer(
                     and decode_weights.dtype == torch.float32
                     and topk_tokens in (512, 1024, 2048)
                 ):
-                    logits = score_pages(
-                        flat_q,
-                        kv_cache,
-                        decode_weights,
-                        contexts,
-                        tables,
-                        candidate_blocks[:num_decode_tokens],
-                        candidate_block_size,
-                        max_model_len,
-                        topk_tokens,
-                        topk_backend,
-                    )
-                pages_scored = logits is not None
-                if not pages_scored:
-                    logits = int8_paged_mqa_logits(
-                        flat_q,
-                        kv_cache,
-                        decode_weights,
-                        contexts,
-                        tables,
-                        schedule,
-                        max_model_len=max_model_len,
-                        clean_logits=False,
-                    )
+                    choices = candidate_blocks[:num_decode_tokens]
+                logits, pages_scored = _int8_decode_logits(
+                    flat_q,
+                    kv_cache,
+                    decode_weights,
+                    contexts,
+                    tables,
+                    schedule,
+                    choices,
+                    candidate_block_size,
+                    max_model_len,
+                    topk_tokens,
+                    topk_backend,
+                    num_sms,
+                )
             elif q_dtype == torch.float8_e4m3fn:
                 logits = fp8_paged_mqa_logits(
                     flat_q,
@@ -693,10 +686,18 @@ def _use_deep_select(logits, topk, backend):
 
 
 def _paged_decode_inputs(
-    step, seq_lens, decode_lens, next_n, page_size, heads, head_dim, q_dtype, fp4
+    step,
+    seq_lens,
+    decode_lens,
+    next_n,
+    page_size,
+    heads,
+    head_dim,
+    q_dtype,
+    fp4,
+    num_sms,
 ):
-    """Reuse a schedule only for the matching builder-owned decode layout."""
-    num_sms = get_num_sms()
+    """Reuse a compatible schedule. Defer an INT8 miss until page selection."""
     geometry = (1, heads, head_dim, torch.int8 if fp4 else q_dtype)
     metadata = step.decode
     tables = metadata.block_table
@@ -744,10 +745,62 @@ def _paged_decode_inputs(
         metadata.per_req_decode_lens,
         need_request_ids=fp4,
     )
+    if not fp4 and q_dtype == torch.int8:
+        return contexts, tables, None, None
     schedule = get_paged_mqa_logits_metadata(
         contexts, page_size, num_sms, geometry, indices=request_ids if fp4 else None
     )
     return contexts, tables, request_ids if fp4 else None, schedule
+
+
+def _int8_decode_logits(
+    q,
+    cache,
+    weights,
+    contexts,
+    tables,
+    schedule,
+    choices,
+    block_size,
+    width,
+    topk,
+    backend,
+    num_sms,
+):
+    """Build at most one schedule for the lengths actually used by the scorer."""
+    if choices is not None:
+        logits = score_pages(
+            q,
+            cache,
+            weights,
+            contexts,
+            tables,
+            choices,
+            block_size,
+            width,
+            topk,
+            backend,
+            num_sms,
+        )
+        if logits is not None:
+            return logits, True
+
+    if schedule is None:
+        geometry = (1, q.shape[-2], q.shape[-1], q.dtype)
+        schedule = get_paged_mqa_logits_metadata(
+            contexts, cache.shape[1], num_sms, geometry, indices=None
+        )
+    logits = int8_paged_mqa_logits(
+        q,
+        cache,
+        weights,
+        contexts,
+        tables,
+        schedule,
+        max_model_len=width,
+        clean_logits=False,
+    )
+    return logits, False
 
 
 def _paged_decode_rows(

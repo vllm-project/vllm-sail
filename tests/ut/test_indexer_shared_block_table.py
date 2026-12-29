@@ -143,30 +143,76 @@ def test_int8_decode_layers_reuse_matching_schedule(page_size, num_sms, padding)
     )
     calls = []
 
-    def rebuild(*args, indices):
-        assert indices is None
-        calls.append("rebuild")
+    def rebuild(lengths, size, sms, geometry, indices):
+        assert lengths is contexts and size == page_size and sms == num_sms
+        assert geometry == (1, 64, 128, "int8") and indices is None
+        calls.append("dense")
         return "rebuilt"
 
-    inputs = function(
-        "vllm_sail/attention/ops/mla_sparse.py",
-        "_paged_decode_inputs",
-        {
-            "torch": NS(int8="int8"),
-            "current_platform": NS(
-                is_ppu=lambda: True, is_device_capability=lambda cap: cap == (8, 0)
-            ),
-            "get_num_sms": lambda: num_sms,
-            "_paged_decode_rows": lambda *args, **kwargs: (contexts, tables, None),
-            "get_paged_mqa_logits_metadata": rebuild,
-        },
-    )
+    def score(*args, **kwargs):
+        assert args[5] is schedule if reuse else args[5] == "rebuilt"
+        return "logits"
+
+    def prune(*args):
+        assert args[-1] == num_sms
+        if args[5] == "supported":
+            calls.append("compact")
+            return "pruned"
+        return None
+
+    path = "vllm_sail/attention/ops/mla_sparse.py"
+    ns = {
+        "torch": NS(int8="int8"),
+        "current_platform": NS(
+            is_ppu=lambda: True, is_device_capability=lambda cap: cap == (8, 0)
+        ),
+        "_paged_decode_rows": lambda *args, **kwargs: (contexts, tables, None),
+        "get_paged_mqa_logits_metadata": rebuild,
+        "int8_paged_mqa_logits": score,
+        "score_pages": prune,
+    }
+    inputs = function(path, "_paged_decode_inputs", ns)
+    logits = function(path, "_int8_decode_logits", ns)
     reuse = (page_size, num_sms, padding) == (64, 7, False)
-    for _ in range(2):
-        assert inputs(
-            step, contexts, NS(shape=(3,)), 1, page_size, 64, 128, "int8", False
-        ) == (contexts, tables, None, schedule if reuse else "rebuilt")
-    assert calls == ([] if reuse else ["rebuild"] * 2)
+    q = NS(shape=(3, 1, 64, 128), dtype="int8")
+    cache = NS(shape=(12, page_size))
+    for choices in (None, "fallback", "supported"):
+        calls.clear()
+        lengths, blocks, ids, plan = inputs(
+            step,
+            contexts,
+            NS(shape=(3,)),
+            1,
+            page_size,
+            64,
+            128,
+            "int8",
+            False,
+            num_sms,
+        )
+        assert lengths is contexts and blocks is tables and ids is None
+        assert plan is (schedule if reuse else None)
+        assert not calls
+        result = logits(
+            q,
+            cache,
+            None,
+            lengths,
+            blocks,
+            plan,
+            choices,
+            8,
+            4096,
+            512,
+            "torch",
+            num_sms,
+        )
+        if choices == "supported":
+            assert result == ("pruned", True)
+            assert calls == ["compact"]
+        else:
+            assert result == ("logits", False)
+            assert calls == ([] if reuse else ["dense"])
 
 
 @pytest.mark.parametrize("fp4", [False, True])
@@ -241,7 +287,6 @@ def test_m890_decode_layers_reuse_matching_schedule_and_ids(fp4, mismatch):
             "current_platform": NS(
                 is_ppu=lambda: True, is_device_capability=lambda cap: cap == 89
             ),
-            "get_num_sms": lambda: 8 if mismatch == "cu" else 7,
             "_paged_decode_rows": flatten,
             "get_paged_mqa_logits_metadata": rebuild,
         },
@@ -261,6 +306,7 @@ def test_m890_decode_layers_reuse_matching_schedule_and_ids(fp4, mismatch):
             128,
             "fp8",
             fp4,
+            8 if mismatch == "cu" else 7,
         )
         assert used == (
             contexts,

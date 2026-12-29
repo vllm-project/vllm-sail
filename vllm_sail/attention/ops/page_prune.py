@@ -79,7 +79,9 @@ def _restore_scores(scores, ctx, bits, back):
     )
 
 
-def score_pages(q, cache, weights, ctx, tables, choices, bs, width, topk, backend):
+def score_pages(
+    q, cache, weights, ctx, tables, choices, bs, width, topk, backend, num_sms
+):
     if (
         not sail_envs.VLLM_SAIL_DSA_PAGE_PRUNE
         or bs != 8
@@ -115,7 +117,6 @@ def score_pages(q, cache, weights, ctx, tables, choices, bs, width, topk, backen
     if not n or n > 4096 or n & (n - 1):
         return None
     from vllm_sail.utils.deep_gemm import (
-        get_num_sms,
         get_paged_mqa_logits_metadata,
         int8_paged_mqa_logits,
     )
@@ -134,7 +135,7 @@ def score_pages(q, cache, weights, ctx, tables, choices, bs, width, topk, backen
     _mark[(rows,)](choices, bits, choices.stride(0), pages, n)
     _pack[(rows,)](tables, ctx, bits, packed, lengths, back, pages, num_warps=8)
     geom = (1, q.shape[-2], q.shape[-1], q.dtype)
-    plan = get_paged_mqa_logits_metadata(lengths, 64, get_num_sms(), geom, indices=None)
+    plan = get_paged_mqa_logits_metadata(lengths, 64, num_sms, geom, indices=None)
     scores = int8_paged_mqa_logits(
         q,
         cache,

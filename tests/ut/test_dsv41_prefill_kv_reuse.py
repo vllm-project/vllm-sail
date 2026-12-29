@@ -119,6 +119,12 @@ def prefill(gate, modules, monkeypatch):
 
     def combine(topk, *args, out):
         state.topks.append(topk.values())
+        if state.row_inputs:
+            for i in range(topk.shape[0]):
+                value = topk[i].values()[0]
+                out[0][i].fill_(value)
+                out[1][i].fill_(value + 1)
+            return out
         out[0].fill_(topk.values()[0])
         out[1].fill_(1)
         return out
@@ -127,6 +133,15 @@ def prefill(gate, modules, monkeypatch):
         state.inputs.append((kwargs["kv"].values(), kwargs["indices"].values()))
         assert kwargs["num_per_channels"] == (-4096 if state.int8 else 32)
         data, scale = buffers(kwargs["q"].shape[0])
+        if state.row_inputs:
+            for i in range(kwargs["q"].shape[0]):
+                query = kwargs["q"][i].values()[0]
+                pos = kwargs["token_positions"][i].values()[0]
+                index = kwargs["indices"][i].values()[0]
+                length = kwargs["topk_length"][i].values()[0]
+                data[i].fill_(10 * query + pos)
+                scale[i].fill_(10 * index + length)
+            return data, scale, None, None
         data.fill_(kwargs["kv"].values()[0])
         scale.fill_(1)
         return data, scale, None, None
@@ -173,6 +188,7 @@ def prefill(gate, modules, monkeypatch):
         topk=0,
         int8=False,
         query_chunk=0,
+        row_inputs=False,
     ):
         metadata = state.metadata
         rows = metadata.num_prefill_tokens
@@ -180,6 +196,14 @@ def prefill(gate, modules, monkeypatch):
         indices = Tensor((rows + decode, 2))
         indices.fill_(topk)
         state.int8 = int8
+        state.row_inputs = row_inputs
+        queries = Tensor((rows, 1, 2))
+        positions = Tensor((rows,))
+        if row_inputs:
+            for i in range(rows):
+                queries[i].fill_(i + 1)
+                positions[i].fill_(i + 4)
+                indices[decode + i].fill_(i + 2)
         layer = object.__new__(mod.PPUDeepseekV4MegaAttnAttention)
         vars(layer).update(
             wo_a=NS(weight=NS(dtype="int8" if int8 else "fp8")),
@@ -203,8 +227,8 @@ def prefill(gate, modules, monkeypatch):
             layer.always_gathers_compressed_kv = always_gathers
         data, scale = buffers(rows + decode)
         layer._forward_prefill_mega(
-            Tensor((rows, 1, 2)),
-            Tensor((rows,)),
+            queries,
+            positions,
             state.flash,
             metadata,
             NS(data=data, scale=scale),
@@ -366,14 +390,35 @@ def test_int8_query_chunks_preserve_decode_offset_and_partial_tail(prefill):
     metadata.query_start_loc = Ints([0, 2, 5])
     metadata.query_start_loc_cpu = Ints([0, 2, 5])
     metadata.block_table = prefill.flash.block_table = Ints([7, 0])
-    expected = prefill.run(source=True, int8=True)
-    assert expected == ([None, None, 10, 10, 10], [None, None, 1, 1, 1])
+    expected = prefill.run(source=True, int8=True, row_inputs=True)
+    assert expected == ([None, None, 14, 25, 36], [None, None, 23, 34, 45])
     original_kv, original_indices = prefill.inputs.pop()
 
-    assert prefill.run(int8=True, query_chunk=2) == expected
+    assert prefill.run(int8=True, query_chunk=2, row_inputs=True) == expected
     assert len(prefill.compressed()) == 1
     assert len(prefill.inputs) == 2
     (kv_a, indices_a), (kv_b, indices_b) = prefill.inputs
     assert kv_a == kv_b == original_kv
     assert len(indices_a) == 2 * len(indices_b)
     assert indices_a + indices_b == original_indices
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 8])
+def test_query_slices_follow_gather_boundaries(prefill, limit):
+    # The second gathered segment starts at query row 1. Its indices and
+    # lengths are local, while Q and positions retain their prefill offset.
+    prefill.plan = [(0, 1, 4, 6), (1, 2, 6, 10)]
+    meta = prefill.metadata
+    meta.num_decodes = 1
+    meta.num_decode_tokens = 2
+    meta.num_prefill_tokens = 5
+    meta.prefill_seq_lens = Ints([4, 6])
+    meta.prefill_gather_lens = Ints([1, 4])
+    meta.query_start_loc = Ints([0, 2, 3, 7])
+    meta.query_start_loc_cpu = Ints([0, 2, 3, 7])
+    meta.block_table = prefill.flash.block_table = Ints([7, 0, 1])
+    result = prefill.run(source=True, int8=True, query_chunk=limit, row_inputs=True)
+    assert result == (
+        [None, None, 14, 25, 36, 47, 58],
+        [None, None, 23, 34, 45, 56, 67],
+    )
