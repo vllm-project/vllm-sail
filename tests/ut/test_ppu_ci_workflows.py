@@ -5549,6 +5549,23 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         assert not bad_out.exists()
 
 
+@pytest.mark.parametrize("nodes", [None, 1, 2, 3, 4])
+def test_fast_sanity_scheduling_budget_by_node_count(nodes):
+    job = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]
+    worker = find_step(job["steps"], id="recipe")["with"]
+    probe = find_step(job["steps"], id="mount-probe")["with"]
+    ctx = {} if nodes is None else {"matrix.model.nodes": nodes}
+    queue = expression(worker["timeout_minutes"], ctx)
+    execution = worker["execution_timeout_minutes"]
+    budget = expression(job["timeout-minutes"], ctx)
+    assert execution == 45
+    if nodes in (None, 1):
+        assert (queue, budget) == (60, 120)
+    else:
+        assert queue == 180
+        assert budget >= queue + execution + probe["timeout_minutes"] + 15
+
+
 def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallelism(
     tmp_path,
 ):
@@ -5559,12 +5576,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     worker = next(step for step in sanity["steps"] if step.get("id") == "recipe")
     assert worker["env"]["TIER"] == "fast_sanity"
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
-    assert sanity["timeout-minutes"] == 120
-    assert (
-        int(worker["with"]["timeout_minutes"])
-        + int(worker["with"]["execution_timeout_minutes"])
-        < sanity["timeout-minutes"]
-    )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board in (
         ("zhenwu_m890", "ZW-M890P"),
@@ -6621,6 +6632,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         timeout = with_cfg["timeout_minutes"]
         if mode == "upstream-reuse":
             timeout = expression(timeout, {"inputs.pr_mode": True})
+        elif fast:
+            timeout = expression(timeout, {})
         assert int(timeout) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
