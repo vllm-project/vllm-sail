@@ -183,6 +183,9 @@ uses the default FP8 checkpoint and TP1 for all six text-only presets.
 Keep the model's KV dtype and block size defaults. The benchmark overrides
 the serving length limit because even one decode after a 32K prefix needs
 32,769 positions. Only verification enables the recipe's three-token MTP.
+For Qwen4, the runner hashes the native `tiktoken.model` vocabulary and
+`tokenization_qwen4.py` implementation at the checkpoint root. Both files
+are required even when `tokenizer-compat/tokenizer.json` is present.
 
 | Launch | Workload | Step tokens | Max sequences |
 | --- | --- | ---: | ---: |
