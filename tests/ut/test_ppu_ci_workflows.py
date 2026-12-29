@@ -1249,6 +1249,14 @@ def test_fast_sanity_resolves_worker_mounts_before_staging_candidate_code():
         == worker["env"]["SAIL_K8S_TRUSTED_REL"]
         == "${{ steps.runtime.outputs.trusted_host_rel }}"
     )
+    assert (
+        probe["env"]["DRAFT_MODEL_ID"]
+        == mounts["env"]["DRAFT_MODEL_ID"]
+        == worker["env"]["DRAFT_MODEL_ID"]
+        == "${{ matrix.model.draft_model_id }}"
+    )
+    assert probe["with"]["nnodes"] == 0
+    assert probe["with"]["nproc_per_node"] == 1
     before = steps[: steps.index(probe)]
     assert find_step(before, id="verify-trusted")
     assert [s["id"] for s in checkouts({"steps": before})] == ["host-checkout"]
@@ -5513,7 +5521,14 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
 
     output = tmp_path / "github-output"
     rows = [
-        {"key": "glm-5.3", "hardware": "zhenwu_m890"},
+        {
+            "key": "kimi-k3.1-pro-decode",
+            "hardware": "zhenwu_m890",
+            "nodes": 4,
+            "devices_per_node": 8,
+            "ppu_count": 32,
+            "draft_model_id": "Inferact/Kimi-K3.1-Pro-DSpark",
+        },
         {"key": "qwen3.8-27b-810e", "hardware": "zhenwu_810e"},
     ]
     valid = (
@@ -6604,7 +6619,21 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             assert "REUSE_PLAN" in with_cfg["command"]
             assert job["strategy"]["fail-fast"] is False
         else:
-            assert with_cfg["nnodes"] == 0
+            if fast:
+                env = cluster_step["env"]
+                assert with_cfg["nproc_per_node"] == env["PPU_CI_DEVICE_COUNT"]
+                for nodes, cards in ((1, 2), (1, 16), (2, 8), (4, 8)):
+                    ctx = {"matrix.model.ppu_count": nodes * cards}
+                    if nodes > 1:
+                        ctx["matrix.model.nodes"] = nodes
+                        ctx["matrix.model.devices_per_node"] = cards
+                    assert int(expression(with_cfg["nnodes"], ctx)) == (
+                        0 if nodes == 1 else nodes
+                    )
+                    assert expression(env["PPU_CI_RECIPE_NODES"], ctx) == nodes
+                    assert expression(env["PPU_CI_DEVICE_COUNT"], ctx) == cards
+            else:
+                assert with_cfg["nnodes"] == 0
             assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
             assert int(with_cfg["execution_timeout_minutes"]) > 0
         if filename == "_ppu-recipe-fast-sanity.yaml":
