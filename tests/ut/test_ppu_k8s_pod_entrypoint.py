@@ -755,6 +755,8 @@ def test_fast_sanity_scopes_external_draft_cache_and_checkpoint(tmp_path, extern
         "TIER": "fast_sanity",
         "MODEL_ID": "moonshotai/Kimi-K3.1-Pro",
         "DRAFT_MODEL_ID": "Inferact/Kimi-K3.1-Pro-DSpark",
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
+        "PPU_CI_RECIPE_NODES": "4",
         "ART_NONCE": ART_NONCE,
         "PR_CANDIDATE": "true",
         "MOUNT_JOB_NAME": job.name,
@@ -792,9 +794,32 @@ def test_fast_sanity_scopes_external_draft_cache_and_checkpoint(tmp_path, extern
     assert not output.exists()
     logs.write_text("".join(f"[worker-0] {line}\n" for line in receipt.splitlines()))
     subprocess.run(resolve, env=env, check=True)
-    assert output.read_text().strip() == "volumes=" + ",".join(
-        f"{path}:{path}:ro" for path in mounts
-    )
+    mounts.extend([Path("/dev/alixpu-caps-imex-channels"), Path("/dev/infiniband")])
+    assert output.read_text().splitlines() == [
+        "m890_multinode=true",
+        "volumes=" + ",".join(f"{path}:{path}:ro" for path in mounts),
+    ]
+
+
+@pytest.mark.parametrize("hardware", ["zhenwu_m890", "zhenwu_810e"])
+@pytest.mark.parametrize("nodes", ["1", "2", "3", "4", "5", "invalid"])
+def test_fast_sanity_device_mounts_only_for_m890_multinode(tmp_path, hardware, nodes):
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "PR_CANDIDATE": "false",
+        "PPU_CI_RECIPE_HARDWARE": hardware,
+        "PPU_CI_RECIPE_NODES": nodes,
+        "GITHUB_OUTPUT": str(output),
+    }
+    subprocess.run(["bash", ENTRYPOINT, "recipe-fast-mounts"], env=env, check=True)
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    enabled = hardware == "zhenwu_m890" and nodes in {"2", "3", "4"}
+    assert (values.get("m890_multinode") == "true") == enabled
+    for device in ("/dev/alixpu-caps-imex-channels", "/dev/infiniband"):
+        assert values["volumes"].split(",").count(f"{device}:{device}:ro") == int(
+            enabled
+        )
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -804,7 +829,7 @@ def test_fast_sanity_checks_each_worker_and_packs_only_rank_zero(tmp_path, rank)
     src = staged / ".ppu-test-source-100-1"
     _write_exec(
         src / "scripts/ci/ppu_e2e_recipe_sanity.sh",
-        'echo "$NODE_RANK $CUDA_VISIBLE_DEVICES" > "$RESULTS_DIR/rank.txt"\n',
+        'echo "$NODE_RANK $CUDA_VISIBLE_DEVICES $PCCL_MNNVL_ENABLE" > "$RESULTS_DIR/rank.txt"\n',
     )
     env = {
         **_clean_host_device_env(),
@@ -837,7 +862,7 @@ def test_fast_sanity_checks_each_worker_and_packs_only_rank_zero(tmp_path, rank)
         result = subprocess.run(command, env={**env, key: value}, capture_output=True)
         assert result.returncode == 2 and b"Invalid multi-node" in result.stderr
     stdout = subprocess.check_output(command, env=env, text=True)
-    meta = f"{rank} {env['CUDA_VISIBLE_DEVICES']}\n"
+    meta = f"{rank} {env['CUDA_VISIBLE_DEVICES']} 1\n"
     assert (root / "artifacts/rank.txt").read_text() == meta
     if rank == 0:
         assert _extract_stdout_bundle(stdout)["rank.txt"] == meta.encode()
