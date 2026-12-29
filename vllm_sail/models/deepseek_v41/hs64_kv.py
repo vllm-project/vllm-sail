@@ -8,18 +8,35 @@ from pathlib import Path
 import torch
 from vllm.triton_utils import tl, triton
 
+# FlashMLA's packed view and address units are independent of allocator pages.
+# Record bytes -> (rows per kernel page, bytes per 32-bit address unit).
+_HS64_FORMATS = {528: (32, 16), 288: (16, 32)}
+
+
+def layout(pages, page, width, pitch):
+    """Return (kernel pages, rows per kernel page, physical rows per allocator stride)."""
+    if width not in _HS64_FORMATS or pages <= 0 or page <= 0:
+        return None
+    unit, _ = _HS64_FORMATS[width]
+    jump, remainder = divmod(pitch, width)
+    if remainder or jump < page or jump % unit or page % unit:
+        return None
+    # The view ends at the last real row, even for a layer at a nonzero offset.
+    size = (pages - 1) * jump + page
+    return size // unit, unit, jump
+
 
 def geometry(pages, height, width, stride, extent):
     """Use size/stride metadata only. extent is bytes from data_ptr to backing end."""
-    if (height, width) not in ((32, 528), (32, 288), (64, 288)):
+    plan = layout(pages, height, width, stride)
+    if plan is None or pages * height >= 2**31:
         return None
-    if stride != 50688 or pages <= 0 or pages * height >= 2**31:
-        return None
-    span = (pages - 1) * stride + height * width
+    count, rows, _ = plan
+    span = count * rows * width
     if span > extent:
         return None
-    unit = 16 if width == 528 else 32
-    if span > unit * 2**32 or span // width >= 2**31:
+    _, address_unit = _HS64_FORMATS[width]
+    if span > address_unit * 2**32 or count * rows >= 2**31:
         return "gather" if width == 528 else None
     return "view"
 
@@ -49,18 +66,12 @@ def strategy(swa, ca):
     return plan if plan and swa.shape[-1] == 528 else None
 
 
-def layout(pages, page, width, pitch):
-    # The 1017 cache stores each row as one 528- or 288-byte record.
-    # Only the page-to-page pitch differs, and it is an integral number of records.
-    assert (page, width) in ((32, 528), (32, 288), (64, 288))
-    assert type(pages) is int and pages > 0 and pitch == 50688 and pitch % width == 0
-    jump = pitch // width
-    unit = 32 if width == 528 else 16
-    assert jump >= page and jump % unit == page % unit == 0
-    size = (pages - 1) * jump + page
-    assert size * width == (pages - 1) * pitch + page * width and size % unit == 0
-    assert size < 2**31 and size * width <= (1 << 32) * (16 if width == 528 else 32)
-    return size // unit, unit, jump
+@triton.jit
+def _page_offset(slot, PAGE_ROWS: tl.constexpr, PITCH: tl.constexpr, ROW: tl.constexpr):
+    # PITCH and ROW are in records for a view, int32 words for a gather.
+    if PITCH == PAGE_ROWS * ROW:
+        return slot * ROW
+    return (slot // PAGE_ROWS) * PITCH + (slot % PAGE_ROWS) * ROW
 
 
 @triton.jit
@@ -74,31 +85,46 @@ def linear_slots26(
     SWMAX,
     CAMAX,
     NS: tl.constexpr,
-    LOG_C: tl.constexpr,
+    S_COLS: tl.constexpr,
+    C_COLS: tl.constexpr,
+    S_ROWS: tl.constexpr,
+    S_JUMP: tl.constexpr,
+    C_ROWS: tl.constexpr,
+    C_JUMP: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     start = tl.program_id(0) * BLOCK
     # Both sections occupy an integral number of programs. A program handles only one type.
     if start < NS:
         off = start + tl.arange(0, BLOCK)
-        x = tl.load(SWA + ((off >> 7) * STRIDE_S + (off & 127)))
-        y = (x >> 5) * 96 + (x & 31)
-        tl.store(SOUT + off, tl.where((x >= 0) & (x < SWMAX), y, -1))
+        x = tl.load(SWA + (off // S_COLS) * STRIDE_S + off % S_COLS)
+        valid = (x >= 0) & (x < SWMAX)
+        y = _page_offset(tl.where(valid, x, 0), S_ROWS, S_JUMP, 1)
+        tl.store(SOUT + off, tl.where(valid, y, -1))
     else:
         off = (start - NS) + tl.arange(0, BLOCK)
-        x = tl.load(CA + ((off >> 9) * STRIDE_C + (off & 511)))
-        y = (x >> LOG_C) * 176 + (x & ((1 << LOG_C) - 1))
-        tl.store(COUT + off, tl.where((x >= 0) & (x < CAMAX), y, -1))
+        x = tl.load(CA + (off // C_COLS) * STRIDE_C + off % C_COLS)
+        valid = (x >= 0) & (x < CAMAX)
+        y = _page_offset(tl.where(valid, x, 0), C_ROWS, C_JUMP, 1)
+        tl.store(COUT + off, tl.where(valid, y, -1))
 
 
-def packed_view(t):
+def _packed_view_and_jump(t):
     p, h, k, w = t.shape
-    count, unit, jump = layout(p, h, w, t.stride(0))
+    plan = layout(p, h, w, t.stride(0))
+    assert plan is not None
+    count, unit, jump = plan
     assert k == 1 and t.stride(3) == 1 and t.stride(1) == w and t.element_size() == 1
+    assert count * unit < 2**31 and count * unit * w <= _HS64_FORMATS[w][1] * 2**32
     assert t.storage_offset() + count * unit * w <= t.untyped_storage().nbytes()
     out = t.as_strided((count, unit, 1, w), (unit * w, w, w, 1))
     assert out.is_contiguous() and out.data_ptr() == t.data_ptr()
-    return out
+    return out, jump
+
+
+def packed_view(t):
+    """Return the packed tensor for callers that only need the zero-copy view."""
+    return _packed_view_and_jump(t)[0]
 
 
 def convert_slots(t):
@@ -117,8 +143,8 @@ def convert_slots(t):
         and a.dtype == torch.int32
         and a.stride(1) == 1
     )
-    assert a.device == swa.device and swa.shape[1:] == (32, 1, 528)
-    z["k_cache"] = packed_view(swa)
+    assert a.device == swa.device and swa.shape[2:] == (1, 528)
+    z["k_cache"], s_jump = _packed_view_and_jump(swa)
     ao = torch.empty((n, 128), device=a.device, dtype=torch.int32)
     z["indices_in_kvcache"] = ao
     total = a.numel()
@@ -129,18 +155,18 @@ def convert_slots(t):
             and b.dtype == a.dtype
             and b.stride(1) == 1
         )
-        assert ca.shape[1] in (32, 64) and ca.shape[2:] == (1, 288)
-        z["extra_k_cache"] = packed_view(ca)
+        assert ca.shape[2:] == (1, 288)
+        z["extra_k_cache"], c_jump = _packed_view_and_jump(ca)
         bo = torch.empty((n, 512), device=b.device, dtype=torch.int32)
         z["extra_indices_in_kvcache"] = bo
-        log = ca.shape[1].bit_length() - 1
+        c_rows = ca.shape[1]
         end = ca.shape[0] * ca.shape[1]
         total += b.numel()
     else:
         assert b is None and t["extra_topk_length"] is None
         b = a
         bo = ao
-        log = 5
+        c_rows, c_jump = swa.shape[1], s_jump
         end = 0
     assert a.numel() % 256 == total % 256 == 0
     linear_slots26[(total // 256,)](
@@ -150,10 +176,15 @@ def convert_slots(t):
         bo,
         a.stride(0),
         b.stride(0),
-        swa.shape[0] * 32,
+        swa.shape[0] * swa.shape[1],
         end,
         a.numel(),
-        log,
+        a.shape[1],
+        b.shape[1],
+        swa.shape[1],
+        s_jump,
+        c_rows,
+        c_jump,
         256,
         num_warps=4,
     )
@@ -173,15 +204,21 @@ def _stage(
     CS,
     SMAX,
     CMAX,
-    N: tl.constexpr,
-    LOG_C: tl.constexpr,
+    NS: tl.constexpr,
+    S_COLS: tl.constexpr,
+    C_COLS: tl.constexpr,
+    S_ROWS: tl.constexpr,
+    S_PITCH_WORDS: tl.constexpr,
+    S_ROW_WORDS: tl.constexpr,
+    C_ROWS: tl.constexpr,
+    C_JUMP: tl.constexpr,
     ROWS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if pid < N * 128 // ROWS:
+    if pid < NS // ROWS:
         i = pid * ROWS + tl.arange(0, ROWS)
-        r = i >> 7
-        c = i & 127
+        r = i // S_COLS
+        c = i % S_COLS
         delta = r & 3
         first = r - delta
         slot = tl.load(SI + r * SS + c)
@@ -190,36 +227,40 @@ def _stage(
         valid = (c < length) & (slot >= 0) & (slot < SMAX)
         # DSpark verification often shares a sliding prefix. No page or request
         # order is assumed. Reuse a row only on exact physical-id equality.
-        shifted = (c + delta) & 127
+        shifted = (c + delta) % S_COLS
         s = tl.load(SI + first * SS + shifted)
         t = tl.load(SI + first * SS + c)
         hit1 = (shifted < base_len) & (s == slot)
         hit2 = (c < base_len) & (t == slot)
         hit = (delta != 0) & (hit1 | hit2)
-        dest = tl.where(hit, first * 128 + tl.where(hit1, shifted, c), i)
+        dest = tl.where(hit, first * S_COLS + tl.where(hit1, shifted, c), i)
         tl.store(SO + i, tl.where(valid, dest, -1))
         copy = valid & (~hit)
         # Byte pitches may exceed 64 GiB for a complete allocator. Read at
         # the original int64 address and preserve all 528 bytes, including scales.
         x = tl.where(copy, slot, 0).to(tl.int64)
-        src = (x >> 5) * 12672 + (x & 31) * 132
-        dst = i * 132
+        src = _page_offset(x, S_ROWS, S_PITCH_WORDS, S_ROW_WORDS)
+        dst = i * S_ROW_WORDS
         # Initialize zero as well for masked/sentinel speculative loads.
         write = copy | (i == 0)
-        k = tl.arange(0, 128)
+        # MXFP8 records store 512 data bytes followed by the scale bytes.
+        DATA_WORDS: tl.constexpr = 512 // 4
+        k = tl.arange(0, DATA_WORDS)
         values = tl.load(SWA + src[:, None] + k[None, :], copy[:, None], other=0)
         tl.store(OUT + dst[:, None] + k[None, :], values, write[:, None])
-        tail = tl.arange(0, 4)
+        tail = tl.arange(0, S_ROW_WORDS - DATA_WORDS)
         scales = tl.load(
-            SWA + src[:, None] + 128 + tail[None, :], copy[:, None], other=0
+            SWA + src[:, None] + DATA_WORDS + tail[None, :], copy[:, None], other=0
         )
-        tl.store(OUT + dst[:, None] + 128 + tail[None, :], scales, write[:, None])
+        tl.store(
+            OUT + dst[:, None] + DATA_WORDS + tail[None, :], scales, write[:, None]
+        )
     else:
-        off = (pid - N * 128 // ROWS) * 256 + tl.arange(0, 256)
-        b = tl.load(CI + (off >> 9) * CS + (off & 511))
+        off = (pid - NS // ROWS) * 256 + tl.arange(0, 256)
+        b = tl.load(CI + (off // C_COLS) * CS + off % C_COLS)
         valid_b = (b >= 0) & (b < CMAX)
         b = tl.where(valid_b, b, 0)
-        mapped = (b >> LOG_C) * 176 + (b & ((1 << LOG_C) - 1))
+        mapped = _page_offset(b, C_ROWS, C_JUMP, 1)
         tl.store(CO + off, tl.where(valid_b, mapped, -1))
 
 
@@ -255,12 +296,19 @@ def adapt(kwargs, *, exercise_gather=False):
     if kind == "view" and not exercise_gather:
         return convert_slots(kwargs)
     out = kwargs.copy()
-    out["extra_k_cache"] = packed_view(ca)
+    out["extra_k_cache"], c_jump = _packed_view_and_jump(ca)
     ao = torch.empty((n, 128), device=a.device, dtype=torch.int32)
     bo = torch.empty((n, 512), device=a.device, dtype=torch.int32)
-    rows = torch.empty((n * 4, 32, 1, 132), device=a.device, dtype=torch.int32)
-    _stage[(n * 128 // 8 + n * 512 // 256,)](
-        swa.view(torch.int32),
+    # Use the strides of the actual int32 source, including any inter-page gap.
+    words = swa.squeeze(2).view(torch.int32)
+    unit, _ = _HS64_FORMATS[swa.shape[-1]]
+    rows = torch.empty(
+        (a.numel() // unit, unit, 1, words.shape[-1]),
+        device=a.device,
+        dtype=torch.int32,
+    )
+    _stage[(a.numel() // 8 + b.numel() // 256,)](
+        words,
         a,
         ln,
         b,
@@ -269,10 +317,16 @@ def adapt(kwargs, *, exercise_gather=False):
         bo,
         a.stride(0),
         b.stride(0),
-        swa.shape[0] * 32,
+        swa.shape[0] * swa.shape[1],
         ca.shape[0] * ca.shape[1],
-        n,
-        ca.shape[1].bit_length() - 1,
+        a.numel(),
+        a.shape[1],
+        b.shape[1],
+        swa.shape[1],
+        words.stride(0),
+        words.stride(1),
+        ca.shape[1],
+        c_jump,
         8,
         num_warps=4,
     )
@@ -292,9 +346,10 @@ class TargetHS64:
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.ids = torch.full((128, 512), -1, dtype=torch.int32, device=device)
         self.lengths = torch.zeros((128,), dtype=torch.int32, device=device)
-        self.pad = torch.zeros((2, 50688), device=device, dtype=torch.uint8)[
-            :, :18432
-        ].view(2, 64, 1, 288)
+        # A single compact, never-indexed CA page for pure SWA layers.
+        self.pad = torch.zeros(
+            (1, _HS64_FORMATS[288][0], 1, 288), device=device, dtype=torch.uint8
+        )
 
     def inputs(self, i, kw):
         """None selects the original call. This helper never edits upstream metadata."""
