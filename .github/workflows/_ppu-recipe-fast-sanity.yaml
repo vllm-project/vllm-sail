@@ -361,7 +361,7 @@ jobs:
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
-            privileged: ${{ steps.mounts.outputs.m890_multinode == 'true' && vars.PPU_FAST_SANITY_M890_PRIVILEGED != 'false' }}
+            privileged: ${{ steps.mounts.outputs.m890_multinode == 'true' }}
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
