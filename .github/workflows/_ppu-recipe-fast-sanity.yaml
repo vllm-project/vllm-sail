@@ -14,6 +14,9 @@ on:
       pr_mode:
         type: boolean
         default: false
+      privileged_imex_probe:
+        type: boolean
+        default: false
       pr_head_sha:
         type: string
         default: ""
@@ -372,6 +375,7 @@ jobs:
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
+            privileged: ${{ inputs.privileged_imex_probe && steps.mounts.outputs.kimi_imex_probe == 'true' && inputs.pr_head_sha == github.sha && inputs.wheel_source_sha == github.sha && inputs.build_run_id == github.run_id }}
           command: |
             # Temporary IMEX diagnostic for the Kimi two-node validation only.
             if [ "$PPU_CI_KIMI_IMEX_PROBE" = true ]; then

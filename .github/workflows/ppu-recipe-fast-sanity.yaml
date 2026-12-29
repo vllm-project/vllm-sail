@@ -20,6 +20,10 @@ on:
         description: Run Kimi 4-node decode only after a passing 2-node prefill
         type: boolean
         default: false
+      privileged_imex_probe:
+        description: Request privileged workers for the temporary Kimi 2-node IMEX test
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -51,6 +55,10 @@ jobs:
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}
+      privileged_imex_probe: >-
+        ${{ inputs.privileged_imex_probe && !inputs.run_decode_after_prefill &&
+        github.repository == 'vllm-project/vllm-sail' && github.actor == 'alicesuki' &&
+        github.triggering_actor == github.actor && inputs.models == 'kimi-k3.1-pro-prefill' }}
 
   kimi-decode:
     name: Kimi 4-node decode
