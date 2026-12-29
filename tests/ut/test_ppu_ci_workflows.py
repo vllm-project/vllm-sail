@@ -1277,14 +1277,9 @@ def test_fast_sanity_privilege_follows_m890_worker_mounts():
     steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
     assert "container_options" not in find_step(steps, id="mount-probe")["with"]
     options = yaml.safe_load(find_step(steps, id="recipe")["with"]["container_options"])
-    for mounted, override in itertools.product(("", "true"), ("", "true", "false")):
-        ctx = {
-            "steps.mounts.outputs.m890_multinode": mounted,
-            "vars.PPU_FAST_SANITY_M890_PRIVILEGED": override,
-        }
-        assert expression(options["privileged"], ctx) is (
-            mounted == "true" and override != "false"
-        )
+    for mounted in ("", "false", "true"):
+        ctx = {"steps.mounts.outputs.m890_multinode": mounted}
+        assert expression(options["privileged"], ctx) is (mounted == "true")
 
 
 def test_mount_probe_public_reason_allowlist(tmp_path):

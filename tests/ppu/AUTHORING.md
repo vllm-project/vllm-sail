@@ -230,9 +230,7 @@ CI runners. Promotion follows three tiers:
 
    M890 multi-node Fast Sanity workers mount the IMEX and InfiniBand device
    directories read-only and set `PCCL_MNNVL_ENABLE=1`. These workers run
-   candidate code with `privileged: true` by default to open the devices.
-   Set the repository variable `PPU_FAST_SANITY_M890_PRIVILEGED=false` to
-   disable privileged mode. The runtime must then grant device access separately.
+   candidate code with `privileged: true` to open the devices.
    Single-node workers, 810E jobs and the mount probe do not use these settings.
 
    Each matrix row requests one distributed job. The selector reports total
