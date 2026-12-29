@@ -224,6 +224,10 @@ CI runners. Promotion follows three tiers:
    catalog preset alone does not schedule a job. Set `pr_default: false` for
    on-demand cases and account for changed-file selection and full runs.
 
+   Fast Sanity allows up to 180 minutes for all workers in a multi-node job
+   to be scheduled, compared with 60 minutes for a single node. Both have
+   45 minutes for execution after scheduling.
+
    Each matrix row requests one distributed job. The selector reports total
    `ppu_count` separately from `nodes` and `devices_per_node`. Each worker runs
    the same entrypoint with cluster-run's `NNODES`, `NPROC_PER_NODE`,
