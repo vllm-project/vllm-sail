@@ -392,6 +392,10 @@ _EXPECTED_TARGETS = {
     "vllm.models.step5.nvidia.flashinfer_sparse.Step5FlashInferSparse.logits",
     "vllm.models.step5.nvidia.mtp.Step5MTP.__init__",
     (
+        "vllm.model_executor.layers.fused_moe.experts.marlin_moe."
+        "MarlinExpertsBase._supports_current_device"
+    ),
+    (
         "vllm.model_executor.layers.quantization.utils.marlin_utils."
         "check_moe_marlin_supports_config"
     ),
