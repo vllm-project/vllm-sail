@@ -184,6 +184,15 @@ PY
             fi
         fi
     fi
+    # Only M890 multi-node workers require the IMEX and RDMA device directories.
+    # A missing read-only hostPath would prevent the pod from starting on 810E.
+    if [[ "$mode" == recipe-fast-mounts && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+          "${PPU_CI_RECIPE_NODES:-1}" =~ ^[2-4]$ ]]; then
+        for device_dir in /dev/alixpu-caps-imex-channels /dev/infiniband; do
+            volumes+=",${device_dir}:${device_dir}:ro"
+        done
+        printf 'm890_multinode=true\n' >> "${GITHUB_OUTPUT:?}"
+    fi
     for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
     done
@@ -241,6 +250,8 @@ if [[ "$mode" == recipe-sanity && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
         echo 'Invalid multi-node Fast Sanity allocation' >&2
         exit 2
     }
+    export PCCL_MNNVL_ENABLE=1
+    printf 'Fast Sanity worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$NODE_RANK" "$NNODES" "$PCCL_MNNVL_ENABLE"
 fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2

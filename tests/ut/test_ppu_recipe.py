@@ -4622,13 +4622,25 @@ def test_multinode_fast_sanity_matrix_and_launch(tmp_path, preset, nodes, defaul
         assert ("--headless" in argv) == bool(rank)
         assert env == resolved["server_env"]
         if preset == "decode_ep":
+            assert "VLLM_PP_TRANSPORT" not in env
             spec = json.loads(argv[argv.index("--speculative-config") + 1])
             assert spec["model"] == row["draft_model_id"]
             assert spec["num_speculative_tokens"] == 5
             assert "--use-replayssm" in argv
         else:
+            assert env["VLLM_PP_TRANSPORT"] == "nccl"
             assert "--speculative-config" not in argv
     assert "{node_rank}" in resolved["flags"]
+
+
+def test_kimi_prefill_810e_keeps_default_pp_transport():
+    resolved = ppu_recipe.resolve_recipe(
+        ROOT / "recipes/models/moonshotai/Kimi-K3.1-Pro.yaml",
+        hardware="zhenwu_810e",
+        variant="w4a16",
+        preset="prefill",
+    )
+    assert "VLLM_PP_TRANSPORT" not in resolved["server_env"]
 
 
 def test_multinode_fast_sanity_limits_and_frontend():
