@@ -791,7 +791,21 @@ def deepgemm_grouped_bf16_gemm_nt_contiguous_warmup(
         )
 
 
-GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE: set[torch.Size] = set()
+GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE: set[tuple[torch.Size, bool]] = set()
+
+
+def _fp4_warmup_key(
+    weight: torch.Tensor, bias: torch.Tensor | None
+) -> tuple[torch.Size, bool]:
+    # DeepGEMM selects different epilogues and N expansion for biased GEMMs.
+    return weight.size(), bias is not None and bias.numel() > 0
+
+
+def _fp4_warmup_biases(
+    module: MoERunner,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    config = module._quant_method.moe_kernel.impl.fused_experts.quant_config
+    return config._w1.bias, config._w2.bias
 
 
 def _fused_moe_grouped_gemm_may_use_deep_gemm_fp4(module: torch.nn.Module) -> bool:
@@ -846,12 +860,13 @@ def _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
     w2_scale: torch.Tensor,
     num_topk: int,
     max_tokens: int,
+    w1_bias: torch.Tensor | None,
+    w2_bias: torch.Tensor | None,
     pbar: tqdm | None = None,
 ):
-    if (
-        w1.size() in GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE
-        and w2.size() in GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE
-    ):
+    cache = GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE
+    projections = ((w1, w1_scale, w1_bias), (w2, w2_scale, w2_bias))
+    if all(_fp4_warmup_key(w, bias) in cache for w, _, bias in projections):
         return
 
     MAX_M, block_m, expert_ids, _ = _get_grouped_gemm_params(
@@ -859,11 +874,10 @@ def _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
     )
     device = w1.device
 
-    def _warmup(w: torch.Tensor, w_scale: torch.Tensor):
-        num_groups, n, k = w.size()
+    def _warmup(w: torch.Tensor, w_scale: torch.Tensor, bias: torch.Tensor | None):
+        _, n, k = w.size()
         a1q = torch.empty((MAX_M, k), device=device, dtype=torch.uint8)
         a1q_scales = torch.empty((MAX_M, k // 16), device=device, dtype=torch.uint8)
-        bias = torch.zeros((num_groups, n), device=device, dtype=torch.float32)
         out = torch.empty((MAX_M, n), device=device, dtype=torch.bfloat16)
 
         m_values = list(range(block_m, MAX_M + 1, block_m))
@@ -873,17 +887,18 @@ def _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
             m_grouped_fp4_gemm_nt_nopad(
                 (a1q[:num_tokens], a1q_scales[:num_tokens]),
                 (w, w_scale),
-                bias[:num_tokens],
+                bias,
                 out[:num_tokens],
                 expert_ids[:num_tokens],
             )
             if pbar is not None:
                 pbar.update(1)
 
-    for w, ws in [(w1, w1_scale), (w2, w2_scale)]:
-        if w.size() not in GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE:
-            _warmup(w, ws)
-            GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE.add(w.size())
+    for w, ws, bias in projections:
+        key = _fp4_warmup_key(w, bias)
+        if key not in cache:
+            _warmup(w, ws, bias)
+            cache.add(key)
 
 
 def deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
@@ -897,8 +912,9 @@ def deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
         w13, w13_scale, w2, w2_scale, num_topk = _extract_data_from_fused_moe_module(
             dgm
         )
+        b13, b2 = _fp4_warmup_biases(dgm)
         _deepgemm_grouped_fp4_gemm_nt_contiguous_warmup(
-            w13, w2, w13_scale, w2_scale, num_topk, max_tokens, pbar=pbar
+            w13, w2, w13_scale, w2_scale, num_topk, max_tokens, b13, b2, pbar=pbar
         )
 
 
@@ -1615,26 +1631,21 @@ def _count_warmup_iterations_bf16(model: torch.nn.Module, max_tokens: int) -> in
 
 
 def _count_warmup_iterations_fp4(model: torch.nn.Module, max_tokens: int) -> int:
-    seen_grouped_sizes: set[torch.Size] = set(
-        GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE
-    )
+    seen = GROUPED_FP4_GEMM_NT_CONTIGUOUS_WARMUP_CACHE.copy()
 
     total = 0
     for m in model.modules():
         if _fused_moe_grouped_gemm_may_use_deep_gemm_fp4(m):
             w13, _, w2, _, num_topk = _extract_data_from_fused_moe_module(m)
-            if w13.size() in seen_grouped_sizes and w2.size() in seen_grouped_sizes:
+            b13, b2 = _fp4_warmup_biases(m)
+            pending = {_fp4_warmup_key(w13, b13), _fp4_warmup_key(w2, b2)} - seen
+            if not pending:
                 continue
             MAX_M, block_m, _, _ = _get_grouped_gemm_params(
                 w13, w2, num_topk, max_tokens
             )
-            n_values = (MAX_M - block_m) // block_m + 1
-            if w13.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w13.size())
-            if w2.size() not in seen_grouped_sizes:
-                total += n_values
-                seen_grouped_sizes.add(w2.size())
+            total += len(pending) * (MAX_M // block_m)
+            seen.update(pending)
     return total
 
 
