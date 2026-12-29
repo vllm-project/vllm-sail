@@ -168,6 +168,12 @@ PY
             else
                 volumes+=",${model_cache}:${model_cache}:ro"
             fi
+            if [[ "${PPU_CI_KIMI_IMEX_PROBE:-}" == true && "$MODEL_ID" == moonshotai/Kimi-K3.1-Pro ]]; then
+                for device_dir in /dev/alixpu-caps-imex-channels /dev/infiniband; do
+                    volumes+=",${device_dir}:${device_dir}:ro"
+                done
+                printf 'kimi_imex_probe=true\n' >> "${GITHUB_OUTPUT:?}"
+            fi
         else
             [[ "$snapshot" != catalog:* ]] || exit 2
             volumes="${hf_home}:${hf_home}:ro,${gsm}:${gsm}:ro,${dg_cache_root}:${dg_cache_root}:rw"

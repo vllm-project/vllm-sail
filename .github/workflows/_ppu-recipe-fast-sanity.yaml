@@ -284,6 +284,10 @@ jobs:
         env:
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
           PR_CANDIDATE: ${{ inputs.pr_mode }}
+          PPU_CI_KIMI_IMEX_PROBE: >-
+            ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/validate-829-kimi-fast-sanity' &&
+            inputs.pr_mode && inputs.hardware == 'zhenwu_m890' && matrix.model.key == 'kimi-k3.1-pro-prefill' &&
+            matrix.model.nodes == 2 && matrix.model.devices_per_node == 8 }}
           MODEL_ID: ${{ matrix.model.model_id }}
           DRAFT_MODEL_ID: ${{ matrix.model.draft_model_id }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
@@ -342,6 +346,7 @@ jobs:
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           PPU_CI_DEVICE_COUNT: ${{ matrix.model.devices_per_node || matrix.model.ppu_count }}
           PPU_CI_RECIPE_NODES: ${{ matrix.model.nodes || 1 }}
+          PPU_CI_KIMI_IMEX_PROBE: ${{ steps.mounts.outputs.kimi_imex_probe || 'false' }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
@@ -369,8 +374,9 @@ jobs:
             shm_size: 32Gi
           command: |
             # Temporary IMEX diagnostic for the Kimi two-node validation only.
-            if [ "$POLICY_PATH" = "tests/ppu/policy/models/kimi-k3.1-pro-prefill.yaml" ] && [ "$PPU_CI_RECIPE_NODES" = 2 ]; then
-              export PCCL_MNNVL_ENABLE=0
+            if [ "$PPU_CI_KIMI_IMEX_PROBE" = true ]; then
+              export PCCL_MNNVL_ENABLE=1
+              export PCCL_DEBUG=INFO PCCL_DEBUG_SUBSYS=INIT,NET,P2P
             fi
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 

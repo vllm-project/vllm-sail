@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -13,6 +14,16 @@ from typing import Any
 
 # Bound rendezvous and teardown separately from vLLM's (longer) ready timeout.
 SYNC_TIMEOUT = 120
+
+
+def _device_access(path: str) -> str:
+    try:
+        if not stat.S_ISCHR(os.stat(path, follow_symlinks=False).st_mode):
+            return "not-char-device"
+        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW))
+    except OSError as exc:
+        return f"errno={exc.errno} ({exc.strerror})"
+    return "open-ok"
 
 
 @dataclass
@@ -50,6 +61,17 @@ class FastSanityCluster:
         store = TCPStore(
             master, master_port + 1, nodes, rank == 0, timedelta(seconds=SYNC_TIMEOUT)
         )
+        if os.environ.get("PPU_CI_KIMI_IMEX_PROBE") == "true":
+            report = {
+                "PCCL_MNNVL_ENABLE": os.environ.get("PCCL_MNNVL_ENABLE"),
+                "channel0": _device_access("/dev/alixpu-caps-imex-channels/channel0"),
+                "uverbs0": _device_access("/dev/infiniband/uverbs0"),
+            }
+            store.set(f"imex/{rank}", json.dumps(report))
+            if rank == 0:
+                for peer in range(nodes):
+                    result = store.get(f"imex/{peer}").decode()
+                    print(f"IMEX probe rank={peer} {result}", flush=True)
         return cls(rank, nodes, socket.gethostbyname(master), master_port, store)
 
     def broadcast(self, key, value):
