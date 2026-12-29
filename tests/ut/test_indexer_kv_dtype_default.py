@@ -11,6 +11,7 @@ from tests.support.modules import load_patch
 class AttentionConfig:
     def __init__(self, value):
         self.indexer_kv_dtype = value
+        self.indexer_sparse_logits = False
 
     def resolve_indexer_kv_dtype(self, default):
         return default if self.indexer_kv_dtype == "auto" else self.indexer_kv_dtype
@@ -44,7 +45,7 @@ def installed_indexer(modules, patch_utils_module):
             CommonAttentionMetadata=type("CommonAttentionMetadata", (), {}),
         )
         modules("vllm_sail.patch.utils", patch_value=patch_utils_module.patch_value)
-        modules("vllm_sail.utils.deep_gemm")
+        modules("vllm_sail.utils.deep_gemm", is_ppu_17=lambda: capability == "V900")
 
         class Builder:
             def __init__(self, *args):
@@ -163,6 +164,29 @@ def test_kimi_models_join_the_mxfp4_default(installed_indexer, model_type):
     # Kimi models join the DeepSeek producers: an explicit mxfp4 is accepted
     # on sm_89, not just the auto default.
     assert uses_fp4(config("mxfp4", model_type)) is True
+
+
+@pytest.mark.parametrize("model", ["deepseek_v41", "deepseek_v41_text"])
+def test_v900_sparse_indexer_requests_mxfp4_only_for_sparse_logits(
+    installed_indexer, model
+):
+    uses_fp4, _ = installed_indexer("V900")
+    value = config("auto", model)
+    assert uses_fp4(value) is False
+    value.attention_config.indexer_sparse_logits = True
+    assert uses_fp4(value) is True
+    value.attention_config.indexer_kv_dtype = "mxfp4"
+    assert uses_fp4(value) is True
+    value.attention_config.indexer_kv_dtype = "fp8"
+    assert uses_fp4(value) is False
+
+
+@pytest.mark.parametrize("model", ["deepseek_v4", "kimi_k31", "deepseek_v41"])
+def test_v900_dense_indexer_keeps_previous_cache_contract(installed_indexer, model):
+    uses_fp4, _ = installed_indexer("V900")
+    assert uses_fp4(config("auto", model)) is False
+    with pytest.raises(ValueError, match="requires capability"):
+        uses_fp4(config("mxfp4", model))
 
 
 def test_non_ppu_delegates_to_upstream(installed_indexer):

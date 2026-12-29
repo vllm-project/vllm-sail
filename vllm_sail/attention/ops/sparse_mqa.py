@@ -11,7 +11,7 @@ import importlib
 import torch
 from vllm.platforms import current_platform
 
-from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
+from vllm_sail.utils.deep_gemm import is_deep_gemm_supported, is_ppu_17
 from vllm_sail.utils.deep_select import is_deep_select_available
 
 _APIS = (
@@ -35,7 +35,7 @@ def _backend():
 def has_deep_gemm_sparse_mqa() -> bool:
     return (
         current_platform.is_ppu()
-        and current_platform.is_device_capability(89)
+        and (current_platform.is_device_capability(89) or is_ppu_17())
         and is_deep_gemm_supported()
         and all(callable(getattr(_backend(), name, None)) for name in _APIS)
     )
@@ -45,7 +45,7 @@ def check_sparse_indexer_support(vllm_config) -> None:
     """Fail at model/builder construction, before any sparse kernel launch."""
     if not has_deep_gemm_sparse_mqa():
         raise ValueError(
-            "indexer_sparse_logits requires M890 and all four SAIL DeepGEMM "
+            "indexer_sparse_logits requires M890 or V900 with all four SAIL DeepGEMM "
             "sparse logits APIs (VLLM_USE_DEEP_GEMM must be enabled)"
         )
     if not is_deep_select_available():

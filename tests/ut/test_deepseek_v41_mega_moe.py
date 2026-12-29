@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -105,7 +106,16 @@ def megamoe_patch(modules):
         PPUStep5MegaMoEExperts=PPUExperts,
         PPUStep5BF16MoERunner=Step5MoE,
     )
+    dg = SimpleNamespace()
+    warmup = modules(
+        "vllm.model_executor.warmup.deep_gemm_warmup",
+        _import_deep_gemm=lambda: dg,
+        _mega_moe_uses_mega_gate=lambda module: True,
+        _get_fp8_fp4_mega_moe_m_values=lambda module, max_tokens: [max_tokens],
+    )
     return SimpleNamespace(
+        warmup=warmup,
+        dg=dg,
         step5=step5,
         step5_model=step5_model,
         quant_cls=Mxfp4Config,
@@ -120,6 +130,28 @@ def megamoe_patch(modules):
         original_forward=MoE.forward,
         patch=load_patch(_MEGAMOE_PATCH),
     )
+
+
+def test_v900_mega_moe_warmup_without_block_query(megamoe_patch):
+    harness = megamoe_patch
+    harness.patch.install()
+    sizes = harness.warmup._get_fp8_fp4_mega_moe_m_values
+    layer = SimpleNamespace(
+        use_sequence_parallel=True,
+        tp_size=8,
+        experts=SimpleNamespace(top_k=2),
+        gate=SimpleNamespace(input_size=128, output_size=8),
+    )
+    assert sizes(layer, 129) == [129]
+    layer.experts._v900_w4a8 = True
+    assert sizes(layer, 129) == [1, 2, 4, 8, 16, 17]
+    assert sizes(layer, 1) == [1]
+    layer.use_sequence_parallel = False
+    assert sizes(layer, 8) == [1, 2, 4, 8]
+    harness.dg.get_bf16_mega_gate_config = lambda m, *args: {"small": m <= 5}
+    assert sizes(layer, 9) == [1, 2, 4, 5, 8, 9]
+    harness.dg.get_block_m_for_mega_moe = lambda *args: 64
+    assert sizes(layer, 9) == [9]
 
 
 def test_megamoe_redirects_provider_and_preloaded_models(megamoe_patch, modules):
@@ -237,6 +269,7 @@ def test_step5_megamoe_uses_v034_weight_layout_and_dispatch_api(mode):
     expert_cls = namespace["PPUStep5MegaMoEExperts"]
     expert = expert_cls.__new__(expert_cls)
     expert.ready, expert.pool, expert._transformed = False, None, False
+    expert._v900_w4a8, expert._v900_weights = False, None
     expert.eplb_state = SimpleNamespace(logical_to_physical_map=None)
     expert.mma_type = mode
     expert.mma_format = SimpleNamespace(transform=transform, kernel="kernel")
@@ -871,17 +904,18 @@ def test_megamoe_api_int8_pins_pre_dispatch_group_size(modules, monkeypatch):
 @pytest.mark.parametrize("tokens", [0, 3])
 @pytest.mark.parametrize("with_shared", [False, True])
 @pytest.mark.parametrize(
-    "mode,activation",
+    "mode,activation,v900_w4a8",
     [
-        ("fp4xfp4", "swiglu"),
-        ("fp8xfp4", "swiglu"),
-        ("fp4xfp4", "situ"),
-        ("fp8xfp4", "situ"),
-        ("bf16xfp4", "situ"),
+        ("fp4xfp4", "swiglu", False),
+        ("fp8xfp4", "swiglu", False),
+        ("fp8xfp4", "swiglu", True),
+        ("fp4xfp4", "situ", False),
+        ("fp8xfp4", "situ", False),
+        ("bf16xfp4", "situ", False),
     ],
 )
 def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
-    tokens, with_shared, mode, activation
+    tokens, with_shared, mode, activation, v900_w4a8
 ):
     calls = []
 
@@ -906,7 +940,7 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
     )
     l1, l2 = object(), object()
     kernel_name = _MEGAMOE_MODE_APIS[mode][0]
-    expected_kwargs = {"fast_math": False, "activation": activation}
+    expected_kwargs = {"fast_math": v900_w4a8, "activation": activation}
     if activation == "situ":
         expected_kwargs.update(situ_beta=1.7, situ_linear_beta=-0.2)
     else:
@@ -945,7 +979,12 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         calls.append("shared")
         return "shared-output"
 
-    api = SimpleNamespace(mega_moe_pre_dispatch=dispatch, **{kernel_name: kernel})
+    if v900_w4a8:
+        api = SimpleNamespace(
+            ppu0017_mega_moe_pre_dispatch=dispatch, ppu0017_fp8_fp4_mega_moe=kernel
+        )
+    else:
+        api = SimpleNamespace(mega_moe_pre_dispatch=dispatch, **{kernel_name: kernel})
 
     def get_api(mma_type):
         assert mma_type == mode
@@ -977,6 +1016,7 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
         ),
         "envs": SimpleNamespace(VLLM_MOE_SKIP_PADDING=False),
         "mega_moe_api": get_api,
+        "_launch_v900_w4a8": lambda fn, *a, **kw: fn(*a, **kw),
     }
     forward = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}.forward", ns)
     kernel_kwargs = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._kernel_kwargs", {})
@@ -992,7 +1032,8 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
             transform=None if mode == "fp4xfp4" else "transform",
         ),
         activation=SimpleNamespace(name=activation, alpha=1.7, beta=-0.2, clamp=7.0),
-        fast_math=False,
+        fast_math=v900_w4a8,
+        _v900_w4a8=v900_w4a8,
         _kernel_weights=kernel_weights,
         _transform_weights=transform_weights,
     )
@@ -1012,6 +1053,86 @@ def test_expert_forward_uses_sail_dispatch_and_main_shared_contract(
     expert.max_num_tokens = -1
     with pytest.raises(ValueError, match="exceeds capacity"):
         forward(expert, hidden, weights, ids)
+
+
+@pytest.mark.parametrize("initial", [8, 4])
+@pytest.mark.parametrize("fails", [True, False])
+def test_v900_w4a8_restores_launch_budget(initial, fails):
+    budgets = [initial]
+    dg = SimpleNamespace(get_num_sms=lambda: budgets[-1], set_num_sms=budgets.append)
+    cuda = SimpleNamespace(
+        get_device_properties=lambda _: SimpleNamespace(multi_processor_count=8)
+    )
+    ns = {
+        "deep_gemm": dg,
+        "torch": SimpleNamespace(cuda=cuda),
+        "_v900_launch_lock": threading.Lock(),
+    }
+    launch = function(_MEGAMOE_IMPL, "_launch_v900_w4a8", ns)
+    output = SimpleNamespace(device=object())
+
+    def kernel(y):
+        assert y is output
+        assert budgets[-1] == min(6, initial)
+        if fails:
+            raise RuntimeError("test failure")
+
+    if fails:
+        with pytest.raises(RuntimeError, match="test failure"):
+            launch(kernel, output)
+    else:
+        launch(kernel, output)
+    assert budgets == ([8, 6, 8] if initial == 8 else [4])
+
+
+def test_v900_w4a8_preserves_prepared_pairs_and_decodes_scales_once():
+    dtype = object()
+    calls = []
+
+    class Scale:
+        def __init__(self, value):
+            self.value = value
+
+        def view(self, target):
+            assert target is dtype
+            return self
+
+        def float(self):
+            return self.value
+
+    prepared = ((object(), object()), (object(), object()))
+    layer = SimpleNamespace(
+        mma_format=SimpleNamespace(transform="legacy"),
+        _transformed=False,
+        _v900_w4a8=True,
+        _v900_weights=None,
+        mma_type="fp8xfp4",
+        activation=SimpleNamespace(name="swiglu"),
+        eplb_state=SimpleNamespace(logical_to_physical_map=None),
+        w13_weight=SimpleNamespace(),
+        w2_weight=SimpleNamespace(),
+        w13_weight_scale=Scale(0.25),
+        w2_weight_scale=Scale(0.5),
+    )
+
+    def prepare(first, second, *, activation, mma_type):
+        assert first == (layer.w13_weight, 0.25)
+        assert second == (layer.w2_weight, 0.5)
+        assert (activation, mma_type) == ("swiglu", "fp8xfp4")
+        calls.append("prepare")
+        return prepared
+
+    ns = {"torch": SimpleNamespace(float8_e8m0fnu=dtype)}
+    transform = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._transform_weights", ns)
+    get = function(_MEGAMOE_IMPL, f"{_MEGAMOE_CLASS}._kernel_weights", {})
+    api = SimpleNamespace(ppu0017_transform_weights_for_mega_moe=prepare)
+    for _ in range(2):
+        transform(layer, api)
+        for bank, pair in zip(("w13", "w2"), prepared, strict=True):
+            assert get(layer, bank) is pair
+            assert getattr(layer, f"{bank}_weight").data is pair[0]
+            assert getattr(layer, f"{bank}_weight_scale").data is pair[1]
+    assert calls == ["prepare"]
 
 
 def test_expert_rejects_reload_after_in_place_transform():

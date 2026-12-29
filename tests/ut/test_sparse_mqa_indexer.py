@@ -83,7 +83,12 @@ def adapter(modules, monkeypatch):
         zeros=lambda shape, **kw: Tensor(shape, kw["dtype"]),
     )
     modules("vllm.platforms", current_platform=state.platform)
-    modules("vllm_sail.utils.deep_gemm", is_deep_gemm_supported=lambda: state.gemm)
+    modules(
+        "vllm_sail.utils.deep_gemm",
+        is_deep_gemm_supported=lambda: state.gemm,
+        is_ppu_17=lambda: state.v900,
+    )
+    state.v900 = False
     modules(
         "vllm_sail.utils.deep_select", is_deep_select_available=lambda: state.select
     )
@@ -101,17 +106,24 @@ def adapter(modules, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("v900", [False, True])
 @pytest.mark.parametrize(
-    "missing", [None, "metadata", "compute", "device", "gemm", "select"]
+    "missing", [None, "metadata", "compute", "device", "gemm", "select", "ppu"]
 )
-def test_sparse_support_requires_the_complete_sail_stack(adapter, missing):
+def test_sparse_support_requires_the_complete_sail_stack(adapter, missing, v900):
     state = adapter
+    state.v900 = v900
+    if v900:
+        state.capability = None
     if missing == "metadata":
         state.backend.get_paged_sparse_mqa_logits_metadata = None
     elif missing == "compute":
         state.backend.fp8_fp4_sparse_mqa_logits = None
     elif missing == "device":
         state.capability = 80
+        state.v900 = False
+    elif missing == "ppu":
+        state.ppu = False
     elif missing == "gemm":
         state.gemm = False
     elif missing == "select":
