@@ -16,6 +16,10 @@ on:
           - zhenwu_m890
           - zhenwu_810e
         default: zhenwu_m890
+      run_decode_after_prefill:
+        description: Run Kimi 4-node decode only after a passing 2-node prefill
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,9 +45,26 @@ jobs:
       actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
-      pr_mode: false
+      pr_mode: true
       pr_head_sha: ${{ github.sha }}
       wheel_source_sha: ${{ github.sha }}
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}
+
+  kimi-decode:
+    name: Kimi 4-node decode
+    needs: recipe-fast-sanity
+    if: >-
+      ${{ success() && inputs.run_decode_after_prefill &&
+      inputs.models == 'kimi-k3.1-pro-prefill' && inputs.hardware == 'zhenwu_m890' &&
+      needs.recipe-fast-sanity.result == 'success' &&
+      needs.recipe-fast-sanity.outputs.prefill_status == 'pass' }}
+    uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
+    with:
+      pr_mode: true
+      pr_head_sha: ${{ github.sha }}
+      wheel_source_sha: ${{ github.sha }}
+      build_run_id: ${{ github.run_id }}
+      models: kimi-k3.1-pro-decode-ep
+      hardware: zhenwu_m890

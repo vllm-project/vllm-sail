@@ -2,6 +2,10 @@ name: PPU recipe fast sanity
 
 on:
   workflow_call:
+    outputs:
+      prefill_status:
+        description: Verified Kimi two-node prefill status for the validation branch
+        value: ${{ jobs.sanity.outputs.prefill_status }}
     inputs:
       image_digest:
         description: Validated PR runtime digest in the trusted repository
@@ -130,6 +134,8 @@ jobs:
   sanity:
     name: Fast sanity ${{ matrix.model.key }}
     needs: prepare
+    outputs:
+      prefill_status: ${{ steps.publish.outputs.prefill_status }}
     if: >-
       ${{ !cancelled() &&
       (vars.PPU_RECIPE_PUBLIC_ENABLED == '' || vars.PPU_RECIPE_PUBLIC_ENABLED == 'true') &&
@@ -406,6 +412,7 @@ jobs:
         id: publish
         if: always() && steps.runtime.outcome == 'success'
         env:
+          KIMI_PREFILL: ${{ matrix.model.key == 'kimi-k3.1-pro-prefill' && matrix.model.nodes == 2 && matrix.model.devices_per_node == 8 }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
@@ -530,6 +537,9 @@ jobs:
                   if value is not None:
                       output.write(f"{key}: {value}\n")
           PYTHON
+          if [[ "$KIMI_PREFILL" == true ]]; then
+            printf 'prefill_status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload recipe sanity status
         if: always() && steps.publish.outcome == 'success'
