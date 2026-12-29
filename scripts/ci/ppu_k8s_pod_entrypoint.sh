@@ -251,6 +251,7 @@ if [[ "$mode" == recipe-sanity && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
         exit 2
     }
     export PCCL_MNNVL_ENABLE=1
+    export PCCL_DEBUG=INFO PCCL_DEBUG_SUBSYS=INIT,NET,P2P,GRAPH
     printf 'Fast Sanity worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$NODE_RANK" "$NNODES" "$PCCL_MNNVL_ENABLE"
 fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {

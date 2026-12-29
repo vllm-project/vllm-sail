@@ -354,6 +354,7 @@ jobs:
           nnodes: ${{ (matrix.model.nodes || 1) == 1 && '0' || matrix.model.nodes }}
           nproc_per_node: ${{ matrix.model.devices_per_node || matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
+          rack_policy: ${{ steps.mounts.outputs.m890_multinode == 'true' && 'same' || '' }}
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: ${{ (matrix.model.nodes || 1) > 1 && 180 || 60 }}
           execution_timeout_minutes: 45
