@@ -50,8 +50,9 @@ class QuantizedOutput:
 )
 @pytest.mark.parametrize("ppu", [True, False])
 @pytest.mark.parametrize("metadata_present", [True, False])
+@pytest.mark.parametrize("defer", [False, True])
 def test_mega_attention_initializes_only_padding_after_upstream(
-    modules, decode, prefill, capacity, ppu, metadata_present
+    modules, decode, prefill, capacity, ppu, metadata_present, defer
 ):
     calls = []
     active = decode + prefill
@@ -72,7 +73,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
 
     # Mirror the gate-test mock surface: the module under test only needs its
     # imports satisfied; no kernel runs in this test.
-    modules("torch")
+    modules("torch", int8="int8")
     modules(
         "vllm.logger",
         init_logger=lambda name: SimpleNamespace(info_once=lambda *a, **k: None),
@@ -116,19 +117,26 @@ def test_mega_attention_initializes_only_padding_after_upstream(
         "vllm.forward_context",
         get_forward_context=lambda: SimpleNamespace(attn_metadata=metadata),
     )
-    modules(
-        "vllm_sail.envs",
-        VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE=False,
-        VLLM_SAIL_PPU_KV_NVFP4=False,
-        VLLM_SAIL_PPU_KV_MXFP8=False,
-    )
-
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
     # Exercise forward independently of constructor admission and cache allocation.
     cls = module.PPUDeepseekV4MegaAttnAttention
     attn = cls.__new__(cls)
     attn.swa_cache_layer = SimpleNamespace(prefix="layer.swa")
     output = QuantizedOutput([float("nan")] * capacity, [float("nan")] * capacity)
+    attn._delay_int8_output = defer
+    if defer:
+        output.orig_shape = (capacity, 2, 512)
+        output.data.dtype = "int8"
+        output.data.ndim = 1
+        output.data.numel = lambda: 0
+        output.data.rows = []
+
+        def allocate(shape):
+            assert not calls
+            assert shape == output.orig_shape
+            output.data.rows = [float("nan")] * shape[0]
+
+        output.data.resize_ = allocate
     q, kv, positions = object(), object(), object()
     attn.forward_mqa(q, kv, positions, output)
 

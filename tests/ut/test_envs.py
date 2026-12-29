@@ -16,7 +16,7 @@ from vllm_sail import envs
 
 
 def _deepgemm_hw_default() -> bool:
-    """M890-and-later hardware default for the DeepGEMM switches."""
+    """Default for the DeepGEMM switches on Zhenwu-M890 and later."""
     try:
         from vllm.platforms import current_platform
 
@@ -28,6 +28,9 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "DSA_VALID_MASK": False,
+    "DSA_PAGE_PRUNE": False,
+    "V41_DEFER_OUTPUT": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,
     "STEP5_TP_DENSE_FFN": False,
@@ -76,6 +79,8 @@ BOOL_DEFAULTS = {
     "FUSED_ATTN_FP4_DIRECT": False,
 }
 INT_DEFAULTS = {
+    "INT8_MOE_EAGER_EXTRA_MIB": 0,
+    "V41_FUSED_QUERY_CHUNK": 0,
     "INT8_MEGA_MOE_CHUNK_SIZE": 0,
     "INT8_MEGA_MOE_WORKSPACE_MIB": 0,
     "V41_PROJECTION_CHUNK_SIZE": 0,
@@ -187,12 +192,15 @@ def test_defaults_and_canonical_snapshot() -> None:
     expected["VLLM_STEP5_INDEXER_FP8_AS_FP16"] = False
     expected["PPU_SDK"] = "/usr/local/PPU_SDK"
     expected["VLLM_GDN_DECODE_KERNEL"] = "auto"
+    expected["VLLM_SAIL_V41_MEGA_ATTN"] = None
+    expected["VLLM_SAIL_V41_KV_LAYOUT"] = None
+    expected["VLLM_SAIL_MOE_REMOTE_WAIT_KIB"] = None
     expected["VLLM_SAIL_FP8_LOAD_POLICY"] = None
     expected["VLLM_SAIL_STEP5_DSA_PREFILL_BACKEND"] = "flashinfer"
     expected["VLLM_SAIL_STEP5_DSA_SCORES"] = "v0"
     expected["VLLM_SAIL_STEP5_DSA_SCORE_DECODE"] = "v0"
     expected["VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT"] = None
-    # Hardware-dependent default: ON for M890 and later, opt-in on 810E.
+    # Enabled by default on Zhenwu-M890 and later, opt-in on Zhenwu-810E.
     expected["VLLM_SAIL_DENSE_BF16_DEEPGEMM"] = _deepgemm_hw_default()
     expected["VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS"] = 0
     assert envs.snapshot() == expected
@@ -713,3 +721,44 @@ def test_environment_reference_covers_all_declared_variables(monkeypatch) -> Non
     for name in envs.environment_specs:
         monkeypatch.setenv(name, "local-value-must-not-be-published")
     assert render_env_docs.render() == rendered
+
+
+@pytest.mark.parametrize(
+    "value,enabled,layout", [("0", False, "v4"), ("1", True, "v41")]
+)
+def test_v41_mega_attention_selects_consistent_service_layout(
+    monkeypatch, value, enabled, layout
+):
+    monkeypatch.setenv("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "1")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "0")
+    monkeypatch.setenv("SAIL_V41_MEGA_ATTN", value)
+    assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is enabled
+    assert envs.VLLM_SAIL_PPU_KV_MXFP8 is enabled
+    monkeypatch.setenv("VLLM_SAIL_V41_KV_LAYOUT", layout)
+    assert envs.VLLM_PPU_PPU_KV_MXFP8 is enabled
+    monkeypatch.setenv("VLLM_SAIL_V41_MEGA_ATTN", str(int(not enabled)))
+    with pytest.raises(ValueError, match="VLLM_SAIL_V41_KV_LAYOUT"):
+        _ = envs.VLLM_SAIL_PPU_KV_MXFP8
+    monkeypatch.delenv("SAIL_V41_MEGA_ATTN")
+    monkeypatch.delenv("VLLM_SAIL_V41_MEGA_ATTN")
+    assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN
+    assert envs.VLLM_SAIL_PPU_KV_MXFP8 is enabled
+    monkeypatch.delenv("VLLM_SAIL_V41_KV_LAYOUT")
+    assert not envs.VLLM_SAIL_PPU_KV_MXFP8
+
+
+@pytest.mark.parametrize(
+    "suffix,bad",
+    [
+        ("V41_MEGA_ATTN", "2"),
+        ("V41_KV_LAYOUT", "unknown"),
+        ("V41_FUSED_QUERY_CHUNK", "-1"),
+        ("INT8_MOE_EAGER_EXTRA_MIB", "-1"),
+        ("MOE_REMOTE_WAIT_KIB", "2"),
+    ],
+)
+def test_v41_invalid_options_are_rejected_at_read_time(monkeypatch, suffix, bad):
+    name = "VLLM_SAIL_" + suffix
+    monkeypatch.setenv(name, bad)
+    with pytest.raises(ValueError, match=name):
+        getattr(envs, name)

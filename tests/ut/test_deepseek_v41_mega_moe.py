@@ -1425,8 +1425,12 @@ def test_megamoe_mma_type_resolution(modules, monkeypatch):
 @pytest.mark.parametrize("w8a8", [False, True])
 @pytest.mark.parametrize("weight_format", ["mxfp4", "int8_channelwise"])
 @pytest.mark.parametrize("enable_eplb", [False, True])
+@pytest.mark.parametrize(
+    "eager,budget,wait,expected_mib",
+    [(True, 0, None, 0), (False, 128, "0", 128), (True, 128, "1", 192)],
+)
 def test_int8_constructor_normalizes_weight_and_kernel_formats(
-    modules, w8a8, weight_format, enable_eplb
+    modules, w8a8, weight_format, enable_eplb, eager, budget, wait, expected_mib
 ):
     modules(
         "vllm_sail.models.deepseek_v41.config",
@@ -1434,15 +1438,22 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
     )
     modules("vllm_sail.envs", VLLM_SAIL_MEGA_MOE_MMA_TYPE="fp8xfp4")
     api = load_patch(_MEGAMOE_API)
+    environ = {"DG_MEGAMOE_SCATTER_WAIT": "0"}
     config = SimpleNamespace(
         w8a8=w8a8,
         model_config=SimpleNamespace(
+            enforce_eager=eager,
             hf_config=SimpleNamespace(
                 model_type="deepseek_v41" if w8a8 else "deepseek_v4",
                 expert_dtype="fp4" if w8a8 else "int8",
-            )
+            ),
         ),
-        parallel_config=SimpleNamespace(enable_eplb=enable_eplb),
+        parallel_config=SimpleNamespace(
+            enable_eplb=enable_eplb,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+            enable_dbo=False,
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -1462,9 +1473,13 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
             "mma_type_for_expert_dtype": api.mma_type_for_expert_dtype,
             "mega_moe_kernel_kwargs": api.mega_moe_kernel_kwargs,
             "EplbLayerState": SimpleNamespace,
+            "os": SimpleNamespace(environ=environ),
+            "logger": SimpleNamespace(info_once=lambda *args: None),
             "sail_envs": SimpleNamespace(
+                VLLM_SAIL_MOE_REMOTE_WAIT_KIB=wait,
+                VLLM_SAIL_INT8_MOE_EAGER_EXTRA_MIB=64,
                 VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE=0,
-                VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB=0,
+                VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB=budget,
             ),
         },
     )
@@ -1494,6 +1509,8 @@ def test_int8_constructor_normalizes_weight_and_kernel_formats(
         assert registered == []
         hf.model_type = original_type
     init(expert, config, **kwargs)
+    assert expert._workspace_mib == expected_mib
+    assert environ["DG_MEGAMOE_SCATTER_WAIT"] == ("0" if wait is None else wait)
     assert expert._int8_eplb is enable_eplb
     assert expert.localized is False
     assert expert.weight_format == "int8_channelwise"

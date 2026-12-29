@@ -172,6 +172,7 @@ def prefill(gate, modules, monkeypatch):
         swa=20,
         topk=0,
         int8=False,
+        query_chunk=0,
     ):
         metadata = state.metadata
         rows = metadata.num_prefill_tokens
@@ -196,6 +197,7 @@ def prefill(gate, modules, monkeypatch):
             scale=1,
             attn_sink=object(),
             _uses_channelwise_o_proj=False,
+            _fused_query_chunk=query_chunk,
         )
         if always_gathers is not None:
             layer.always_gathers_compressed_kv = always_gathers
@@ -354,3 +356,24 @@ def test_mixed_decode_prefill_offsets_and_actual_sequence_lengths(prefill):
     prefill.run(swa=30)
     assert len(prefill.compressed()) == 1
     assert prefill.inputs[-1][0] == [10] * 8 + [30] * 4
+
+
+def test_int8_query_chunks_preserve_decode_offset_and_partial_tail(prefill):
+    metadata = prefill.metadata
+    metadata.num_decodes = 1
+    metadata.num_decode_tokens = 2
+    metadata.num_prefill_tokens = 3
+    metadata.query_start_loc = Ints([0, 2, 5])
+    metadata.query_start_loc_cpu = Ints([0, 2, 5])
+    metadata.block_table = prefill.flash.block_table = Ints([7, 0])
+    expected = prefill.run(source=True, int8=True)
+    assert expected == ([None, None, 10, 10, 10], [None, None, 1, 1, 1])
+    original_kv, original_indices = prefill.inputs.pop()
+
+    assert prefill.run(int8=True, query_chunk=2) == expected
+    assert len(prefill.compressed()) == 1
+    assert len(prefill.inputs) == 2
+    (kv_a, indices_a), (kv_b, indices_b) = prefill.inputs
+    assert kv_a == kv_b == original_kv
+    assert len(indices_a) == 2 * len(indices_b)
+    assert indices_a + indices_b == original_indices

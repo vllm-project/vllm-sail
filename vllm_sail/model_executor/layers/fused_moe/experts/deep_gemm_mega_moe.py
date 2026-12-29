@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import vllm.envs as envs
 from vllm.distributed import get_ep_group
@@ -134,6 +136,10 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._workspace_alignment = 1
         self._workspace_ready = False
         if self.mma_type == "int8xint8":
+            wait = sail_envs.VLLM_SAIL_MOE_REMOTE_WAIT_KIB
+            if wait is not None:
+                os.environ["DG_MEGAMOE_SCATTER_WAIT"] = wait
+                logger.info_once("INT8 MegaMoE scatter wait: %s KiB", wait)
             cap = sail_envs.VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE
             self._workspace_mib = sail_envs.VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB
             if cap < 0 or self._workspace_mib < 0:
@@ -142,6 +148,16 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
                 raise ValueError("Choose either an INT8 workspace budget or a row cap")
             if self._workspace_mib:
                 self._workspace_eager = vllm_config.model_config.enforce_eager
+                if self._workspace_eager:
+                    # Every EP rank must use the same symmetric workspace budget.
+                    extra = sail_envs.VLLM_SAIL_INT8_MOE_EAGER_EXTRA_MIB
+                    if extra:
+                        self._workspace_mib += extra
+                        logger.info_once(
+                            "INT8 MegaMoE eager workspace: %d MiB including %d extra",
+                            self._workspace_mib,
+                            extra,
+                        )
             if self._workspace_mib or 0 < cap < self.max_num_tokens:
                 pc = vllm_config.parallel_config
                 if (
