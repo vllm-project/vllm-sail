@@ -492,7 +492,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         "VLLM_SAIL_DSV41_SGL_HS64",
         section="DeepSeek V4.1",
         default=False,
-        description="Use compact HS64 KV inputs for eligible M890 DP32 DSpark verification on FlashMLA 1224.",
+        description="Use compact HS64 KV inputs for eligible M890 DP32 or DP64 DSpark verification on FlashMLA 1224.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_REUSE_TOPK",

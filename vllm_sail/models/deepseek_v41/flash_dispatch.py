@@ -33,7 +33,7 @@ def flash_role(config):
     if spec is None and parallel.data_parallel_size == 8:
         return "prefill"
     if (
-        parallel.data_parallel_size == 32
+        parallel.data_parallel_size in (32, 64)
         and spec is not None
         and spec.use_dspark()
         and spec.num_speculative_tokens == 3

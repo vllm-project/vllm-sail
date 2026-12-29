@@ -36,8 +36,10 @@ def config():
     )
 
 
-def test_roles():
+@pytest.mark.parametrize("dp", [32, 64])
+def test_roles(dp):
     c = config()
+    c.parallel_config.data_parallel_size = dp
     assert flash_role(c) == "verify"
     c.speculative_config.enable_adaptive_verification = True
     assert flash_role(c) is None
@@ -46,6 +48,30 @@ def test_roles():
     c.parallel_config.data_parallel_size = 8
     assert flash_role(c) == "prefill"
     c.parallel_config.enable_eplb = True
+    assert flash_role(c) is None
+
+
+@pytest.mark.parametrize("dp", [1, 8, 16, 128])
+def test_unsupported_verification_world(dp):
+    c = config()
+    c.parallel_config.data_parallel_size = dp
+    assert flash_role(c) is None
+
+
+@pytest.mark.parametrize(
+    "group, field, value",
+    [
+        ("parallel_config", "enable_expert_parallel", False),
+        ("parallel_config", "enable_eplb", True),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("speculative_config", "num_speculative_tokens", 2),
+        ("speculative_config", "use_dspark", lambda: False),
+    ],
+)
+def test_dp64_verification_guards(group, field, value):
+    c = config()
+    c.parallel_config.data_parallel_size = 64
+    setattr(getattr(c, group), field, value)
     assert flash_role(c) is None
 
 
