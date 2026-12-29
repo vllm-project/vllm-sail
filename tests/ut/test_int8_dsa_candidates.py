@@ -30,13 +30,68 @@ def test_disabled_fast_paths_do_not_inspect_inputs(monkeypatch):
     assert not mask(None, None, None, 8, 1, 512)
 
 
+@pytest.mark.parametrize(
+    "shape,dtype,device,strides",
+    [
+        ((2,), "fp32", "cuda:0", (1,)),
+        ((2, 4095), "fp32", "cuda:0", (4096, 1)),
+        ((2, 4096), "bf16", "cuda:0", (4096, 1)),
+        ((2, 4096), "fp32", "cuda:1", (4096, 1)),
+        ((2, 4096), "fp32", "cuda:0", (8192, 2)),
+        ((2, 4096), "fp32", "cuda:0", (4095, 1)),
+    ],
+)
+def test_invalid_native_scores_fail_before_inplace_launch(
+    shape, dtype, device, strides
+):
+    restore = function(
+        OPS + "page_prune.py",
+        "_restore_scores",
+        {"torch": NS(float32="fp32"), "_reverse": {}},
+    )
+    scores = NS(
+        shape=shape,
+        dtype=dtype,
+        device=device,
+        stride=lambda dim=None: strides if dim is None else strides[dim],
+    )
+    with pytest.raises(RuntimeError, match="non-overlapping FP32"):
+        restore(scores, NS(device="cuda:0"), NS(shape=(2, 64)), None)
+
+
+@pytest.mark.parametrize("row_stride", [4096, 4224])
+def test_restore_preserves_native_row_stride(row_stride):
+    calls = []
+
+    def launch(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    restore = function(
+        OPS + "page_prune.py",
+        "_restore_scores",
+        {"torch": NS(float32="fp32"), "_reverse": {(2,): launch}},
+    )
+    scores = NS(
+        shape=(2, 4096),
+        dtype="fp32",
+        device="cuda:0",
+        stride=lambda dim: (row_stride, 1)[dim],
+    )
+    ctx, bits, back = NS(device="cuda:0"), NS(shape=(2, 64)), object()
+    restore(scores, ctx, bits, back)
+    args, kwargs = calls.pop()
+    assert args == (scores, ctx, bits, back, row_stride, 64, 2048)
+    assert kwargs == {"num_warps": 8}
+    assert not calls
+
+
 @pytest.mark.requires_runtime
 @pytest.mark.ppu
 def test_compaction_restores_dense_candidate_positions(monkeypatch):
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("requires a device")
-    from vllm_sail.attention.ops.page_prune import _mark, _pack, _reverse
+    from vllm_sail.attention.ops.page_prune import _mark, _pack, _restore_scores
     from vllm_sail.attention.ops.valid_mask import try_valid_mask
 
     monkeypatch.setenv("VLLM_SAIL_DSA_VALID_MASK", "1")
@@ -56,7 +111,7 @@ def test_compaction_restores_dense_candidate_positions(monkeypatch):
     # Simulate scores that identify each original token even after compaction.
     packed_cols = packed[:, :, None] * 64 + torch.arange(64, **opts)
     scores = packed_cols.reshape(rows, width).float()
-    _reverse[(rows,)](scores, ends, bits, back, width, pages, 2048, num_warps=8)
+    _restore_scores(scores, ends, bits, back)
     cols = torch.arange(width, **opts)
     visible = cols < ends[:, None]
     keep = ((cols // 8) == ids[:, :, None]).any(dim=1) | (cols == width - 1)

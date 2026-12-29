@@ -56,6 +56,29 @@ def _reverse(scores, ends, bits, back, stride, P: tl.constexpr, B: tl.constexpr)
         start -= B
 
 
+def _restore_scores(scores, ctx, bits, back):
+    # Each program writes the visible part of one row in place. Check
+    # the native output even when Python runs with assertions disabled.
+    rows, pages = bits.shape
+    width = pages * 64
+    if (
+        scores.shape != (rows, width)
+        or scores.device != ctx.device
+        or scores.dtype != torch.float32
+        or scores.stride(1) != 1
+        or (rows > 1 and scores.stride(0) < width)
+    ):
+        raise RuntimeError(
+            "INT8 paged MQA requires non-overlapping FP32 score rows of "
+            f"shape {(rows, width)} on {ctx.device} with unit column stride. "
+            f"Got {scores.shape}, {scores.dtype}, {scores.device}, "
+            f"strides {scores.stride()}."
+        )
+    _reverse[(rows,)](
+        scores, ctx, bits, back, scores.stride(0), pages, 2048, num_warps=8
+    )
+
+
 def score_pages(q, cache, weights, ctx, tables, choices, bs, width, topk, backend):
     if (
         not sail_envs.VLLM_SAIL_DSA_PAGE_PRUNE
@@ -122,11 +145,7 @@ def score_pages(q, cache, weights, ctx, tables, choices, bs, width, topk, backen
         max_model_len=width,
         clean_logits=False,
     )
-    assert scores.dtype == torch.float32 and scores.stride(1) == 1
-    assert scores.shape == (rows, width)
-    _reverse[(rows,)](
-        scores, ctx, bits, back, scores.stride(0), pages, 2048, num_warps=8
-    )
+    _restore_scores(scores, ctx, bits, back)
     _log.info_once(
         "SAIL exact page pruning active inplace width=%d choices=%d", width, n
     )
