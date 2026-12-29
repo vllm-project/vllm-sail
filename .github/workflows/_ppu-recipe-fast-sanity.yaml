@@ -368,6 +368,10 @@ jobs:
           container_options: |
             shm_size: 32Gi
           command: |
+            # Temporary IMEX diagnostic for the Kimi two-node validation only.
+            if [ "$POLICY_PATH" = "tests/ppu/policy/models/kimi-k3.1-pro-prefill.yaml" ] && [ "$PPU_CI_RECIPE_NODES" = 2 ]; then
+              export PCCL_MNNVL_ENABLE=0
+            fi
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
       - name: Collect and validate K8s pod artifacts
