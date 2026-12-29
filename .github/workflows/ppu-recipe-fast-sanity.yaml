@@ -41,7 +41,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
-      pr_mode: false
+      pr_mode: true
       pr_head_sha: ${{ github.sha }}
       wheel_source_sha: ${{ github.sha }}
       build_run_id: ${{ github.run_id }}
