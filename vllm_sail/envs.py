@@ -552,7 +552,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         "VLLM_SAIL_DSV41_MASK_I32",
         section="DeepSeek V4.1",
         default=False,
-        description="Fuse the padding mask with int32 route conversion for DP32 verification.",
+        description="Fuse the padding mask with int32 route conversion for DP32 or DP64 verification.",
     ),
     _bool_spec(
         "VLLM_SAIL_DSV41_VERIFY_POS",

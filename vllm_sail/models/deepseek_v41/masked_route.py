@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge the padding mask and MegaMoE's int32 conversion on the DP32 target."""
+"""Merge the padding mask and MegaMoE's int32 conversion for DP32 and DP64."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -27,7 +27,7 @@ def mask_route(experts, x, weights, ids, padding):
         n in (64, 128)
         and experts.mma_type == "fp4xfp4"
         and experts.num_experts == experts.num_logical_experts == 384
-        and experts.num_local_experts == 12
+        and experts.num_local_experts in (6, 12)
         and experts.top_k == 6
         and experts.eplb_state.logical_to_physical_map is None
         and experts._workspace_tokens >= n
