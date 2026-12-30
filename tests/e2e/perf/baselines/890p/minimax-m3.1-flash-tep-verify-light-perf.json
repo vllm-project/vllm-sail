@@ -13,7 +13,7 @@
       "median_us": 71955.2734375
     },
     "verify_bs8_ctx128k": {
-      "median_us": 117658.3515625
+      "median_us": 113440.375
     },
     "verify_bs8_ctx32k": {
       "median_us": 59626.09765625
