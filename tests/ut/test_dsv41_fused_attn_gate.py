@@ -299,6 +299,55 @@ def test_verify_capture_identity_without_schedule_abi(gate, monkeypatch):
     assert graph() is None
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_verify_qnorm_without_schedule_abi(gate, modules, monkeypatch, supported):
+    """QNorm must accept a native capture and retain its own layout fallback."""
+    mod = gate.module
+    cls = mod.PPUDeepseekV4MegaAttnAttention
+    monkeypatch.setattr(mod, "__package__", "vllm_sail.models.deepseek_v41")
+    monkeypatch.setattr(
+        mod, "_API", SimpleNamespace(native_fp8_capture_id=lambda _: 42)
+    )
+    monkeypatch.setattr(
+        mod.torch.cuda,
+        "current_stream",
+        lambda _: SimpleNamespace(cuda_stream=7),
+        raising=False,
+    )
+    monkeypatch.setattr(mod.torch, "Tensor", SimpleNamespace, raising=False)
+    monkeypatch.setattr(mod.torch, "is_grad_enabled", lambda: False, raising=False)
+    monkeypatch.setattr(
+        mod.torch,
+        "compiler",
+        SimpleNamespace(is_compiling=lambda: False),
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_SAIL_DSV41_Q_NORM_FP8", "1")
+    layer = object.__new__(cls)
+    layer._sail_flash_target = True
+    layer.q_lora_rank, layer.head_dim = 1280, 512
+    layer._can_fuse_query_quant = layer.use_pcp = False
+    raw = SimpleNamespace(
+        shape=(32, 1792),
+        ndim=2,
+        dtype=mod.torch.bfloat16,
+        device="cuda:0",
+        stride=lambda i: (1808, 1)[i],
+        is_cuda=True,
+    )
+    candidate, fallback = object(), object()
+    monkeypatch.setattr(
+        cls.__bases__[0], "_split_qkv_and_norm", lambda *_: fallback, raising=False
+    )
+    modules(
+        "vllm_sail.models.deepseek_v41.verify_inputs",
+        quantized_queries=lambda *_: candidate,
+    )
+    assert mod._verification_capture(raw) == ("cuda:0", 7, 42)
+    layer.use_pcp = not supported
+    assert layer._split_qkv_and_norm(raw) is (candidate if supported else fallback)
+
+
 @pytest.mark.parametrize("change", ["same", "eager", "table", "index", "graph", "off"])
 def test_verify_schedule_uses_the_length_producer(
     packed_case, modules, monkeypatch, change

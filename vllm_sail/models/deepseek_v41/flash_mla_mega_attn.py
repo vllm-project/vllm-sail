@@ -847,6 +847,30 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
         return FlashIndexer if base is DeepseekV4Indexer else base
 
+    def _split_qkv_and_norm(self, raw):
+        if (
+            ppu_envs.VLLM_SAIL_DSV41_Q_NORM_FP8
+            and getattr(self, "_sail_flash_target", False)
+            and isinstance(raw, torch.Tensor)
+            and raw.ndim == 2
+            and raw.shape[0] > 0
+            and raw.shape[1] == self.q_lora_rank + self.head_dim
+            and raw.dtype == torch.bfloat16
+            and raw.is_cuda
+            and raw.stride(1) == 1
+            and raw.stride(0) >= raw.shape[1]
+            and not self._can_fuse_query_quant
+            and not self.use_pcp
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from .verify_inputs import quantized_queries
+
+            candidate = quantized_queries(self, raw)
+            if candidate is not None:
+                return candidate
+        return super()._split_qkv_and_norm(raw)
+
     def _wq_b_proj(self, qr, qr_scale=None):
         if getattr(self, "_sail_joint_weights", None) is not None:
             from .joint_query import ProjectedQueries

@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DSV41_REUSE_TOPK: bool = False
     VLLM_SAIL_DSV41_REUSE_POSITIONS: bool = False
     VLLM_SAIL_DSV41_VERIFY_POS: bool = False
+    VLLM_SAIL_DSV41_Q_NORM_FP8: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -114,6 +115,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DSV41_REUSE_TOPK: bool = False
     VLLM_PPU_DSV41_REUSE_POSITIONS: bool = False
     VLLM_PPU_DSV41_VERIFY_POS: bool = False
+    VLLM_PPU_DSV41_Q_NORM_FP8: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -473,6 +475,12 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="DeepSeek V4.1",
         default=False,
         description="Reuse int32 target positions within one full graph traversal.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_Q_NORM_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Fuse Q-A normalization and FP8 quantization on eligible verification rows.",
     ),
     # -- Runtime environment -----------------------------------------------
     _str_spec(

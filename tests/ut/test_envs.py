@@ -31,6 +31,7 @@ BOOL_DEFAULTS = {
     "DSV41_REUSE_TOPK": False,
     "DSV41_REUSE_POSITIONS": False,
     "DSV41_VERIFY_POS": False,
+    "DSV41_Q_NORM_FP8": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,
     "STEP5_TP_DENSE_FFN": False,
