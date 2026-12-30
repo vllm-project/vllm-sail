@@ -11,11 +11,13 @@ pytestmark = pytest.mark.ppu
 @pytest.mark.parametrize("cpu_offload", [False, True])
 def test_channelwise_engram_lookup_preserves_fp32_scales(cpu_offload):
     import torch
+    from vllm.platforms import current_platform
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
     import vllm_sail
 
     vllm_sail.register_out_of_tree()
+    current_platform.register_triton_kernel_overrides()
     from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
     placement = (

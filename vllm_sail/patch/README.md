@@ -15,7 +15,8 @@ as a last resort.
      `register_mla_prefill_backend`
    - Models → `vllm.ModelRegistry.register_model`
 2. **A platform hook.** `PPUPlatform.apply_config_platform_defaults`,
-   `get_valid_backends`, `use_custom_allreduce`, … are virtual by design. Most
+   `register_triton_kernel_overrides`, `get_valid_backends` and
+   `use_custom_allreduce` are virtual by design. Most
    config-level differences belong here.
 3. **An attention backend.** Register a backend class rather than patching the
    selection logic.
@@ -121,8 +122,8 @@ Run the revision comparison below when updating the upstream pin.
 | Class method / property | `@patch("vllm.mod", "Cls.method")` | Resolves `Cls` internally; preserves `staticmethod` / `classmethod` / `property`. |
 | Data constant / lookup table | `patch_value("vllm.mod", "NAME", value, ...)` | Imperative, not a decorator. |
 
-**Triton kernels: `@patch` must be the outermost decorator**, so that the fully
-decorated Triton object is what gets installed:
+Use the core Triton dispatcher for kernel overrides. Where a residual patch is
+necessary, keep `@patch` outermost so it receives the decorated Triton object.
 
 ```python
 @patch("vllm.some_module", "target_kernel", reason=..., remove_when=...)

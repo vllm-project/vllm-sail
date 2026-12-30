@@ -392,6 +392,21 @@ class PPUPlatform(CudaPlatformBase):
         super().import_kernels()
 
     @classmethod
+    @cache
+    def register_triton_kernel_overrides(cls) -> None:
+        """Install PPU kernels once, before the worker can warm up any JITs."""
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON:
+            return
+
+        from vllm.triton_utils.dispatcher import register_kernels
+
+        from vllm_sail.triton_kernels import get_kernel_overrides
+
+        register_kernels(get_kernel_overrides(cls.get_device_capability()))
+
+    @classmethod
     def pre_register_and_update(cls, parser=None) -> None:
         from vllm_sail import _custom_ops as sail_ops
 

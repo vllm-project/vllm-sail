@@ -31,7 +31,10 @@ Both entry points use the allowlist name `ppu`, declared in
 2. **General registration:** `vllm_sail.register_out_of_tree()` checks vLLM
    compatibility, installs patches, registers operators and kernels, and
    registers model implementations.
-3. **Execution:** platform hooks and selected operators load the required PPU
+3. **Worker initialization:** vLLM calls
+   `PPUPlatform.register_triton_kernel_overrides()` before constructing the
+   worker. The core dispatcher updates kernel aliases and warmup owners.
+4. **Execution:** platform hooks and selected operators load the required PPU
    libraries and run the workload.
 
 vLLM calls general plugins in the server, engine and worker processes. Each hook

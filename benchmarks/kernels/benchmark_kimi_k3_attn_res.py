@@ -6,15 +6,10 @@ Ported from vllm-sail commit cb96715 (``benchmarks/kernels/benchmark_kimi_k3_att
 and extended with the sweep the launch-table tuning needs:
 
 * ``--kernel upstream|patched|dspl|both|all``. ``upstream`` is the kernel vLLM ships in
-  ``vllm/models/kimi_k3/nvidia/ops/attn_res.py`` (or the original a patch replaced);
-  ``patched`` is the cb96715 kernel body -- the prefix seeds the online softmax instead
-  of being re-read as the last source, and the output RMSNorm's denominator is folded
-  into its epsilon term. ``patched`` resolves from ``vllm_sail.patch.performance.
-  kimi_k3_attn_res`` when that patch exists, otherwise from the verbatim reference copy
-  below,   so the A/B works before the patch lands. ``dspl`` is the software-pipelined
-  body now shipped in the patch (identical to its installed ``_attn_res_kernel``);
-  use it when the patch is already installed, because the double-patch guard
-  makes ``patched`` fall back to the reference copy in that case.
+  ``vllm/models/kimi_k3/nvidia/ops/attn_res.py``. Run before worker startup so this
+  baseline is untouched. ``patched`` uses the live SAIL kernel and its launch table
+  from ``vllm_sail.triton_kernels.kimi_k3_attn_res``. Without SAIL, the benchmark
+  retains the cb96715 reference copy. ``dspl`` is the local software-pipelined variant.
 * ``--block-l`` / ``--num-warps`` / ``--num-stages`` take lists. Every combination is
   timed for every ``(num_blocks, num_tokens)`` shape, next to the configuration the
   model launches today ("production") and the GB300 table from cb96715.
@@ -64,15 +59,14 @@ from vllm.triton_utils import tl, triton
 # ``ops/__init__.py`` re-exports the function under the module's own name, so the
 # submodule itself has to be resolved through the import system.
 OPS_MODULE = "vllm.models.kimi_k3.nvidia.ops.attn_res"
-KERNEL_TARGET = f"{OPS_MODULE}._attn_res_kernel"
-PATCH_MODULE = "vllm_sail.patch.performance.kimi_k3_attn_res"
-PATCH_MARKER = "__vllm_sail_patch__"
-
+SAIL_MODULE = "vllm_sail.triton_kernels.kimi_k3_attn_res"
 attn_res_ops = import_module(OPS_MODULE)
-
-# Captured at import time, before any patch module is imported below: this is the
-# launch configuration the model runs today.
-_INSTALLED_CONFIG_FN = getattr(attn_res_ops, "attn_res_triton_config", None)
+try:
+    sail_attn_res = import_module(SAIL_MODULE)
+except ModuleNotFoundError as exc:
+    if exc.name not in {"vllm_sail", "vllm_sail.triton_kernels", SAIL_MODULE}:
+        raise
+    sail_attn_res = None
 
 HIDDEN_SIZE = 7168
 MAX_BLOCKS = 8
@@ -81,8 +75,7 @@ BLOCK_D = triton.next_power_of_2(HIDDEN_SIZE)
 
 
 # ---------------------------------------------------------------------------
-# Reference copy of the cb96715 kernel body (used only when the patch module
-# does not exist yet). Keep byte-identical to the patch's `_attn_res_kernel`.
+# Reference copy of the cb96715 kernel for standalone use without SAIL.
 # ---------------------------------------------------------------------------
 @triton.jit
 def _patched_attn_res_kernel(
@@ -219,16 +212,9 @@ def _patched_attn_res_kernel(
 # Launch configuration references
 # ---------------------------------------------------------------------------
 def production_config(num_tokens: int, num_blocks: int) -> tuple[int, int, int]:
-    """The (BLOCK_L, num_warps, num_stages) the model launches today.
-
-    With the cb96715 patch installed this is its table; without it, upstream 0.35.0's
-    heuristic: one prefill/decode pair with num_stages=2.
-    """
-    if callable(_INSTALLED_CONFIG_FN):
-        try:
-            return tuple(_INSTALLED_CONFIG_FN(num_tokens, num_blocks))  # type: ignore[return-value]
-        except Exception:
-            pass
+    """Use the same (BLOCK_L, num_warps, num_stages) as the PPU worker."""
+    if sail_attn_res is not None:
+        return sail_attn_res.attn_res_triton_config(num_tokens, num_blocks)
     if num_tokens >= 256 or num_blocks <= 1:
         return 1, 4, 2
     return 4, 8, 2
@@ -260,31 +246,17 @@ class KernelVariant:
 
 
 def resolve_kernels(selection: str) -> list[KernelVariant]:
-    installed = attn_res_ops._attn_res_kernel
-    try:
-        from vllm_sail.patch.utils import PATCH_MARKER as marker_name
-    except Exception:
-        marker_name = PATCH_MARKER
-    markers = getattr(installed, marker_name, None)
-    markers = markers if isinstance(markers, dict) else {}
-    # Resolved first: importing the patch module below installs itself.
-    upstream = markers.get(KERNEL_TARGET, installed)
-
-    if KERNEL_TARGET in markers:
-        patched, patched_source = installed, f"{PATCH_MODULE} (installed)"
+    upstream = attn_res_ops._attn_res_kernel
+    if not hasattr(upstream, "run"):
+        raise RuntimeError("Start the benchmark before worker kernel registration")
+    if sail_attn_res is not None:
+        patched, patched_source = sail_attn_res._attn_res_kernel, SAIL_MODULE
     else:
-        patched, patched_source = None, None
-        try:
-            patched = import_module(PATCH_MODULE)._attn_res_kernel
-            patched_source = PATCH_MODULE
-        except Exception:
-            patched = _patched_attn_res_kernel
-            patched_source = "reference copy of the cb96715 kernel body"
+        patched = _patched_attn_res_kernel
+        patched_source = "reference copy of the cb96715 kernel body"
     variants = {
-        "upstream": KernelVariant(
-            "upstream", upstream, f"{OPS_MODULE} (or the original a patch replaced)"
-        ),
-        "patched": KernelVariant("patched", patched, patched_source),  # type: ignore[arg-type]
+        "upstream": KernelVariant("upstream", upstream, OPS_MODULE),
+        "patched": KernelVariant("patched", patched, patched_source),
     }
     names = ["upstream", "patched"] if selection == "both" else [selection]
     if selection == "dspl":
@@ -414,9 +386,9 @@ def _dspl_attn_res_kernel(
                     + ((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L))[:, None]
                     * stride_block_r
                     + d_offsets[None, :],
-                    mask=(
-                        ((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L)) < num_blocks
-                    )[:, None]
+                    mask=(((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L)) < num_blocks)[
+                        :, None
+                    ]
                     & d_mask[None, :],
                     other=0.0,
                     eviction_policy="evict_first",
@@ -427,18 +399,14 @@ def _dspl_attn_res_kernel(
             reciprocal_std = tl.rsqrt(
                 tl.sum(values * values, axis=1) * (1.0 / hidden_size) + eps
             )
-            logits = (
-                tl.sum(values * input_qk_weight[None, :], axis=1) * reciprocal_std
-            )
+            logits = tl.sum(values * input_qk_weight[None, :], axis=1) * reciprocal_std
             scores = tl.where(source_mask, logits, -float("inf"))
 
             new_max_logit = tl.maximum(max_logit, tl.max(scores, axis=0))
             old_scale = tl.exp(max_logit - new_max_logit)
             block_scales = tl.exp(scores - new_max_logit)
             denominator = denominator * old_scale + tl.sum(block_scales, axis=0)
-            mixed = mixed * old_scale + tl.sum(
-                block_scales[:, None] * values, axis=0
-            )
+            mixed = mixed * old_scale + tl.sum(block_scales[:, None] * values, axis=0)
             max_logit = new_max_logit
             if t + 1 < num_tiles:
                 tile0 = tile_next.to(tl.float32)
@@ -450,8 +418,7 @@ def _dspl_attn_res_kernel(
 
     if APPLY_OUTPUT_NORM:
         output_reciprocal_std = tl.rsqrt(
-            tl.sum(tl.where(d_mask, mixed * mixed, 0.0), axis=0)
-            * (1.0 / hidden_size)
+            tl.sum(tl.where(d_mask, mixed * mixed, 0.0), axis=0) * (1.0 / hidden_size)
             + output_norm_eps * denominator * denominator
         )
         output_norm_weight = tl.load(
@@ -635,11 +602,7 @@ def launch(
 ) -> None:
     block_l, num_warps, num_stages = config
     num_tokens = inputs.prefix.shape[0]
-    extra = (
-        {}
-        if variant.name != "dspl"
-        else {"D_SPLITS": d_splits}
-    )
+    extra = {} if variant.name != "dspl" else {"D_SPLITS": d_splits}
     variant.kernel[(num_tokens,)](
         inputs.prefix,
         inputs.delta if has_delta else None,
@@ -708,8 +671,14 @@ def validate(
     config = (1, 4, 2)
     d_splits = 4 if variant.name == "dspl" else 1
     launch(
-        variant, inputs, output, num_blocks, config, has_delta=has_delta,
-        write_block=write_block, d_splits=d_splits,
+        variant,
+        inputs,
+        output,
+        num_blocks,
+        config,
+        has_delta=has_delta,
+        write_block=write_block,
+        d_splits=d_splits,
     )
     torch.accelerator.synchronize()
     stats.record(variant.kernel, (variant.name, num_blocks, config))
@@ -790,12 +759,14 @@ def parse_args() -> argparse.Namespace:
         "production and GB300 ones)",
     )
     parser.add_argument(
-        "--no-delta", action="store_true",
+        "--no-delta",
+        action="store_true",
         help="drop the prefix add (HAS_DELTA=False): the call right after a block "
         "write, or the model's final attn_res",
     )
     parser.add_argument(
-        "--write-block", action="store_true",
+        "--write-block",
+        action="store_true",
         help="also store the updated prefix into a block (WRITE_BLOCK=True)",
     )
     parser.add_argument(
@@ -936,8 +907,10 @@ def write_markdown(
         for num_blocks in args.num_blocks:
             for num_tokens in args.num_tokens:
                 rows = [
-                    r for r in rows_v
-                    if r.num_blocks == num_blocks and r.num_tokens == num_tokens
+                    r
+                    for r in rows_v
+                    if r.num_blocks == num_blocks
+                    and r.num_tokens == num_tokens
                     and r.median_us is not None
                 ]
                 if not rows:
@@ -950,7 +923,9 @@ def write_markdown(
                 prod_row = by_cfg.get(production)
                 gb_row = by_cfg.get(gb300)
                 best_cfg_label = (
-                    f"{best.cfg} d{best.d_splits}" if best.d_splits not in (None, 1) else f"{best.cfg}"
+                    f"{best.cfg} d{best.d_splits}"
+                    if best.d_splits not in (None, 1)
+                    else f"{best.cfg}"
                 )
                 bytes_tok = bytes_per_call(
                     variant.name, num_blocks, has_delta=env["has_delta"]
@@ -959,10 +934,10 @@ def write_markdown(
                 copy_bw = roofline.get((num_blocks, num_tokens))
                 copy_us = bytes_total / copy_bw * 1e6 if copy_bw else None
 
-                def ratio(row: Result | None) -> str:
+                def ratio(row: Result | None, best_us=best.median_us) -> str:
                     if row is None or row.median_us is None:
                         return "-"
-                    return f"{row.median_us / best.median_us:.2f}x"
+                    return f"{row.median_us / best_us:.2f}x"
 
                 lines.append(
                     f"| {num_blocks} | {num_tokens} | {production} | "
@@ -983,14 +958,21 @@ def write_markdown(
 
         # Best grid configuration per shape, the raw material for a launch table.
         lines += ["### best (BLOCK_L, num_warps, num_stages) per shape", ""]
-        header = "| tokens \\ blocks | " + " | ".join(str(b) for b in args.num_blocks) + " |"
-        lines += [header, "| ---: | " + " | ".join("---:" for _ in args.num_blocks) + " |"]
+        header = (
+            "| tokens \\ blocks | " + " | ".join(str(b) for b in args.num_blocks) + " |"
+        )
+        lines += [
+            header,
+            "| ---: | " + " | ".join("---:" for _ in args.num_blocks) + " |",
+        ]
         for num_tokens in args.num_tokens:
             cells = []
             for num_blocks in args.num_blocks:
                 rows = [
-                    r for r in rows_v
-                    if r.num_blocks == num_blocks and r.num_tokens == num_tokens
+                    r
+                    for r in rows_v
+                    if r.num_blocks == num_blocks
+                    and r.num_tokens == num_tokens
                     and r.median_us is not None
                 ]
             cells_best = min(rows, key=lambda r: r.median_us)
@@ -1036,8 +1018,12 @@ def main() -> None:
         for variant in variants:
             for num_blocks in args.num_blocks:
                 validate(
-                    variant, num_blocks, stats, has_delta=has_delta,
-                    write_block=write_block, blocks_layout=args.blocks_layout,
+                    variant,
+                    num_blocks,
+                    stats,
+                    has_delta=has_delta,
+                    write_block=write_block,
+                    blocks_layout=args.blocks_layout,
                 )
         print(
             f"correctness: all selected block counts passed for "
@@ -1054,9 +1040,10 @@ def main() -> None:
             production = production_config(num_tokens, num_blocks)
             gb300 = gb300_config(num_tokens, num_blocks)
             if not args.no_roofline:
-                shape_bytes = bytes_per_call(
-                    "patched", num_blocks, has_delta=has_delta
-                ) * num_tokens
+                shape_bytes = (
+                    bytes_per_call("patched", num_blocks, has_delta=has_delta)
+                    * num_tokens
+                )
                 copy_bw = copy_bandwidth(shape_bytes, args.warmup_ms, args.repeat_ms)
                 roofline[(num_blocks, num_tokens)] = copy_bw
                 print(
@@ -1065,16 +1052,20 @@ def main() -> None:
                     flush=True,
                 )
             for variant in variants:
-                d_split_list = (
-                    args.d_splits if variant.name == "dspl" else [1]
-                )
+                d_split_list = args.d_splits if variant.name == "dspl" else [1]
                 for d_splits in d_split_list:
                     for config, label in configs:
                         if variant.name == "dspl":
                             label = f"{label} d{d_splits}"
                         function = partial(
-                            launch, variant, inputs, output, num_blocks, config,
-                            has_delta=has_delta, write_block=write_block,
+                            launch,
+                            variant,
+                            inputs,
+                            output,
+                            num_blocks,
+                            config,
+                            has_delta=has_delta,
+                            write_block=write_block,
                             d_splits=d_splits,
                         )
                         result = Result(
@@ -1127,18 +1118,25 @@ def main() -> None:
             torch.cuda.empty_cache()
 
     for variant in variants:
-        rows_v = [r for r in results if r.kernel == variant.name and r.median_us is not None]
+        rows_v = [
+            r for r in results if r.kernel == variant.name and r.median_us is not None
+        ]
         for num_blocks in args.num_blocks:
             for num_tokens in args.num_tokens:
                 rows = [
-                    r for r in rows_v
+                    r
+                    for r in rows_v
                     if r.num_blocks == num_blocks and r.num_tokens == num_tokens
                 ]
                 if not rows:
                     continue
                 best = min(rows, key=lambda r: r.median_us)
                 production_row = next(
-                    (r for r in rows if r.cfg == production_config(num_tokens, num_blocks)),
+                    (
+                        r
+                        for r in rows
+                        if r.cfg == production_config(num_tokens, num_blocks)
+                    ),
                     None,
                 )
                 gain = (
@@ -1146,9 +1144,10 @@ def main() -> None:
                     if production_row
                     else "production config not timed"
                 )
-                bytes_total = bytes_per_call(
-                    variant.name, num_blocks, has_delta=has_delta
-                ) * num_tokens
+                bytes_total = (
+                    bytes_per_call(variant.name, num_blocks, has_delta=has_delta)
+                    * num_tokens
+                )
                 copy_bw = roofline.get((num_blocks, num_tokens))
                 roof = (
                     f" copy={copy_bw / 1e12:.2f} TB/s "
@@ -1169,9 +1168,7 @@ def main() -> None:
             json.dumps(
                 {
                     "metadata": {**env, "args": vars(args)},
-                    "kernels": {
-                        v.name: {"source": v.source} for v in variants
-                    },
+                    "kernels": {v.name: {"source": v.source} for v in variants},
                     "copy_bandwidth_bytes_per_s": {
                         f"{nb}x{nt}": bw for (nb, nt), bw in roofline.items()
                     },

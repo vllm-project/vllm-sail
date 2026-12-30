@@ -139,10 +139,11 @@ def patched_engram(modules):
         ParallelEngramEmbedding=type("Embedding", (), {"lookup": lambda *args: None}),
     )
     original_thresholds = kernel._engram_lookup_thresholds
+    original_kernel = kernel._engram_lookup_kernel
     patch = load_patch(ENGRAM_PATCH)
     cuda.get_device_name.assert_not_called()
     assert factory.Engram._create_embedding is patch._create_embedding
-    assert kernel._engram_lookup_kernel is patch._engram_lookup_kernel
+    assert kernel._engram_lookup_kernel is original_kernel
     assert kernel._engram_lookup_thresholds is patch._engram_lookup_thresholds
     marker = getattr(patch._engram_lookup_thresholds, patch.PATCH_MARKER)
     assert marker[f"{patch._FACTORY}._engram_lookup_thresholds"] is original_thresholds

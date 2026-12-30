@@ -10,19 +10,17 @@ def load_sampler_pair():
     """Return untouched upstream and the canonical module with SAIL installed.
 
     Call in a fresh process before the sampler has been compiled or warmed up.
-    The patch must be installed before Triton first computes the filter JIT key.
+    Register the override before Triton first computes the filter JIT key.
     """
     from vllm.platforms import current_platform
     from vllm.v1.worker.gpu.sample import topk_topp_triton as installed
 
     import vllm_sail
-    from vllm_sail.patch.utils import original_of
+    from vllm_sail.platform_utils import is_ppu
 
-    is_ppu = getattr(current_platform, "is_ppu", None)
-    if (
-        not callable(is_ppu)
-        or not is_ppu()
-        or current_platform.get_device_capability() != (8, 9)
+    if not is_ppu(current_platform) or current_platform.get_device_capability() != (
+        8,
+        9,
     ):
         raise RuntimeError("The sparse sampler A/B requires a Zhenwu M890 PPU")
 
@@ -36,16 +34,12 @@ def load_sampler_pair():
 
     # Use the real plugin lifecycle, before asking Triton for compiled keys.
     vllm_sail.register_out_of_tree()
-    from vllm_sail.patch.performance import topk_topp_sparse_histogram
+    current_platform.register_triton_kernel_overrides()
+    from vllm_sail.triton_kernels import topk_topp_sparse_histogram
 
     replacement = installed._histogram
     if replacement is not topk_topp_sparse_histogram._histogram:
-        raise RuntimeError("The canonical vLLM sampler did not install the SAIL patch")
-    target = f"{installed.__name__}._histogram"
-    if original_of(replacement, target) is replacement:
-        raise RuntimeError(
-            "The SAIL registry did not record a distinct original kernel"
-        )
+        raise RuntimeError("The vLLM sampler did not install the SAIL override")
     # Distinct dependency keys do not rule out stale compiled kernels in
     # memory. Install above before any filter JIT key calculation or warmup.
     if (
