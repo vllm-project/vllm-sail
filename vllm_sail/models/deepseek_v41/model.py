@@ -70,6 +70,15 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
             )
 
             model = self.language_model.model
+            from vllm_sail import envs
+
+            if getattr(envs, "VLLM_SAIL_DSV41_COMPACT_HEAD", False):
+                from vllm_sail.models.deepseek_v41.flash_dispatch import flash_target
+
+                if flash_target(vllm_config):
+                    from vllm_sail.models.deepseek_v41.compact_head import install
+
+                    install(model)
             for i in range(model.decoder_replay_start, model.end_layer):
                 attn = model.layers[i].attn
                 if isinstance(attn, PPUDeepseekV4MegaAttnAttention):
