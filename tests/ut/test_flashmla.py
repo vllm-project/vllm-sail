@@ -163,6 +163,55 @@ _SPARSE = "vllm_sail/attention/backends/flashmla_sparse.py"
 _FP8_METHOD = "PPUFlashMLASparseImpl._fp8_flash_mla_kernel"
 
 
+@pytest.mark.parametrize(
+    "ppu, pcp, capacity, expected",
+    [
+        (True, True, 8, 16),
+        (True, True, 16, 16),
+        (True, True, 24, 24),
+        (True, False, 8, 8),
+        (False, True, 8, 8),
+    ],
+)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_sparse_pcp_cpu_scratch_covers_both_segments(
+    modules, ppu, pcp, capacity, expected, pinned
+):
+    # The CPU CI environment has no torch. The allocation must preserve
+    # upstream's choice of pinned memory and run only at initialization.
+    lens = SimpleNamespace(
+        numel=lambda: capacity,
+        is_pinned=lambda: pinned,
+        new_empty=Mock(
+            side_effect=lambda shape, **kw: SimpleNamespace(numel=lambda: shape[0])
+        ),
+    )
+
+    class Builder:
+        def __init__(self, *args):
+            self.use_pcp = pcp
+            self._context_lens_cpu = lens
+
+    modules("torch", empty=Mock(), int32=object())
+    modules("vllm.platforms.interface", DeviceCapability=SimpleNamespace)
+    modules("vllm.utils.platform_utils", num_compute_units=lambda index: 8)
+    modules(
+        "vllm.v1.attention.backends.mla.flashmla_sparse",
+        FlashMLASparseBackend=object,
+        FlashMLASparseMetadataBuilder=Builder,
+        FlashMLASparseImpl=object,
+    )
+    backend = load_patch(_SPARSE).PPUFlashMLASparseBackend
+    builder_cls = backend.get_builder_cls() if ppu else Builder
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=8))
+    builder = builder_cls(None, [], config, SimpleNamespace(index=0))
+    assert builder._context_lens_cpu.numel() == expected
+    if expected > capacity:
+        lens.new_empty.assert_called_once_with((expected,), pin_memory=pinned)
+    else:
+        lens.new_empty.assert_not_called()
+
+
 def test_sparse_backend_keeps_upstream_class_and_hooks(modules):
     class Impl:
         def _fp8_flash_mla_kernel(self, *args, **kwargs):

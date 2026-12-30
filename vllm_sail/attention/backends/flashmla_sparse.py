@@ -17,6 +17,15 @@ from vllm_sail import envs as sail_envs
 class PPUFlashMLASparseMetadataBuilder(sparse.FlashMLASparseMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if self.use_pcp:
+            # MRV2 can assign both a leading and a trailing segment per request.
+            # Size the scratch up front so torch.subtract never resizes a view.
+            rows = 2 * vllm_config.scheduler_config.max_num_seqs
+            lens = self._context_lens_cpu
+            if lens.numel() < rows:
+                self._context_lens_cpu = lens.new_empty(
+                    (rows,), pin_memory=lens.is_pinned()
+                )
         # The SAIL scheduler needs one eight-word entry per compute unit.
         self.tile_scheduler_metadata_buffer = torch.empty(
             (num_compute_units(device.index), 8), dtype=torch.int32, device=device

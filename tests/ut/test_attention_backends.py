@@ -91,7 +91,7 @@ def test_registered_classes_resolve_through_upstream_enums(
 
     class Builder:
         def __init__(self, *args):
-            pass
+            self.use_pcp = False
 
     modules(
         f"{_BACKENDS}.mla.flashmla",
