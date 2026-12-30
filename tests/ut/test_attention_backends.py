@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -55,7 +56,7 @@ def test_registration_is_lazy_and_ppu_only(modules):
 
 @pytest.mark.upstream_source
 def test_registered_classes_resolve_through_upstream_enums(
-    modules, upstream_source_root
+    modules, monkeypatch, upstream_source_root
 ):
     """Load the pinned enum implementations and the inherited platform hook."""
     source = upstream_source_root / "vllm"
@@ -76,7 +77,7 @@ def test_registered_classes_resolve_through_upstream_enums(
     for prefix in ("", ".mla.prefill"):
         name = f"{_BACKENDS}{prefix}.registry"
         path = upstream_source_root / (name.replace(".", "/") + ".py")
-        exec(compile(path.read_text(), str(path), "exec"), vars(modules(name)))
+        monkeypatch.setitem(sys.modules, name, load_patch(path))
 
     from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
