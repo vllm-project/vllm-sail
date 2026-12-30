@@ -64,7 +64,9 @@ def setup_overlap(modules):
 
         def __call__(self, x, weights, ids, shared):
             calls.append(("experts", weights, ids, shared))
-            return Tensor()
+            result = Tensor()
+            result.shape = x.shape
+            return result
 
     class Gate:
         tid2eid = None
@@ -81,8 +83,9 @@ def setup_overlap(modules):
             return x
 
     class MoE(Base):
-        def __init__(self, vllm_config):
-            self.use_native_mega_moe = self.use_mega_gate = True
+        def __init__(self, vllm_config, prefix=""):
+            self.use_native_mega_moe = True
+            self.use_mega_gate = True
             self.experts = Experts()
             self.gate = Gate()
             self.tp_size = 1
@@ -135,6 +138,10 @@ def setup_overlap(modules):
         "vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_mega_moe",
         PPUDeepGemmMegaMoEExperts=Experts,
     )
+    modules(
+        "vllm.model_executor.models.utils",
+        extract_layer_index=lambda prefix: int(prefix.split(".")[-2]),
+    )
     modules("vllm.models.deepseek_v41.nvidia.model", DeepseekV4MoE=MoE)
     modules(
         "vllm.models.deepseek_v4.nvidia.model",
@@ -153,7 +160,7 @@ def setup_overlap(modules):
         lora_config=None,
     )
     return NS(
-        layer=lambda: MoE(config),
+        layer=lambda prefix="": MoE(config, prefix=prefix),
         config=config,
         envs=envs,
         swa=swa,
@@ -164,19 +171,19 @@ def setup_overlap(modules):
     )
 
 
-@pytest.mark.parametrize("mega", [True, False])
-def test_join_after_routed_execution(setup_overlap, mega):
+@pytest.mark.parametrize("tokens", [17, 48, 64])
+def test_join_after_routed_execution(setup_overlap, tokens):
     h = setup_overlap
+    h.swa.num_decodes = h.swa.num_decode_tokens = tokens
+    h.shared.shape = h.x.shape = (tokens, 5120)
     layer = h.layer()
-    layer.use_mega_gate = mega
-    meta = NS(image_token_mask="mask") if mega else None
+    meta = NS(image_token_mask="mask")
     layer.forward(h.x, None, meta)
-    routing = [("mega_gate", "mask")] if mega else ["gate", ("topk", "logits")]
     assert h.calls == [
         ("record", "aux"),
         ("aux", "wait", "main"),
         "shared",
-        *routing,
+        ("mega_gate", "mask"),
         ("experts", "weights", "ids", None),
         ("main", "wait", "aux"),
         ("record", "main"),
@@ -186,21 +193,87 @@ def test_join_after_routed_execution(setup_overlap, mega):
 
 @pytest.mark.parametrize(
     "case",
-    ["off", "small", "large", "mixed", "multi_token", "missing", "dbo", "eplb"],
+    [
+        "off",
+        "small",
+        "large",
+        "mixed",
+        "prefill",
+        "multi_token",
+        "missing",
+        "missing_gate_metadata",
+        "dbo",
+        "eplb",
+    ],
 )
 def test_native_fallback(setup_overlap, case):
     h = setup_overlap
+    metadata = NS()
     if case == "off":
         h.envs.VLLM_SAIL_MEGA_MOE_SHARED_EXPERT_OVERLAP = False
     elif case in ("small", "large"):
         h.x.shape = (16 if case == "small" else 65, 5120)
     elif case == "mixed":
         h.swa.num_prefills = 1
+    elif case == "prefill":
+        h.swa.num_prefills = 1
+        h.swa.num_decodes = h.swa.num_decode_tokens = 0
+    elif case == "missing_gate_metadata":
+        metadata = None
     elif case == "multi_token":
         h.swa.num_decodes = 24
     elif case == "missing":
         h.ctx.attn_metadata = None
     else:
         setattr(h.config.parallel_config, f"enable_{case}", True)
-    assert h.layer().forward(h.x, None, NS()) is h.x
+    assert h.layer().forward(h.x, None, metadata) is h.x
+    assert h.calls == ["serial"]
+
+
+@pytest.mark.parametrize(
+    "case", ["verify", "disabled", "draft", "adaptive", "other", "width", "mixed"]
+)
+@pytest.mark.parametrize("mega_gate", [True, False])
+@pytest.mark.parametrize("gamma", [1, 2, 3, 5, 7])
+def test_dspark_target_only(setup_overlap, case, mega_gate, gamma):
+    h = setup_overlap
+    h.envs.VLLM_SAIL_DSPARK_SHARED_OVERLAP = case != "disabled"
+    h.config.model_config = NS(hf_config=NS(num_hidden_layers=40))
+    h.config.speculative_config = NS(
+        use_dspark=lambda: case != "other",
+        num_speculative_tokens=gamma,
+        enable_adaptive_verification=case == "adaptive",
+    )
+    h.swa.num_decodes = 1 if case == "width" else 48 // (gamma + 1)
+    h.swa.num_prefills = int(case == "mixed")
+    layer = h.layer("model.layers.40.ffn" if case == "draft" else "model.layers.3.ffn")
+    layer.use_mega_gate = mega_gate
+    layer.forward(h.x, None, NS(image_token_mask=None) if mega_gate else None)
+    if case == "verify":
+        assert "shared" in h.calls
+        route = ("mega_gate", None) if mega_gate else "gate"
+        assert h.calls.index("shared") < h.calls.index(route)
+        if not mega_gate:
+            assert ("topk", "logits") in h.calls
+        assert ("experts", "weights", "ids", None) in h.calls
+        assert h.calls[-1] == ("add", h.shared)
+    else:
+        assert h.calls == ["serial"]
+
+
+@pytest.mark.parametrize("mega_gate, verify", [(True, True), (False, False)])
+def test_missing_metadata_stays_serial(setup_overlap, mega_gate, verify):
+    h = setup_overlap
+    if verify:
+        h.envs.VLLM_SAIL_DSPARK_SHARED_OVERLAP = True
+        h.config.model_config = NS(hf_config=NS(num_hidden_layers=40))
+        h.config.speculative_config = NS(
+            use_dspark=lambda: True,
+            num_speculative_tokens=3,
+            enable_adaptive_verification=False,
+        )
+        h.swa.num_decodes = 12
+    layer = h.layer("model.layers.3.ffn")
+    layer.use_mega_gate = mega_gate
+    assert layer.forward(h.x, None, None) is h.x
     assert h.calls == ["serial"]

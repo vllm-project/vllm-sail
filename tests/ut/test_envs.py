@@ -29,6 +29,7 @@ def _deepgemm_hw_default() -> bool:
 
 BOOL_DEFAULTS = {
     "MEGA_MOE_SHARED_EXPERT_OVERLAP": False,
+    "DSPARK_SHARED_OVERLAP": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,
     "STEP5_TP_DENSE_FFN": False,

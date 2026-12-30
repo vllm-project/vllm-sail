@@ -390,21 +390,21 @@ def shared_expert_forward(self, x):
     if not current_platform.is_ppu() or not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8:
         return original(self, x)
 
+    # PPU MODIFICATION: begin
+    if not _supports_shared_fp8(self):
+        return original(self, x)
+    gate_up, _ = self.gate_up_proj(x)
+    return _finish_shared_fp8(self, gate_up)
+
+
+def _supports_shared_fp8(self):
     from vllm.model_executor.layers.activation import SiluAndMulWithClamp
-    from vllm.model_executor.layers.fusion.quant_activation import (
-        QuantizedActivation,
-        get_input_quant_key,
-    )
+    from vllm.model_executor.layers.fusion.quant_activation import get_input_quant_key
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         kFp8DynamicTokenSym,
     )
 
-    from vllm_sail._custom_ops import (
-        can_row_quant,
-        row_quant_fp8,
-    )
-
-    if not (
+    return (
         self.down_proj.prefix.endswith("shared_experts.down_proj")
         and self.down_proj.input_is_parallel
         and isinstance(self.act_fn, SiluAndMulWithClamp)
@@ -412,10 +412,17 @@ def shared_expert_forward(self, x):
         and self.act_fn.alpha == 1.0
         and self.act_fn.beta == 0.0
         and get_input_quant_key(self.down_proj) == kFp8DynamicTokenSym
-    ):
-        return original(self, x)
+    )
 
-    gate_up, _ = self.gate_up_proj(x)
+
+def _finish_shared_fp8(self, gate_up):
+    from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8DynamicTokenSym,
+    )
+
+    from vllm_sail._custom_ops import can_row_quant, row_quant_fp8
+
     if can_row_quant(gate_up, fused=True):
         quant, scale = row_quant_fp8(
             gate_up,
@@ -429,6 +436,9 @@ def shared_expert_forward(self, x):
         activation = self.act_fn(gate_up)
     out, _ = self.down_proj(activation)
     return out
+
+
+# PPU MODIFICATION: end
 
 
 # Only import this optional extension for a dedicated eager prefill service.

@@ -74,3 +74,7 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
                 attn = model.layers[i].attn
                 if isinstance(attn, PPUDeepseekV4MegaAttnAttention):
                     attn._decoder_replay = replay
+                    attn._sail_replay_start = model.decoder_replay_start
+                    ffn = getattr(model.layers[i], "ffn", None)
+                    if getattr(ffn, "_sail_role", None) == "target":
+                        ffn._sail_replay = replay
