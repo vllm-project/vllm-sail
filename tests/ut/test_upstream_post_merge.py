@@ -1264,7 +1264,7 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         step = steps[key]
         assert (
             step["uses"]
-            == "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
+            == "t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51"
         )
         assert (
             step["with"]["command"].strip()
@@ -1272,7 +1272,11 @@ def test_gate6_upstream_canary_workflow_three_gears_contract():
         )
         assert step["with"]["node_selector"] == "board-type=ZW-M890P"
         assert step["with"]["nproc_per_node"] == 1
-        assert step["with"]["default_nas_mounts"] == "none"
+        assert "default_nas_mounts" not in step["with"]
+        assert step["with"]["host_volumes"] == (
+            "/nas_aisw/datasets:/nas_aisw/datasets:ro,"
+            "/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw"
+        )
         assert step["with"]["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert step["with"]["log_dir"] == f"${{{{ steps.runtime.outputs.{log} }}}}"
         assert (
@@ -10138,7 +10142,7 @@ def cpu_registration_probe(tmp_path, cpu_patch_probe, monkeypatch):
 def test_cpu_registration_without_hgml(cpu_registration_probe, monkeypatch, mask):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
     rc, result = cpu_registration_probe(
-        "_C_stable_libtorch",
+        "_C",
         """
 import sys
 from collections import namedtuple
@@ -10175,19 +10179,20 @@ assert hgml.get_hgml().numa_node(0) == 0
 def test_cpu_registration_reports_missing_or_broken_extension(
     cpu_registration_probe, tmp_path, broken
 ):
-    # Upstream #77128 imports _C even on empty wheels. A CPU-only import
-    # shim would hide the same registration failure in real PPU pods.
+    # Only an absent _C is shimmed on empty wheels. Unknown imports and
+    # broken real extensions must still surface during registration.
+    extension = "_C" if broken else "_unknown_extension"
     if broken:
         (tmp_path / "vllm/_C.py").write_text("raise ImportError('broken extension')")
     rc, result = cpu_registration_probe(
-        "_C", "import vllm.platforms.cuda", target=_sha(901)
+        extension, "import vllm.platforms.cuda", target=_sha(901)
     )
     assert rc == 1
     assert result["stage"] == "plugin_registration"
     assert result["error_summary"] == (
         "ImportError: broken extension"
         if broken
-        else "ModuleNotFoundError: No module named 'vllm._C'"
+        else "ModuleNotFoundError: No module named 'vllm._unknown_extension'"
     )
 
 
@@ -10220,7 +10225,7 @@ hgml.get_hgml().name(0)
 
 def test_cpu_registration_hgml_with_no_devices(cpu_registration_probe):
     rc, result = cpu_registration_probe(
-        "_C_stable_libtorch",
+        "_C",
         """
 from types import SimpleNamespace
 from vllm_sail.native import hgml
