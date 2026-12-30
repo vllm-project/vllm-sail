@@ -7,8 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_sail import envs
-
 PATH = (
     Path(__file__).resolve().parents[2]
     / "vllm_sail/models/step5/ops/decode_split_prep.py"
@@ -226,8 +224,3 @@ def test_sm80_unvalidated_contract_keeps_joint(field):
 def test_sm80_disabled_or_main_rejected_keeps_joint(options):
     gate, dtypes = _load_gate(cap89=False, cap80=True, **options)
     assert not gate(*_args(dtypes, sm80=True))
-
-
-def test_default_matches_library_contract():
-    assert envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV is True
-    assert envs.VLLM_PPU_STEP5_QKNORM_ROPE_CACHEKV is True

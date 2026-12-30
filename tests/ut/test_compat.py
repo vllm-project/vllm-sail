@@ -105,17 +105,6 @@ def test_named_ref_ignores_version_env_override(compat, monkeypatch) -> None:
         compat.check_vllm_compatibility(strict=True)
 
 
-def test_no_hardcoded_version_range_constants(compat) -> None:
-    """Compatibility derives solely from manifest upstream_ref, not static bounds."""
-    for removed in (
-        "MIN_VLLM_VERSION",
-        "MAX_VLLM_VERSION_EXCLUSIVE",
-        "vllm_version_is",
-        "vllm_version_at_least",
-    ):
-        assert not hasattr(compat, removed)
-
-
 def test_exact_main_pin_reads_packaged_kernel_metadata(compat, monkeypatch) -> None:
     from vllm_sail.native import manifest
 

@@ -613,11 +613,8 @@ def test_kernel_block_sizes_follow_the_fp4_page(qsa_fp4_patch):
 def test_every_patch_point_gates_on_the_same_generation_predicate():
     """The six patch points have to agree on one predicate.
 
-    ``test_capability_matrix.py`` already pins ``is_ppu_15()`` to ZW-M890P; this
-    guards the other half. A cache laid out for the MXFP4 scorer and read by
-    upstream's Triton one -- or the reverse -- corrupts silently instead of
-    raising, so a bare ``is_ppu()`` left at any single site is worse than no
-    gate at all.
+    Reading an MXFP4 cache with the upstream Triton scorer (or vice versa)
+    silently corrupts the result. All patch points must use the same gate.
     """
     source = PATCH_FILE.read_text(encoding="utf-8")
     assert source.count("if not is_ppu_15():") == 6

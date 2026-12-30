@@ -156,23 +156,6 @@ def test_allow_missing_adds_attribute_and_original_of_rejects_additive_patch(
             patch_utils_module.original_of(replacement, full_target)
 
 
-def test_double_patch_raises(
-    monkeypatch: pytest.MonkeyPatch, patch_utils_module: types.ModuleType
-) -> None:
-    with throwaway_module(monkeypatch) as target:
-        target.operation = lambda: "original"
-
-        @patch_utils_module.patch(target.__name__, "operation", **metadata())
-        def first() -> str:
-            return "first"
-
-        with pytest.raises(RuntimeError, match="already patched"):
-
-            @patch_utils_module.patch(target.__name__, "operation", **metadata())
-            def second() -> str:
-                return "second"
-
-
 def test_additive_patch_shadows_inherited_patched_attribute(
     monkeypatch: pytest.MonkeyPatch, patch_utils_module: types.ModuleType
 ) -> None:

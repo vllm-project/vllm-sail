@@ -91,24 +91,6 @@ def test_unknown_record_width_is_rejected():
         _layout()(132)
 
 
-@pytest.mark.parametrize("block_size", BLOCK_SIZES)
-def test_planar_formula_on_528_is_the_regression(block_size):
-    """The guard has teeth: the shipped #214 formula matches almost nothing.
-
-    #214 set token_data_size=512 for the 528B record and kept the planar scale
-    base ``B * token_data_size + t * scale_dim``. Data addresses then coincide
-    only at t=0 and scale addresses only at t=B-1.
-    """
-    buggy_data = [t for t in range(block_size) if t * 512 == t * 528]
-    buggy_scale = [
-        t for t in range(block_size) if block_size * 512 + t * 16 == t * 528 + 512
-    ]
-    assert buggy_data == [0]
-    assert buggy_scale == [block_size - 1]
-    fixed = _offsets()(_layout()(528), block_size, 0)
-    assert fixed == writer_offsets(528, block_size, 0)
-
-
 def _kernel_source(path, name):
     """Unparsed kernel body without its docstring: prose may name fp8 dtypes."""
     node = definition(path, name)

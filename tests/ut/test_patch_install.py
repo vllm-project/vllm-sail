@@ -71,14 +71,7 @@ def test_all_categories_are_declared() -> None:
 
 
 def test_bugfix_category_imports_cleanly() -> None:
-    """bugfix defers target imports until install(), so bare CPU imports work.
-
-    `performance` gained the Phase-4 FLA patches, whose patch modules import
-    their vLLM targets at import time, so it moved into the vLLM-gated test
-    below (as the previous docstring of this test instructed).
-    """
-    import importlib
-
+    """The bugfix category defers target imports until installation."""
     importlib.import_module("vllm_sail.patch.bugfix")
 
 
@@ -111,19 +104,6 @@ def test_install_is_idempotent(installed_patches) -> None:
     patch_pkg.install()
     assert len(patch_pkg.PATCH_REGISTRY) == count
     assert patch_pkg.installed()
-
-
-@pytest.mark.requires_runtime
-def test_performance_category_imports_with_vllm(installed_patches) -> None:
-    """performance holds the Phase-4 FLA patches and needs vLLM to import.
-
-    Moved here from the bare-CPU test above when the FLA patches landed; the
-    installed_patches fixture already ran install(), which imports the
-    category, so this asserts the import stays clean when repeated.
-    """
-    import importlib
-
-    importlib.import_module("vllm_sail.patch.performance")
 
 
 @pytest.mark.requires_runtime
@@ -215,6 +195,7 @@ def test_auto_numa_binding_is_disabled(installed_patches) -> None:
 
 @pytest.mark.requires_runtime
 def test_every_patch_has_metadata(installed_patches) -> None:
+    assert installed_patches, "no patches installed despite vLLM being importable"
     for record in installed_patches:
         assert record.reason.strip(), record.target
         assert record.remove_when.strip(), record.target

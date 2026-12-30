@@ -154,13 +154,6 @@ def test_deepseek_v32_replaces_fp8_fused_attention(
     )
 
 
-def test_module_imports_without_vllm() -> None:
-    """models/__init__.py must not import vllm at module level."""
-    if "vllm" in sys.modules:
-        pytest.skip("vLLM is installed here; the no-vLLM property is CI-mode A")
-    assert models_pkg.register_model is not None
-
-
 def test_register_model_registers_expected_architectures(
     fresh_models_package, fake_vllm: _RecordingRegistry
 ) -> None:

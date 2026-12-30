@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Phase-4 attention and FLA patch modules.
 
-Runtime cases load vLLM through a fixture; the environment contract runs on CPU. Two vLLM targets are allowed to be unimportable in some test
+Runtime cases load vLLM through a fixture. Two targets can be unavailable in some test
 environments (``mla.prefill.flash_attn`` needs a GPU platform to pick an FA
 version; ``qwen_gdn_linear_attn`` needs ``compressed_tensors``). The patch
 modules skip themselves with a warning in that case, and
@@ -158,15 +158,6 @@ _FORWARD_PPU_CLASSES = (
     ("vllm.model_executor.layers.mhc", "MHCFusedPostPreOp"),
     ("vllm.model_executor.layers.sparse_attn_indexer", "SparseAttnIndexer"),
 )
-
-
-@pytest.mark.requires_runtime
-def test_patch_metadata_is_complete(installed) -> None:
-    """Every installed patch must carry non-empty mandatory metadata."""
-    assert installed, "no patches installed despite vLLM being importable"
-    for record in installed:
-        assert record.reason.strip(), record.target
-        assert record.remove_when.strip(), record.target
 
 
 @pytest.mark.requires_runtime
@@ -342,18 +333,6 @@ def test_fla_autotune_cache_results_follows_triton_availability(installed) -> No
         assert autotune_targets == [], autotune_targets
 
 
-def test_gdn_fused_decode_env_gate_both_ways(monkeypatch) -> None:
-    """VLLM_PPU_FUSED_GDN_DECODE is read lazily and honours both values."""
-    import vllm_sail.envs as ppu_envs
-
-    monkeypatch.setenv("VLLM_PPU_FUSED_GDN_DECODE", "0")
-    assert ppu_envs.VLLM_PPU_FUSED_GDN_DECODE is False
-    monkeypatch.setenv("VLLM_PPU_FUSED_GDN_DECODE", "1")
-    assert ppu_envs.VLLM_PPU_FUSED_GDN_DECODE is True
-    monkeypatch.setenv("VLLM_PPU_FUSED_GDN_DECODE", "true")
-    assert ppu_envs.VLLM_PPU_FUSED_GDN_DECODE is True
-
-
 @pytest.mark.requires_runtime
 def test_gdn_chunk_backend_patched_when_target_importable(installed) -> None:
     """ChunkGatedDeltaRule selects the current PLA/Triton prefill route."""
@@ -494,7 +473,7 @@ def test_mla_spec_dataclass_operations_preserve_indexer_geometry(head_slot_layou
 
 
 # ---------------------------------------------------------------------------
-# MHC tilelang launchers and metadata shape.
+# MHC tilelang launchers.
 # ---------------------------------------------------------------------------
 
 
@@ -515,30 +494,6 @@ def test_mhc_launchers_use_shared_prenorm_helper(installed) -> None:
         assert not getattr(fn, PATCH_MARKER, None), (
             "Upstream retains ownership of launchers"
         )
-
-
-@pytest.mark.requires_runtime
-def test_phase4_metadata_shape(installed) -> None:
-    """Phase-4 records pin the supported range and carry verifiable metadata."""
-    phase4_prefixes = (
-        "vllm.v1.attention.",
-        "vllm.v1.kv_cache_interface.",
-        "vllm.v1.worker.utils.",
-        "vllm.model_executor.layers.attention.",
-        "vllm.model_executor.layers.mhc.",
-        "vllm.model_executor.layers.sparse_attn_indexer.",
-        "vllm.model_executor.kernels.mhc.",
-        "vllm.model_executor.layers.mamba.gdn.",
-        "vllm.third_party.flash_linear_attention.",
-    )
-    records = [
-        record for record in installed if record.target.startswith(phase4_prefixes)
-    ]
-    assert len(records) >= 30, [r.target for r in records]
-    for record in records:
-        assert record.reason.strip(), record.target
-        assert record.remove_when.strip(), record.target
-        assert record.remove_when.strip().lower() != "todo", record.target
 
 
 @pytest.mark.upstream_source

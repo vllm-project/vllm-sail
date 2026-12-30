@@ -1,20 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline UT for the PR#229 fused norm-rope gate wiring.
+"""Offline tests for the fused norm-rope path.
 
-CPU-only tier: no torch, no vLLM, no device. Covers the three pieces of
-PR#229 that are decidable without a kernel:
+The CPU tests cover KV selection, gate decisions and kernel arguments.
 
-* Lazy parsing and legacy aliases for the main, NVFP4 and output-scale switches; INT8 weights always use integer KV,
-  while non-INT8 weights retain floating-point selection; DIRECT_INT_KV environment overrides are no longer recognized;
 * ``fused_gate`` in ``vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py``:
   every gate branch (env, kv-record, platform, capability, the opt-in NVFP4
   capability/top-k checks, the PR#59 per-token-scale capability check, wheel
   probe, topology) and the fully-open report;
-* the PR#59 output scale arms: ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` parsing
-  and alias precedence, ``_output_scale_args`` for both arms (read live, so an
-  A/B run flips only the environment), the ``_call_fused`` wheel-requirement
-  error, and static wiring of ``_alloc_attn_out`` / ``_o_proj`` / both kernel
-  call sites;
+* Both output scale modes, live environment changes, wheel requirements
+  and the arguments supplied to each kernel.
 * the ``dsv41_kv_record`` patch module: non-PPU delegation, once-per-process
   env caching, the forensic log line, and the patch metadata (target, reason,
   and remove_when);
@@ -43,7 +37,6 @@ from types import SimpleNamespace
 import pytest
 
 from tests.support.modules import load_patch
-from vllm_sail import envs
 
 _REAL_FIND_SPEC = importlib.util.find_spec
 
@@ -85,68 +78,6 @@ def _config(
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
         lora_config=None,
     )
-
-
-# ---------------------------------------------------------------------------
-# env switch parsing
-# ---------------------------------------------------------------------------
-
-
-def test_new_switches_default_off() -> None:
-    """Opt-in contract: unconfigured processes keep the baseline path."""
-    assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is False
-    assert envs.VLLM_SAIL_PPU_KV_MXFP8 is False
-    snapshot = envs.snapshot()
-    assert snapshot["VLLM_SAIL_FUSED_NORM_ROPE_ATTN"] is False
-    assert snapshot["VLLM_SAIL_PPU_KV_MXFP8"] is False
-    assert snapshot["VLLM_SAIL_PPU_KV_NVFP4"] is False
-    assert "VLLM_SAIL_MEGA_ATTN_DIRECT_INT_KV" not in snapshot
-
-
-@pytest.mark.parametrize(
-    ("sail", "ppu"),
-    [
-        ("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "VLLM_PPU_FUSED_NORM_ROPE_ATTN"),
-        ("VLLM_SAIL_PPU_KV_MXFP8", "VLLM_PPU_PPU_KV_MXFP8"),
-        ("VLLM_SAIL_PPU_KV_NVFP4", "VLLM_PPU_PPU_KV_NVFP4"),
-        (
-            "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
-            "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
-        ),
-    ],
-)
-def test_switches_turn_on_via_either_name(
-    monkeypatch: pytest.MonkeyPatch, sail: str, ppu: str
-) -> None:
-    for name in (sail, ppu):
-        monkeypatch.setenv(name, "1")
-        assert getattr(envs, sail) is True
-        assert getattr(envs, ppu) is True
-        monkeypatch.delenv(name)
-        assert getattr(envs, sail) is False
-
-
-@pytest.mark.parametrize(
-    ("sail", "ppu"),
-    [
-        ("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "VLLM_PPU_FUSED_NORM_ROPE_ATTN"),
-        ("VLLM_SAIL_PPU_KV_MXFP8", "VLLM_PPU_PPU_KV_MXFP8"),
-        ("VLLM_SAIL_PPU_KV_NVFP4", "VLLM_PPU_PPU_KV_NVFP4"),
-        (
-            "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
-            "VLLM_PPU_FUSED_ATTN_PER_TOKEN_SCALE",
-        ),
-    ],
-)
-def test_sail_name_takes_precedence_over_ppu_alias(
-    monkeypatch: pytest.MonkeyPatch, sail: str, ppu: str
-) -> None:
-    monkeypatch.setenv(ppu, "0")
-    monkeypatch.setenv(sail, "1")
-    assert getattr(envs, sail) is True
-    monkeypatch.setenv(sail, "0")
-    monkeypatch.setenv(ppu, "1")
-    assert getattr(envs, ppu) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1422,17 +1353,6 @@ def _method_source(name: str) -> str:
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
     return ast.get_source_segment(source, method) or ""
-
-
-def test_per_token_scale_switch_defaults_off() -> None:
-    """Opt-in contract: the default arm stays byte-identical to PR#54."""
-    assert envs.VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE is False
-    assert envs.snapshot()["VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE"] is False
-
-
-def test_per_token_scale_group_is_the_wv_row_width(gate) -> None:
-    """PR#59 selects the per-token format with num_per_channels == 8 * 512."""
-    assert gate.module._PER_TOKEN_SCALE_GROUP == 8 * 512 == 4096
 
 
 def test_output_scale_args_default_arm_is_the_pr54_contract(gate) -> None:

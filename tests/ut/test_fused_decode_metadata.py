@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_sail import envs
 from vllm_sail.models.deepseek_v41.fused_decode_metadata import (
     decode_fp4_direct,
     decode_with_cached_metadata,
@@ -248,16 +247,3 @@ def test_decode_comparison_detects_packed_low_byte_and_fp8_signed_zero():
         assert_fused_decode_outputs_equal((data, changed, lse), expected)
     with pytest.raises(AssertionError):
         assert_fused_decode_outputs_equal((negative_zero, scale, lse), expected)
-
-
-def test_cache_switch_alias_and_precedence(monkeypatch):
-    for name in (
-        "VLLM_SAIL_FUSED_ATTN_METADATA_CACHE",
-        "VLLM_PPU_FUSED_ATTN_METADATA_CACHE",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    assert envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE is True
-    monkeypatch.setenv("VLLM_PPU_FUSED_ATTN_METADATA_CACHE", "0")
-    assert envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE is False
-    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", "1")
-    assert envs.VLLM_PPU_FUSED_ATTN_METADATA_CACHE is True

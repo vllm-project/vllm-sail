@@ -1947,13 +1947,3 @@ def test_dspark_integer_writer_uses_caller_cache_rows_without_extra_gather(swa_w
     args = s.events[0][1]
     assert args[0] is s.gathered and args[1] is s.positions
     assert args[4].values == s.slots.values
-
-
-def test_fp8_indexer_software_fallback_is_removed():
-    tree = ast.parse((ROOT / "vllm_sail/utils/deep_gemm.py").read_text())
-    assert not any(
-        isinstance(node, ast.Name | ast.FunctionDef)
-        and getattr(node, "id", getattr(node, "name", None))
-        == "_fp8_paged_mqa_logits_ppu10"
-        for node in ast.walk(tree)
-    )

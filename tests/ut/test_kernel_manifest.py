@@ -483,11 +483,6 @@ def test_topk_real_header_overlay_preserves_launch_arguments_and_kernel_body(
     assert (upstream_source_root / _TOPK_HEADER).read_text() == source
 
 
-def test_spec_section_2_3_lists_sixteen_borrowed_ops() -> None:
-    assert len(BORROWED_OPS) == 16
-    assert sorted(BORROWED_OPS) == list(BORROWED_OPS)
-
-
 def test_tier_a_registers_every_borrowed_op(shipped: m.Manifest) -> None:
     """Tier a must cover everything the plugin already calls.
 

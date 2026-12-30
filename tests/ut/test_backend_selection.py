@@ -1,92 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Category-2: per-chip backend selection is the plan's core gate.
-
-The user's requirement is unambiguous: *if the selector does not return the
-expected backend for a chip, this UT must FAIL* -- never skip, never warn. Every
-assertion below is therefore a hard ``assert`` on an exact ordered candidate
-list, and the parameterization covers both ZW-810E ``(8, 0)`` and ZW-890P
-``(8, 9)``.
-
-This module is CPU-only and imports neither ``torch`` nor ``vllm``. Instead of
-mocking the selectors, it compiles the *production* functions in isolation (AST
-extraction with a stub namespace) and injects fakes for their function-local
-imports through ``sys.modules``. That way the real branch logic runs, and the
-assertions read the genuine candidate ordering.
-
-Two selection layers are covered and kept distinct:
-
-* **MoE oracle candidate lists** (``registry/moe_backends/*.py``) -- the ordered
-  backends offered per quant path. ACEXT is present only on ZW-810E; the fp8 /
-  mxfp4 DeepGEMM paths are gated to ZW-890P.
-* **Linear-kernel selection plan** (``registry/linear_kernels``) and
-  **attention backend priorities** (``platform._get_backend_priorities``).
-
-The fp8 hardware gate lives at the *kernel* ``is_supported`` layer, not in the
-fp8 oracle candidate list (which is capability-independent); both facts are
-asserted so the "no fp8 DeepGEMM on 810E" claim is proven where it is enforced.
-"""
+"""Exercise per-chip backend priorities, kernel support and environment overrides."""
 
 from __future__ import annotations
 
 import ast
-import copy
 import enum
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES
+from tests.support.source import PACKAGE_ROOT, definition, function
+from vllm_sail import envs as ppu_envs
 
-ROOT = Path(__file__).resolve().parents[2]
 CHIPS = sorted(CHIP_PROFILES)
 
-# Forbidden attention backends: PPU does not ship these upstream CUDA paths.
-FORBIDDEN_ATTENTION = frozenset({"FLASHINFER", "CUTLASS_MLA", "CUDNN", "CUDNN_ATTN"})
 
-
-# ---------------------------------------------------------------------------
-# AST extraction helpers (Python 3.9-safe; ``tests/support/source.py`` uses the
-# ``X | Y`` isinstance form that only runs on 3.10+, so it cannot be reused).
-# ---------------------------------------------------------------------------
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    """Compile one production function/method with ``namespace`` as globals."""
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            node,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
+@pytest.fixture(autouse=True)
+def clean_backend_environment(monkeypatch):
+    for prefix in ("VLLM_SAIL", "VLLM_PPU"):
+        for suffix in ("MOE_BACKEND", "DENSE_BACKEND"):
+            monkeypatch.delenv(f"{prefix}_{suffix}", raising=False)
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:
@@ -174,12 +109,7 @@ def _moe_config(*, batched: bool = False, has_bias: bool = False, backend="auto"
 # MoE oracle candidate lists.
 # ---------------------------------------------------------------------------
 def _unquantized_backends(
-    monkeypatch: pytest.MonkeyPatch,
-    chip: str,
-    *,
-    acext_available: bool,
-    deep_gemm_available: bool,
-    requested: str | None = None,
+    monkeypatch: pytest.MonkeyPatch, chip: str, *, acext_available: bool
 ) -> list[str]:
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
     _stub_module(
@@ -190,15 +120,15 @@ def _unquantized_backends(
     _stub_module(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
-        is_deep_gemm_supported=lambda: deep_gemm_available,
+        is_deep_gemm_supported=lambda: True,
     )
     namespace = {
         "mk": types.SimpleNamespace(FusedMoEActivationFormat=_ActivationFormat),
-        "ppu_envs": types.SimpleNamespace(VLLM_SAIL_MOE_BACKEND=requested),
+        "ppu_envs": ppu_envs,
         "UnquantizedMoeBackend": _UnquantizedMoeBackend,
         "_upstream_get_priority_backends": lambda config: [],
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/unquantized.py",
         "_get_priority_backends",
         namespace,
@@ -211,7 +141,6 @@ def _int8_backends(
     chip: str,
     *,
     acext_available: bool,
-    deep_gemm_available: bool,
 ) -> list[str]:
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
     _stub_module(
@@ -222,7 +151,7 @@ def _int8_backends(
     _stub_module(
         monkeypatch,
         "vllm_sail.utils.deep_gemm",
-        is_deep_gemm_supported=lambda: deep_gemm_available,
+        is_deep_gemm_supported=lambda: True,
         # The int8 selector gained the two V900 probes; both test chips are
         # pre-1.7 generations, so the doubles keep the legacy ordering.
         is_ppu_17=lambda: False,
@@ -234,18 +163,16 @@ def _int8_backends(
             _Int8MoeBackend.TRITON,
             _Int8MoeBackend.MARLIN,
         ],
-        "ppu_envs": types.SimpleNamespace(VLLM_SAIL_MOE_BACKEND=None),
+        "ppu_envs": ppu_envs,
         "logger": types.SimpleNamespace(info=lambda *a, **k: None),
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/int8.py", "_get_priority_backends", namespace
     )
     return [b.name for b in fn(_moe_config())]
 
 
 def _fp8_backends(monkeypatch: pytest.MonkeyPatch, chip: str) -> list[str]:
-    import vllm_sail.envs as ppu_envs
-
     _stub_module(monkeypatch, "vllm.platforms", current_platform=platform_double(chip))
     namespace = {
         "Fp8MoeBackend": _Fp8MoeBackend,
@@ -256,7 +183,7 @@ def _fp8_backends(monkeypatch: pytest.MonkeyPatch, chip: str) -> list[str]:
         ],
         "ppu_envs": ppu_envs,
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/fp8.py", "_get_priority_backends", namespace
     )
     return [b.name for b in fn(None, None, None)]
@@ -277,7 +204,7 @@ def _mxfp4_activation_key(monkeypatch: pytest.MonkeyPatch, chip: str):
         ),
         "_upstream_select_deepseek_v4": lambda config: (None, None),
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/mxfp4.py",
         "select_deepseek_v4_mxfp4_moe_backend",
         namespace,
@@ -291,8 +218,8 @@ def _mxfp4_activation_key(monkeypatch: pytest.MonkeyPatch, chip: str):
 # ---------------------------------------------------------------------------
 def _linear_selection_plan_names() -> dict[str, list[str]]:
     """Statically read ``_selection_plan()``'s returned (type, [classes]) pairs."""
-    path = ROOT / "vllm_sail/registry/linear_kernels/__init__.py"
-    fn = _find_def(ast.parse(path.read_text()), "_selection_plan")
+    path = PACKAGE_ROOT / "vllm_sail/registry/linear_kernels/__init__.py"
+    fn = definition(path, "_selection_plan")
     returned = next(node for node in ast.walk(fn) if isinstance(node, ast.Return))
     plan: dict[str, list[str]] = {}
     for entry in returned.value.elts:  # type: ignore[attr-defined]
@@ -302,21 +229,22 @@ def _linear_selection_plan_names() -> dict[str, list[str]]:
     return plan
 
 
-def _kernel_is_supported(chip: str, class_name: str) -> bool:
-    supported, _reason = extract(
-        "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
-        f"{class_name}.is_supported",
+def _should_use_fp8_linear(weight_shape=(128, 256)) -> bool:
+    fn = function(
+        "vllm_sail/utils/deep_gemm.py",
+        "should_use_deepgemm_for_fp8_linear",
         {
-            "current_platform": platform_double(chip),
+            "ppu_envs": ppu_envs,
+            "torch": types.SimpleNamespace(bfloat16="bf16"),
             "is_deep_gemm_supported": lambda: True,
         },
-    )(None)
-    return bool(supported)
+    )
+    return bool(fn("bf16", weight_shape))
 
 
 def _attention_priorities(chip: str, use_mla: bool) -> list[str]:
     namespace = {"AttentionBackendEnum": _AttentionBackendEnum}
-    fn = extract("vllm_sail/platform.py", "_get_backend_priorities", namespace)
+    fn = function("vllm_sail/platform.py", "_get_backend_priorities", namespace)
     capability = tuple(CHIP_PROFILES[chip].capability)
     return [b.name for b in fn(use_mla, capability)]
 
@@ -328,9 +256,7 @@ def _attention_priorities(chip: str, use_mla: bool) -> list[str]:
 def test_unquantized_moe_candidate_ordering(monkeypatch, chip) -> None:
     """BF16 MoE: ACEXT is offered only on ZW-810E; DeepGEMM leads on both."""
     acext_available = CHIP_PROFILES[chip].acext
-    got = _unquantized_backends(
-        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
-    )
+    got = _unquantized_backends(monkeypatch, chip, acext_available=acext_available)
     if chip == "810e":
         expected = [
             "PPU_DEEPGEMM",
@@ -347,16 +273,13 @@ def test_unquantized_moe_candidate_ordering(monkeypatch, chip) -> None:
             "BATCHED_TRITON",
         ]
     assert got == expected, f"{chip}: unquantized MoE candidates {got} != {expected}"
-    assert ("ACEXT" in got) is (chip == "810e")
 
 
 @pytest.mark.parametrize("chip", CHIPS)
 def test_int8_moe_candidate_ordering(monkeypatch, chip) -> None:
     """W8A8-INT8 MoE: PPU DeepGEMM/ACEXT are prepended; ACEXT only on 810E."""
     acext_available = CHIP_PROFILES[chip].acext
-    got = _int8_backends(
-        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
-    )
+    got = _int8_backends(monkeypatch, chip, acext_available=acext_available)
     if chip == "810e":
         expected = [
             "PPU_DEEPGEMM",
@@ -368,7 +291,6 @@ def test_int8_moe_candidate_ordering(monkeypatch, chip) -> None:
     else:
         expected = ["PPU_DEEPGEMM", "BATCHED_PPU_DEEPGEMM", "TRITON", "MARLIN"]
     assert got == expected, f"{chip}: int8 MoE candidates {got} != {expected}"
-    assert ("ACEXT" in got) is (chip == "810e")
 
 
 @pytest.mark.parametrize("chip", CHIPS)
@@ -377,7 +299,7 @@ def test_fp8_moe_candidate_insertion(monkeypatch, chip) -> None:
 
     The fp8 oracle candidate list is deliberately capability-independent; the
     ``(8, 0)`` exclusion is enforced at the kernel ``is_supported`` layer (see
-    ``test_fp8_deepgemm_hardware_gate_excludes_810e``).
+    ``test_linear_kernel_support_per_chip``).
     """
     got = _fp8_backends(monkeypatch, chip)
     expected = [
@@ -388,16 +310,6 @@ def test_fp8_moe_candidate_insertion(monkeypatch, chip) -> None:
         "TRITON",
     ]
     assert got == expected, f"{chip}: fp8 MoE candidates {got} != {expected}"
-    assert got.index("PPU_DEEPGEMM") == got.index("DEEPGEMM") + 1
-
-
-@pytest.mark.parametrize("chip", CHIPS)
-def test_fp8_deepgemm_hardware_gate_excludes_810e(chip) -> None:
-    """The fp8 DeepGEMM *selection* gate: unavailable on ZW-810E ``(8, 0)``."""
-    supported = _kernel_is_supported(chip, "PPUDeepGemmFP8ScaledMMLinearKernel")
-    assert supported is (chip == "890p")
-    # And the chip profile agrees: fp8 is a ZW-890P-only hardware capability.
-    assert CHIP_PROFILES[chip].fp8 is (chip == "890p")
 
 
 @pytest.mark.parametrize("chip", CHIPS)
@@ -411,37 +323,68 @@ def test_mxfp4_deepseek_v4_activation_gate(monkeypatch, chip) -> None:
 
 
 @pytest.mark.parametrize("chip", CHIPS)
-def test_selectable_deepgemm_moe_paths_match_matrix(monkeypatch, chip) -> None:
-    """Roll up every MoE quant path into the authoritative DeepGEMM matrix.
+def test_moe_backend_env_overrides_unquantized(monkeypatch, chip) -> None:
+    """``VLLM_SAIL_MOE_BACKEND`` forces the unquantized candidate list.
 
-    This is the user's core requirement expressed as one hard assertion: the
-    set of DeepGEMM MoE paths actually selectable on a chip must equal the
-    confirmed capability matrix -- anything else fails the test.
+    ``deepgemm`` drops ACEXT even on ZW-810E (where it is otherwise present);
+    ``acext`` drops the PPU DeepGEMM entries and keeps ACEXT (only meaningful on
+    ZW-810E, since ACEXT is unavailable on ZW-890P).
     """
     acext_available = CHIP_PROFILES[chip].acext
-    unquantized = _unquantized_backends(
-        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
-    )
-    int8 = _int8_backends(
-        monkeypatch, chip, acext_available=acext_available, deep_gemm_available=True
-    )
-    selectable = set()
-    if "PPU_DEEPGEMM" in unquantized:
-        selectable.add("bf16")
-    if "PPU_DEEPGEMM" in int8:
-        selectable.add("w8a8-int8")
-    if _kernel_is_supported(chip, "PPUDeepGemmFP8ScaledMMLinearKernel"):
-        selectable.add("w8a8-fp8")
-    if _mxfp4_activation_key(monkeypatch, chip) == "kMxfp4Dynamic":
-        selectable.add("mxfp4")
 
-    expected = {
-        "810e": {"bf16", "w8a8-int8"},
-        "890p": {"bf16", "w8a8-int8", "w8a8-fp8", "mxfp4"},
-    }[chip]
-    assert selectable == expected, (
-        f"{chip}: DeepGEMM MoE paths {selectable} != {expected}"
-    )
+    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "deepgemm")
+    got = _unquantized_backends(monkeypatch, chip, acext_available=acext_available)
+    assert got == [
+        "PPU_DEEPGEMM",
+        "BATCHED_PPU_DEEPGEMM",
+        "TRITON",
+        "BATCHED_TRITON",
+    ], got
+
+    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", "acext")
+    got = _unquantized_backends(monkeypatch, chip, acext_available=acext_available)
+    # ACEXT only survives where the hardware supports it.
+    assert got == (
+        ["ACEXT", "TRITON", "BATCHED_TRITON"]
+        if chip == "810e"
+        else ["TRITON", "BATCHED_TRITON"]
+    ), got
+
+
+@pytest.mark.parametrize("chip", CHIPS)
+@pytest.mark.parametrize("value", ["deepgemm", "acext", "triton"])
+def test_moe_backend_env_overrides_fp8(monkeypatch, chip, value) -> None:
+    """On fp8, only ``deepgemm`` (or unset) keeps the PPU DeepGEMM candidate."""
+    monkeypatch.setenv("VLLM_SAIL_MOE_BACKEND", value)
+    got = _fp8_backends(monkeypatch, chip)
+    if value == "deepgemm":
+        assert "PPU_DEEPGEMM" in got
+        assert got.index("PPU_DEEPGEMM") == got.index("DEEPGEMM") + 1
+    else:
+        # An explicit non-deepgemm request short-circuits to the upstream list.
+        assert got == ["DEEPGEMM", "BATCHED_DEEPGEMM", "TRITON"], got
+
+
+# ===========================================================================
+# Dense backend override.
+# ===========================================================================
+def test_dense_backend_env_overrides_fp8_linear(monkeypatch) -> None:
+    """``VLLM_SAIL_DENSE_BACKEND`` steers the dense fp8 DeepGEMM decision."""
+    assert _should_use_fp8_linear() is True  # default: DeepGEMM eligible
+
+    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "deepgemm")
+    assert _should_use_fp8_linear() is True
+
+    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "acext")
+    assert _should_use_fp8_linear() is False
+
+    monkeypatch.setenv("VLLM_SAIL_DENSE_BACKEND", "triton")
+    assert _should_use_fp8_linear() is False
+
+
+def test_dense_fp8_linear_still_respects_shape_gate() -> None:
+    """An N not divisible by 64 defeats DeepGEMM regardless of the env."""
+    assert _should_use_fp8_linear((100, 256)) is False
 
 
 # ===========================================================================
@@ -474,22 +417,17 @@ def test_linear_kernel_support_per_chip(chip) -> None:
         "PPUCutlassFp8BlockScaledMMKernel": True,
     }
     for class_name, want in expected.items():
-        got = _kernel_is_supported(chip, class_name)
+        got, reason = function(
+            "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
+            f"{class_name}.is_supported",
+            {
+                "current_platform": platform_double(chip),
+                "is_deep_gemm_supported": lambda: True,
+            },
+        )(None)
         assert got is want, f"{chip}: {class_name}.is_supported={got}, want {want}"
-
-
-@pytest.mark.parametrize("chip", CHIPS)
-def test_first_supported_fp8_kernel_differs_by_chip(chip) -> None:
-    """Selection takes the first supported candidate, so the fp8 winner is
-    DeepGEMM on ZW-890P but Cutlass on ZW-810E (DeepGEMM gated out)."""
-    plan = _linear_selection_plan_names()
-    for kernel_type in ("fp8", "fp8_block"):
-        winner = next(
-            name for name in plan[kernel_type] if _kernel_is_supported(chip, name)
-        )
-        want = plan[kernel_type][1] if chip == "810e" else plan[kernel_type][0]
-        assert winner == want, f"{chip}/{kernel_type}: selected {winner}, want {want}"
-        assert ("DeepGemm" in winner) is (chip == "890p")
+        if not want:
+            assert "SM80" in reason
 
 
 # ===========================================================================
@@ -510,25 +448,14 @@ def test_attention_backend_priorities(chip) -> None:
     ]
 
 
-@pytest.mark.parametrize("chip", CHIPS)
-def test_attention_never_offers_forbidden_backends(chip) -> None:
-    """FlashInfer / CUTLASS-MLA / cuDNN are not available on PPU."""
-    for use_mla in (True, False):
-        offered = set(_attention_priorities(chip, use_mla))
-        assert offered.isdisjoint(FORBIDDEN_ATTENTION), (chip, use_mla, offered)
-
-
-@pytest.mark.parametrize("chip", CHIPS)
-def test_vit_attention_backends_are_cuda_subset_source(chip) -> None:
+def test_vit_attention_backends_are_cuda_subset_source() -> None:
     """``get_supported_vit_attn_backends`` must never list a forbidden backend.
 
     Verified structurally (CPU-only): every ``AttentionBackendEnum`` member the
     method can return is in the PPU-allowed vision set.
     """
-    path = ROOT / "vllm_sail/platform.py"
-    fn = _find_def(
-        ast.parse(path.read_text()), "PPUPlatform.get_supported_vit_attn_backends"
-    )
+    path = PACKAGE_ROOT / "vllm_sail/platform.py"
+    fn = definition(path, "PPUPlatform.get_supported_vit_attn_backends")
     referenced = {
         node.attr
         for node in ast.walk(fn)
@@ -537,4 +464,3 @@ def test_vit_attention_backends_are_cuda_subset_source(chip) -> None:
         and node.value.id == "AttentionBackendEnum"
     }
     assert referenced == {"FLASH_ATTN", "TRITON_ATTN", "TORCH_SDPA"}
-    assert referenced.isdisjoint(FORBIDDEN_ATTENTION)

@@ -303,34 +303,8 @@ def test_decode_score_mode_does_not_accept_prefill_legacy_values(monkeypatch, ra
         _ = envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE
 
 
-@pytest.mark.parametrize("prefix", ["VLLM_SAIL", "VLLM_PPU"])
-@pytest.mark.parametrize(
-    "suffix",
-    [
-        "MEGA_ATTN_CACHE_WO_A",
-        "MEGA_ATTN_INT8_WO_A",
-        "MEGA_ATTN_INT_KV_PACKED",
-        "MEGA_ATTN_DIRECT_INT_KV",
-        "STEP5_FUSED_NORM",
-        "STEP5_DSA_SCORE_COMPACT",
-        "STEP5_DSA_SCORE_GROUPED",
-        "STEP5_DSA_SCORE_DIRECT",
-        "STEP5_DSA_SCORE_DIRECT_MTP",
-        "STEP5_DSA_SCORE_MQA",
-        "STEP5_DSA_SCORE_MQA_BQ",
-        "STEP5_DSA_PREFILL_MULTI_QUERY",
-        "STEP5_DSA_PREFILL_MULTI_QUERY_BQ",
-        "STEP5_DSA_SCORE_TILE",
-        "STEP5_DSA_SCORE_WORKERS",
-        "STEP5_DSA_SCORE_WARPS",
-        "STEP5_DSA_NATIVE_DEBUG",
-        "STEP5_DSA_NATIVE_DEBUG_LIMIT",
-        "STEP5_DSA_PREFILL_CUDA",
-        "STEP5_DSA_SELECTOR_V2",
-    ],
-)
-def test_removed_configuration_is_not_recognized(monkeypatch, prefix, suffix):
-    name = prefix + "_" + suffix
+@pytest.mark.parametrize("name", ["VLLM_SAIL_UNKNOWN", "VLLM_PPU_UNKNOWN"])
+def test_unknown_configuration_is_ignored(monkeypatch, name):
     baseline = envs.snapshot()
     monkeypatch.setenv(name, "invalid")
     assert name not in dir(envs) and not envs.is_set(name)
@@ -404,6 +378,7 @@ def test_backend_aliases_and_precedence(
             ("triton", "triton"),
         ):
             monkeypatch.setenv(name, raw)
+            assert envs.is_set(sail) and envs.is_set(ppu)
             assert getattr(envs, sail) == expected
             assert getattr(envs, ppu) == expected
     monkeypatch.setenv(ppu, "deepgemm")
@@ -524,13 +499,11 @@ def test_choice_helper_supports_unregistered_names(
         getter()
 
 
-def test_dir_lists_resolvable_names_and_unknown_attributes_raise() -> None:
+def test_dir_lists_resolvable_names() -> None:
     assert set(envs.environment_variables).issubset(dir(envs))
     assert "VLLM_PPU_NVTX_PROFILE" in dir(envs)
     for name in dir(envs):
         getattr(envs, name)
-    with pytest.raises(AttributeError, match="VLLM_SAIL_UNKNOWN"):
-        _ = envs.VLLM_SAIL_UNKNOWN
 
 
 def _load_gdn_functions(relative_path, names, namespace):

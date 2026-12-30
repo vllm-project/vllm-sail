@@ -76,21 +76,6 @@ def test_registered_op_annotations_survive_breakable_cudagraph_wrapper(kpool):
     assert "k_cache_prefix" in schema
 
 
-def test_decode_defaults_to_paged_backend(monkeypatch):
-    from vllm_sail import envs as ppu_envs
-
-    monkeypatch.delenv("VLLM_SAIL_KPOOL_DECODE_LOGITS", raising=False)
-    monkeypatch.delenv("VLLM_PPU_KPOOL_DECODE_LOGITS", raising=False)
-    assert ppu_envs.VLLM_SAIL_KPOOL_DECODE_LOGITS == "paged"
-
-    monkeypatch.setenv("VLLM_SAIL_KPOOL_DECODE_LOGITS", "non_paged")
-    assert ppu_envs.VLLM_SAIL_KPOOL_DECODE_LOGITS == "non_paged"
-
-    monkeypatch.setenv("VLLM_SAIL_KPOOL_DECODE_LOGITS", "bogus")
-    with pytest.raises(ValueError, match="Expected one of"):
-        _ = ppu_envs.VLLM_SAIL_KPOOL_DECODE_LOGITS
-
-
 def test_complete_pcp_pools_scatter_rotated_values_and_scales_to_pool_slots():
     """Two complete pools produce two cache rows, not eight token writes."""
     from tests.support.source import function

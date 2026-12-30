@@ -7,8 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_sail import envs
-
 PATH = (
     Path(__file__).resolve().parents[2]
     / "vllm_sail/patch/performance/step5_swa_decode.py"
@@ -89,10 +87,6 @@ def test_ineligible_layers_keep_upstream_decision(kwargs):
     init(layer)
     assert layer.fuse_swa_gate is False
     assert len(calls) == 1
-
-
-def test_swa_decode_env_defaults_on():
-    assert envs.VLLM_SAIL_STEP5_FUSED_SWA_DECODE is True
 
 
 def _load_gate():
