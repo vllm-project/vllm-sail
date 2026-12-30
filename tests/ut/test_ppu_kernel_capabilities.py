@@ -296,24 +296,9 @@ def test_step5_real_parent_tracks_complete_and_partial_reload(
         ColumnParallelLinear=type("ColumnParallelLinear", (), {}),
         BlockQuantScaleParameter=type("BlockQuantScaleParameter", (), {}),
     )
-    classes = [
-        definition(linear, "StackedColumnParallelLinear"),
-        definition(linear, "QKVParallelLinear"),
-        definition(model, "Step5FusedQKVIndexerLinear"),
-    ]
-    tree = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__",
-                names=[ast.alias(name="annotations")],
-                level=0,
-            ),
-            *classes,
-        ],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(tree), str(model), "exec"), namespace)
-    cls = namespace["Step5FusedQKVIndexerLinear"]
+    function(linear, "StackedColumnParallelLinear", namespace)
+    function(linear, "QKVParallelLinear", namespace)
+    cls = function(model, "Step5FusedQKVIndexerLinear", namespace)
     layer = object.__new__(cls)
     layer.loaded_shard_ids = {}
     layer.num_heads = layer.num_kv_heads = 2
@@ -1153,21 +1138,22 @@ def test_indexer_fields_survive_runner_replace_and_merge(modules):
     assert hidden == replace(hidden) and hash(hidden) == hash(replace(hidden))
 
 
+_BINDING_VALUE = 3
+
+
 def test_body_binding_preserves_keyword_defaults_and_live_globals(modules):
     helper = sys.modules["vllm_sail.patch.bodies"].bind_body
-    namespace = types.ModuleType("target")
-    namespace.value = 3
-    exec(
-        "def body(*, offset: int = 2) -> int:\n    return value + offset",
-        namespace.__dict__,
-    )
+
+    def body(*, offset: int = 2) -> int:
+        return _BINDING_VALUE + offset
+
     other = types.ModuleType("other")
-    other.value = 10
-    bound = helper(namespace.body, other)
+    other._BINDING_VALUE = 10
+    bound = helper(body, other)
     assert bound() == 12 and bound(offset=1) == 11
-    other.value = 20
-    assert bound() == 22
-    assert bound.__annotations__ == namespace.body.__annotations__
+    other._BINDING_VALUE = 20
+    assert bound() == 22 and body() == 5
+    assert bound.__annotations__ == body.__annotations__
 
 
 def test_deepseek_config_preserves_dense_channelwise_patterns_for_mtp(modules):
