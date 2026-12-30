@@ -39,9 +39,6 @@ DEFAULT_REF_GUARD = (
     "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
 )
 EXPECTED_CLUSTER_RUN_USES = (
-    "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
-)
-FAST_SANITY_CLUSTER_RUN_USES = (
     "t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51"
 )
 
@@ -1230,14 +1227,14 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         )
 
 
-def test_fast_sanity_only_trusted_probe_sees_dataset_root():
+def test_fast_sanity_resolves_worker_mounts_before_staging_candidate_code():
     steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
     probe = find_step(steps, id="mount-probe")
     mounts = find_step(steps, id="mounts")
     worker = find_step(steps, id="recipe")
     assert probe["if"] == "inputs.pr_mode"
-    assert probe["uses"] == worker["uses"] == FAST_SANITY_CLUSTER_RUN_USES
-    assert probe["with"]["default_nas_mounts"] == "none"
+    assert probe["uses"] == worker["uses"] == EXPECTED_CLUSTER_RUN_USES
+    assert "default_nas_mounts" not in probe["with"]
     assert probe["with"]["host_volumes"] == "/nas_aisw/datasets:/nas_aisw/datasets:ro"
     assert probe["with"]["log_dir"] == "${{ steps.runtime.outputs.mount_log_dir }}"
     assert probe["with"]["command"].strip().endswith(" recipe-mount-probe")
@@ -4152,11 +4149,7 @@ def test_recipe_retention_workflow_contracts(recipe_retention_workflows):
             not {"PPU_CI_HF_HOME", "GSM8K_DATASET_PATH", "PPU_CI_DG_CACHE_DIR"}
             & runtime["env"].keys()
         )
-        assert runtime["uses"] == (
-            FAST_SANITY_CLUSTER_RUN_USES
-            if tier == "fast_sanity"
-            else EXPECTED_CLUSTER_RUN_USES
-        )
+        assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
 
 
 def test_light_perf_skips_host_python_setup_and_publishes_grouped_results():
@@ -6575,9 +6568,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert f'-C "${directory}"' in trusted_verify["run"]
 
         cluster_step = find_step(steps, id=cluster_step_id)
-        assert cluster_step["uses"] == (
-            FAST_SANITY_CLUSTER_RUN_USES if fast else EXPECTED_CLUSTER_RUN_USES
-        )
+        assert cluster_step["uses"] == EXPECTED_CLUSTER_RUN_USES
         assert cluster_step["id"] == cluster_step_id
         assert (
             cluster_step["env"]["SAIL_K8S_ART_NONCE"]
@@ -6624,7 +6615,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         else:
             assert with_cfg["node_selector"] == "board-type=ZW-M890P"
         assert with_cfg["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
-        assert with_cfg["default_nas_mounts"] == "none"
+        assert "default_nas_mounts" not in with_cfg
         assert with_cfg.get("host_volumes") == expected_vols
         assert with_cfg["source_dir"] == "/workspace/staged"
         timeout = with_cfg["timeout_minutes"]
