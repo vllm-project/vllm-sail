@@ -107,12 +107,15 @@ def seed(source: Path, cache: Path, budget: int = 512 * 1024 * 1024) -> None:
                 plan = list(_inventory(entry))
                 files = {p: s.st_size for p, s in plan if stat.S_ISREG(s.st_mode)}
                 size = sum(files.values())
-                # The runtime rejects an existing directory missing either file.
+                # DeepGEMM wheels use either binary name alongside kernel.cu.
                 if not size or (
                     nested
                     and not (
                         files.get(entry / "kernel.cu")
-                        and files.get(entry / "kernel.hgbin")
+                        and (
+                            files.get(entry / "kernel.cubin")
+                            or files.get(entry / "kernel.hgbin")
+                        )
                     )
                 ):
                     invalid += 1

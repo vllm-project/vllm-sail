@@ -12,11 +12,11 @@ IN_MOVED_TO = 0x80
 IN_ISDIR = 0x40000000
 
 
-def _kernel(source, name, mtime, size=4096):
+def _kernel(source, name, mtime, size=4096, binary="kernel.hgbin"):
     entry = source / "cache" / f"kernel.gemm.{name}"
     entry.mkdir(parents=True)
     (entry / "kernel.cu").write_bytes(b"code")
-    (entry / "kernel.hgbin").write_bytes(b"x" * (size - 4))
+    (entry / binary).write_bytes(b"x" * (size - 4))
     os.utime(entry, (mtime, mtime))
     return entry
 
@@ -26,7 +26,7 @@ def test_nested_seed_fits_individual_kernels_and_preserves_layout(tmp_path, caps
     warm = cache / "warm" / "cache"
     warm.parent.mkdir(parents=True)
     _kernel(source, "z-old", 1)
-    keep = [_kernel(source, "b", 2), _kernel(source, "a", 3)]
+    keep = [_kernel(source, "b", 2), _kernel(source, "a", 3, binary="kernel.cubin")]
     _kernel(source, "oversize", 4, size=8193)
     (source / "cache" / "kernel.link").symlink_to(keep[0])
     (source / "cache" / "other").mkdir()
@@ -45,16 +45,23 @@ def test_nested_seed_fits_individual_kernels_and_preserves_layout(tmp_path, caps
     assert "elapsed_ms=" in log and str(source) not in log and keep[0].name not in log
 
 
-def test_nested_seed_skips_incomplete_kernels_and_symlinked_cache(tmp_path, capsys):
+@pytest.mark.parametrize("binary", ["kernel.cubin", "kernel.hgbin"])
+def test_nested_seed_skips_incomplete_kernels_and_symlinked_cache(
+    tmp_path, capsys, binary
+):
     source, cache = tmp_path / "nas", tmp_path / "local"
     warm = cache / "warm"
     warm.mkdir(parents=True)
-    good = _kernel(source, "good", 1)
-    bad = _kernel(source, "broken", 2)
+    good = _kernel(source, "good", 1, binary=binary)
+    bad = _kernel(source, "broken", 2, binary=binary)
     (bad / "kernel.cu").unlink()
     (bad / "kernel.cu").symlink_to(good / "kernel.cu")
-    (_kernel(source, "empty", 3) / "kernel.hgbin").write_bytes(b"")
-    (_kernel(source, "missing", 4) / "kernel.hgbin").unlink()
+    (_kernel(source, "empty", 3, binary=binary) / binary).write_bytes(b"")
+    (_kernel(source, "missing", 4, binary=binary) / binary).unlink()
+    link = _kernel(source, "linked", 5, binary=binary) / binary
+    link.unlink()
+    link.symlink_to(good / binary)
+    (_kernel(source, "no-code", 6, binary=binary) / "kernel.cu").write_bytes(b"")
     alias = tmp_path / "alias"
     alias.mkdir()
     (alias / "cache").symlink_to(source / "cache")
@@ -64,7 +71,7 @@ def test_nested_seed_skips_incomplete_kernels_and_symlinked_cache(tmp_path, caps
 
     dgcache.seed(source, cache)
     assert list((warm / "cache").iterdir()) == [warm / "cache" / good.name]
-    assert "invalid=3" in capsys.readouterr().err
+    assert "invalid=5" in capsys.readouterr().err
 
 
 def test_scan_timeout_reports_partial_inventory(tmp_path, monkeypatch, capsys):
