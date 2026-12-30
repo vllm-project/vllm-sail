@@ -5,7 +5,6 @@ hardware: zhenwu_m890
 tiers:
   light_perf:
     presets:
-      - TP_prefill_only
       - TP_decode_only
       - TP_mixed
       - TP_cached
