@@ -20,6 +20,8 @@ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_sail.attention.ops.page_prune import score_pages
+from vllm_sail.attention.ops.valid_mask import try_valid_mask
 from vllm_sail.utils.deep_select import (
     can_use_deep_select,
     deep_select_topk,
@@ -436,6 +438,8 @@ def ppu_sparse_attn_indexer(
                     logits.stride(1),
                     topk_tokens,
                 )
+            # Do not keep the previous score matrix alive during the next allocation.
+            del logits
 
     if has_decode:
         decode_metadata = attn_metadata_narrowed.decode
@@ -488,6 +492,7 @@ def ppu_sparse_attn_indexer(
             else padded_q_quant_decode_tokens
         )
 
+        pages_scored = False
         if is_deep_gemm_supported():
             # All paged DSA policies in 4869f1e use next_n=1. Q, weights,
             # contexts and page tables must share the same query row order.
@@ -498,6 +503,7 @@ def ppu_sparse_attn_indexer(
                 decode_weights = pack_seq_triton(
                     decode_weights, decode_lens, pad_value=0
                 ).reshape(num_padded_tokens, -1)
+            num_sms = get_num_sms()
             contexts, tables, request_ids, schedule = _paged_decode_inputs(
                 attn_metadata_narrowed,
                 seq_lens,
@@ -508,6 +514,7 @@ def ppu_sparse_attn_indexer(
                 head_dim,
                 q_dtype,
                 use_fp4_cache,
+                num_sms,
             )
             flat_q = padded_q_quant_cast.reshape(
                 num_padded_tokens, 1, *padded_q_quant_cast.shape[2:]
@@ -530,15 +537,30 @@ def ppu_sparse_attn_indexer(
                     indices=request_ids,
                 )
             elif q_dtype == torch.int8:
-                logits = int8_paged_mqa_logits(
+                choices = None
+                if (
+                    candidate_blocks is not None
+                    and not candidate_write
+                    and topk_backend != "deep_select"
+                    and not decode_metadata.requires_padding
+                    and num_decode_tokens == num_padded_tokens
+                    and decode_weights.dtype == torch.float32
+                    and topk_tokens in (512, 1024, 2048)
+                ):
+                    choices = candidate_blocks[:num_decode_tokens]
+                logits, pages_scored = _int8_decode_logits(
                     flat_q,
                     kv_cache,
                     decode_weights,
                     contexts,
                     tables,
                     schedule,
-                    max_model_len=max_model_len,
-                    clean_logits=False,
+                    choices,
+                    candidate_block_size,
+                    max_model_len,
+                    topk_tokens,
+                    topk_backend,
+                    num_sms,
                 )
             elif q_dtype == torch.float8_e4m3fn:
                 logits = fp8_paged_mqa_logits(
@@ -559,7 +581,8 @@ def ppu_sparse_attn_indexer(
             raise RuntimeError("indexer need ppu deep gemm installed")
         seq_lens = contexts.reshape(batch_size, next_n)
         num_rows = logits.shape[0]
-        if candidate_blocks is not None:
+        use_deep_select = _use_deep_select(logits, topk_tokens, topk_backend)
+        if candidate_blocks is not None and not pages_scored:
             decode_candidates = candidate_blocks[:num_decode_tokens]
             if decode_metadata.requires_padding:
                 decode_candidates = pack_seq_triton(
@@ -567,15 +590,28 @@ def ppu_sparse_attn_indexer(
                 ).reshape(num_padded_tokens, -1)
             vis = seq_lens.reshape(-1)
             row_repeat = next_n if vis.numel() != num_rows else 1
-            _filter_candidates(
-                logits,
-                None,
-                vis[:num_rows],
-                decode_candidates,
-                candidate_block_size,
-                candidate_write,
-                row_repeat,
-            )
+            if (
+                candidate_write
+                or q_dtype != torch.int8
+                or use_deep_select
+                or not try_valid_mask(
+                    logits,
+                    vis[:num_rows],
+                    decode_candidates,
+                    candidate_block_size,
+                    row_repeat,
+                    topk_tokens,
+                )
+            ):
+                _filter_candidates(
+                    logits,
+                    None,
+                    vis[:num_rows],
+                    decode_candidates,
+                    candidate_block_size,
+                    candidate_write,
+                    row_repeat,
+                )
             if candidate_write and decode_metadata.requires_padding:
                 candidate_blocks[:num_decode_tokens].copy_(
                     unpack_seq_triton(
@@ -584,7 +620,7 @@ def ppu_sparse_attn_indexer(
                 )
         topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
 
-        if _use_deep_select(logits, topk_tokens, topk_backend):
+        if use_deep_select:
             row_ends = seq_lens.reshape(-1)
             deep_select_topk(logits, topk_tokens, row_ends, topk_indices)
         elif topk_tokens in (512, 1024, 2048):
@@ -672,10 +708,18 @@ def _use_deep_select(logits, topk, backend):
 
 
 def _paged_decode_inputs(
-    step, seq_lens, decode_lens, next_n, page_size, heads, head_dim, q_dtype, fp4
+    step,
+    seq_lens,
+    decode_lens,
+    next_n,
+    page_size,
+    heads,
+    head_dim,
+    q_dtype,
+    fp4,
+    num_sms,
 ):
-    """Reuse a schedule only for the matching builder-owned decode layout."""
-    num_sms = get_num_sms()
+    """Reuse a compatible schedule. Defer an INT8 miss until page selection."""
     geometry = (1, heads, head_dim, torch.int8 if fp4 else q_dtype)
     metadata = step.decode
     tables = metadata.block_table
@@ -723,10 +767,62 @@ def _paged_decode_inputs(
         metadata.per_req_decode_lens,
         need_request_ids=fp4,
     )
+    if not fp4 and q_dtype == torch.int8:
+        return contexts, tables, None, None
     schedule = get_paged_mqa_logits_metadata(
         contexts, page_size, num_sms, geometry, indices=request_ids if fp4 else None
     )
     return contexts, tables, request_ids if fp4 else None, schedule
+
+
+def _int8_decode_logits(
+    q,
+    cache,
+    weights,
+    contexts,
+    tables,
+    schedule,
+    choices,
+    block_size,
+    width,
+    topk,
+    backend,
+    num_sms,
+):
+    """Build at most one schedule for the lengths actually used by the scorer."""
+    if choices is not None:
+        logits = score_pages(
+            q,
+            cache,
+            weights,
+            contexts,
+            tables,
+            choices,
+            block_size,
+            width,
+            topk,
+            backend,
+            num_sms,
+        )
+        if logits is not None:
+            return logits, True
+
+    if schedule is None:
+        geometry = (1, q.shape[-2], q.shape[-1], q.dtype)
+        schedule = get_paged_mqa_logits_metadata(
+            contexts, cache.shape[1], num_sms, geometry, indices=None
+        )
+    logits = int8_paged_mqa_logits(
+        q,
+        cache,
+        weights,
+        contexts,
+        tables,
+        schedule,
+        max_model_len=width,
+        clean_logits=False,
+    )
+    return logits, False
 
 
 def _paged_decode_rows(

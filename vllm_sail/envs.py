@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
-    # VLLM_SAIL_DENSE_BF16_DEEPGEMM defaults ON on M890 and later
-    # (capability >= 8.9); ZW-810E keeps the legacy opt-in default False.
+    # VLLM_SAIL_DENSE_BF16_DEEPGEMM defaults ON on Zhenwu-M890 and later
+    # (capability >= 8.9). Zhenwu-810E keeps the legacy opt-in default False.
     # The two MoE DeepGEMM switches below default ON unconditionally.
     VLLM_SAIL_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_SAIL_USE_PLA: bool = True
@@ -96,6 +96,14 @@ if TYPE_CHECKING:
     VLLM_SAIL_NVTX_DUMP_TOPK: bool = False
     VLLM_SAIL_NVTX_DUMP_TOPK_DIR: str = ""
     VLLM_SAIL_NVTX_VFA_DUMP_SEQLEN: bool = False
+    VLLM_SAIL_V41_MEGA_ATTN: str | None = None
+    VLLM_SAIL_V41_KV_LAYOUT: str | None = None
+    VLLM_SAIL_V41_DEFER_OUTPUT: bool = False
+    VLLM_SAIL_V41_FUSED_QUERY_CHUNK: int = 0
+    VLLM_SAIL_DSA_PAGE_PRUNE: bool = False
+    VLLM_SAIL_DSA_VALID_MASK: bool = False
+    VLLM_SAIL_INT8_MOE_EAGER_EXTRA_MIB: int = 0
+    VLLM_SAIL_MOE_REMOTE_WAIT_KIB: str | None = None
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
@@ -149,6 +157,14 @@ if TYPE_CHECKING:
     VLLM_PPU_NVTX_DUMP_TOPK: bool = False
     VLLM_PPU_NVTX_DUMP_TOPK_DIR: str = ""
     VLLM_PPU_NVTX_VFA_DUMP_SEQLEN: bool = False
+    VLLM_PPU_V41_MEGA_ATTN: str | None = None
+    VLLM_PPU_V41_KV_LAYOUT: str | None = None
+    VLLM_PPU_V41_DEFER_OUTPUT: bool = False
+    VLLM_PPU_V41_FUSED_QUERY_CHUNK: int = 0
+    VLLM_PPU_DSA_PAGE_PRUNE: bool = False
+    VLLM_PPU_DSA_VALID_MASK: bool = False
+    VLLM_PPU_INT8_MOE_EAGER_EXTRA_MIB: int = 0
+    VLLM_PPU_MOE_REMOTE_WAIT_KIB: str | None = None
     VLLM_PPU_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_PPU_PPU_KV_MXFP8: bool = False
     VLLM_PPU_PPU_KV_NVFP4: bool = False
@@ -179,6 +195,7 @@ def _env_names(name: str) -> tuple[str, ...]:
 
 
 def _read_env(name: str) -> tuple[str, str | None]:
+    """Read explicit environment entries only, including registered aliases."""
     for candidate in _env_names(name):
         raw = os.getenv(candidate)
         if raw is not None:
@@ -186,16 +203,33 @@ def _read_env(name: str) -> tuple[str, str | None]:
     return name, None
 
 
+def _effective_bool(name: str) -> str | None:
+    # A service owns one KV format, including any mixed prefill/decode batches.
+    if name in ("VLLM_SAIL_FUSED_NORM_ROPE_ATTN", "VLLM_SAIL_PPU_KV_MXFP8"):
+        switch = environment_variables["VLLM_SAIL_V41_MEGA_ATTN"]()
+        layout = environment_variables["VLLM_SAIL_V41_KV_LAYOUT"]()
+        if switch is not None:
+            expected = "v41" if switch == "1" else "v4"
+            if layout is not None and layout != expected:
+                raise ValueError(
+                    f"VLLM_SAIL_V41_MEGA_ATTN={switch} requires VLLM_SAIL_V41_KV_LAYOUT={expected}"
+                )
+            return switch
+        if name == "VLLM_SAIL_PPU_KV_MXFP8" and layout is not None:
+            return "1" if layout == "v41" else "0"
+    return _read_env(name)[1]
+
+
 def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
     """Read a boolean env var, falling back to aliases only when unset.
 
     ``default`` may be a zero-argument callable for hardware-dependent
-    defaults (e.g. "on for M890 and later"); it is resolved lazily on each
+    defaults (e.g. "on for Zhenwu-M890 and later"). It is resolved lazily on each
     read, mirroring the lazy environment resolution.
     """
 
     def _get() -> bool:
-        _, raw = _read_env(name)
+        raw = _effective_bool(name)
         if raw is None:
             return default() if callable(default) else default
         return raw.strip().lower() in _TRUTHY
@@ -204,11 +238,11 @@ def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
 
 
 def _default_on_m890_plus() -> Callable[[], bool]:
-    """Lazily resolve ``True`` on PPU M890 and later (capability >= 8.9).
+    """Lazily resolve ``True`` on Zhenwu-M890 and later (capability >= 8.9).
 
     The probe imports ``vllm.platforms`` on first read to avoid an import
     cycle at module import time, and fails closed (``False``) when the
-    platform is unavailable or not a PPU — e.g. ZW-810E (capability 8.0)
+    platform is unavailable or not a PPU — e.g. Zhenwu-810E (capability 8.0)
     keeps the previous opt-in behaviour.
     """
 
@@ -495,7 +529,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         choices=GEMM_BACKENDS,
         description="Select the PPU dense-GEMM backend for quantized linear layers.",
     ),
-    # Default ON for M890 and later (capability >= 8.9); ZW-810E stays
+    # Default ON for Zhenwu-M890 and later (capability >= 8.9). Zhenwu-810E stays
     # opt-in. The default is resolved lazily per read; ``default_display``
     # keeps the rendered docs host-independent.
     _bool_spec(
@@ -503,11 +537,11 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=_default_on_m890_plus(),
         description=(
-            "Route K-major BF16 dense GEMMs to DeepGEMM; on by default on Zhenwu "
-            "M890 and later (capability >= 8.9), opt-in on ZW-810E."
+            "Route K-major BF16 dense GEMMs to DeepGEMM. Enabled by default on "
+            "Zhenwu-M890 and later (capability >= 8.9), opt-in on Zhenwu-810E."
         ),
         default_display=(
-            "`1` on Zhenwu M890 and later (capability >= 8.9), `0` on ZW-810E"
+            "`1` on Zhenwu-M890 and later (capability >= 8.9), `0` on Zhenwu-810E"
         ),
     ),
     # Default ON.
@@ -674,6 +708,95 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Set before the serving process imports the model patches."
         ),
     ),
+    _choice_spec(
+        "VLLM_SAIL_V41_MEGA_ATTN",
+        default=None,
+        choices=("0", "1"),
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_V41_MEGA_ATTN",),
+        description=(
+            "Select the V4.1 fused attention path and matching KV layout together. "
+            "Set 1 for fused attention with 528-byte records or 0 for the V4 layout. "
+            "Unset preserves the individual switches. Use a consistent layout for "
+            "workers sharing KV."
+        ),
+    ),
+    _choice_spec(
+        "VLLM_SAIL_V41_KV_LAYOUT",
+        default=None,
+        choices=("v4", "v41"),
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_V41_KV_LAYOUT",),
+        description=(
+            "Select the main KV record layout independently of the fused attention "
+            "gate. Must agree with VLLM_SAIL_V41_MEGA_ATTN when both are set."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_V41_DEFER_OUTPUT",
+        default=False,
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_V41_DEFER_OUTPUT",),
+        description=(
+            "Allocate the INT8 attention output after indexing in eager mode to "
+            "reduce peak memory."
+        ),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_V41_FUSED_QUERY_CHUNK",
+        kind="int",
+        default=0,
+        getter=_nonnegative_int("VLLM_SAIL_V41_FUSED_QUERY_CHUNK", 0),
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_V41_FUSED_QUERY_CHUNK",),
+        description=(
+            "Maximum query rows per fused prefill call. Zero processes the whole "
+            "gathered chunk."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSA_PAGE_PRUNE",
+        default=False,
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_DSA_PAGE_PRUNE",),
+        description=(
+            "Compact eligible INT8 decode page tables before scoring. Restore "
+            "original column offsets for length-aware top-k."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSA_VALID_MASK",
+        default=False,
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_DSA_VALID_MASK",),
+        description=(
+            "Mask only the visible prefix when filtering existing INT8 candidates "
+            "for length-aware top-k."
+        ),
+    ),
+    EnvSpec(
+        name="VLLM_SAIL_INT8_MOE_EAGER_EXTRA_MIB",
+        kind="int",
+        default=0,
+        getter=_nonnegative_int("VLLM_SAIL_INT8_MOE_EAGER_EXTRA_MIB", 0),
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_INT8_MOE_EAGER_EXTRA_MIB",),
+        description=(
+            "Extra MiB for a nonzero INT8 MegaMoE workspace budget in eager mode. "
+            "Use the same setting on all expert ranks."
+        ),
+    ),
+    _choice_spec(
+        "VLLM_SAIL_MOE_REMOTE_WAIT_KIB",
+        default=None,
+        choices=("0", "1"),
+        section="DeepSeek V4.1",
+        extra_aliases=("SAIL_MOE_REMOTE_WAIT_KIB",),
+        description=(
+            "Set DG_MEGAMOE_SCATTER_WAIT before INT8 MegaMoE initialization. This "
+            "affects the serving process. Unset preserves the DeepGEMM setting."
+        ),
+    ),
     EnvSpec(
         name="VLLM_SAIL_V41_PROJECTION_CHUNK_SIZE",
         section="DeepSeek V4.1",
@@ -796,7 +919,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
     # Output FP8 scale format of the fused V4.1 norm-rope attention kernel.
     # False (default): num_per_channels=32 with packed UE8M0 scales.
     # True: one exact FP32 dequantization scale per token and WV group
-    # (requires capability 8.9 / ZW-M890P and a compatible flash_mla wheel).
+    # (requires capability 8.9 / Zhenwu-M890 and a compatible flash_mla wheel).
     _bool_spec(
         "VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE",
         section="DeepSeek V4.1",
@@ -1233,9 +1356,7 @@ def is_set(name: str) -> bool:
     choose", so this is not the same as comparing against the default.
     """
     canonical = _canonical_names.get(name, name)
-    return canonical in environment_variables and any(
-        candidate in os.environ for candidate in _env_names(canonical)
-    )
+    return canonical in environment_variables and _read_env(canonical)[1] is not None
 
 
 def snapshot() -> dict[str, Any]:

@@ -1020,6 +1020,8 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
     layer = SimpleNamespace(
         compress_ratio=ratio,
         PREFILL_CHUNK_SIZE=4096,
+        _fused_query_chunk=0,
+        _delay_int8_output=False,
         max_num_batched_tokens=tokens,
         topk_indices_buffer=topk,
         window_size=128,
@@ -1074,6 +1076,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
     )
     monkeypatch.setattr(mega, "current_workspace_manager", lambda: workspace)
     latest = []
+    query_rows = []
     original_call = mega._call_fused
 
     def call(entry, **kwargs):
@@ -1081,6 +1084,7 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
         result = original_call(entry, **kwargs)
         assert result[0].dtype == torch.int8 and result[1].dtype == torch.float32
         latest[:] = [kwargs, result]
+        query_rows.append(kwargs["q"].shape[0])
         return result
 
     def forbidden(*args, **kwargs):
@@ -1146,4 +1150,18 @@ def test_direct_integer_prefill_to_int8_projection(ratio, heads, groups, monkeyp
             assert float(error) < 0.025, (ratio, heads, groups, float(error))
             eager = run()
             torch.testing.assert_close(projected, eager, rtol=0, atol=0)
+            # Seven queries split 3 + 3 + 1. Invalidate the destination
+            # first so a missed tail write cannot reuse the eager result.
+            expected_data, expected_scale = view.data.clone(), view.scale.clone()
+            view.data.zero_()
+            view.scale.zero_()
+            layer._fused_query_chunk = 3
+            query_rows.clear()
+            tiled = run()
+            assert query_rows == [3, 3, 1]
+            layer._fused_query_chunk = 0
+            torch.testing.assert_close(view.data, expected_data, rtol=0, atol=0)
+            torch.testing.assert_close(view.scale, expected_scale, rtol=0, atol=0)
+            torch.testing.assert_close(tiled, eager, rtol=0, atol=0)
+            assert (out.data[:2] == 11).all() and (out.scale[:2] == 0.1).all()
             assert getattr(layer, "_wo_a_bf16_cache", None) is None

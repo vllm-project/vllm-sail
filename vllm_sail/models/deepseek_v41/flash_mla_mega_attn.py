@@ -34,7 +34,7 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
   ``(major, minor) in {(8, 0), (8, 9)}`` (PR#54
   csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp ``TORCH_CHECK``); arch
   subdivision (89 vs 80) and fast/generic path selection stay inside the C++
-  dispatch. The NVFP4 record additionally requires 8.9 (ZW-M890P) and
+  dispatch. The NVFP4 record additionally requires 8.9 (Zhenwu-M890) and
   ``sliding_window % 8 == 0``;
 * forensic ``info_once`` lines on the first real decode/prefill kernel call
   (ledger level L3): s_q / h_q / topk / extra_topk / kv_bytes / extra_kv_bytes.
@@ -107,7 +107,7 @@ fallback and no re-quantization of the FP32 scale back to UE8M0 (that would
 discard the precision the arm exists to keep). The switch is read live, so an
 A/B run flips only the environment variable on one code tree and one wheel.
 
-On M890 with channelwise DeepGEMM FP8 einsum available, a loaded per-channel FP8
+On Zhenwu-M890 with channelwise DeepGEMM FP8 einsum available, a loaded per-channel FP8
 ``wo_a`` automatically selects the per-token format. DeepGEMM consumes
 both operands and their FP32 scales directly.
 
@@ -614,7 +614,7 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
     if nvfp4 and (cap.major, cap.minor) != (8, 9):
         return False, (
             f"gate-nvfp4-cap: selected NVFP4 KV needs capability 8.9 "
-            f"(ZW-M890P), got {cap.major}.{cap.minor}; the 288B NVFP4 record is "
+            f"(Zhenwu-M890), got {cap.major}.{cap.minor}. The 288B NVFP4 record is "
             f"written with the e2m1 PTX conversion, which SAIL supports on 8.9 "
             f"only"
         )
@@ -622,7 +622,7 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
     if per_token and (cap.major, cap.minor) != (8, 9):
         return False, (
             "gate-per-token-cap: per-token output scale needs "
-            f"capability 8.9 (ZW-M890P), got {cap.major}.{cap.minor}; the PR#59 "
+            f"capability 8.9 (Zhenwu-M890), got {cap.major}.{cap.minor}. The PR#59 "
             f"per-token FP32 output scale is hard-checked to SM89 "
             f"(!per_token_scale || minor == 9)"
         )
@@ -708,6 +708,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     # is only called by the ROCm platform. fused_gate is therefore the
     # authoritative guard for the weight-selected NVFP4 compressed record below.
     backend_cls = DeepseekV4FlashMLABackend
+    _delay_int8_output = False
+    _fused_query_chunk = 0
 
     def forward_mqa(
         self,
@@ -731,6 +733,17 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         (hggcErrorLaunchFailure). Clear both the data and the scale tail
         here, mirroring PR#355 for the QuantizedActivation layout.
         """
+        if (
+            self._delay_int8_output
+            and output.data.dtype == torch.int8
+            and output.data.ndim == 1
+            and output.data.numel() == 0
+        ):
+            # Materialize the caller's storage once, after the sparse indexer.
+            output.data.resize_(output.orig_shape)
+            logger.info_once(
+                "SAIL deferred attention output shape=%s", output.orig_shape
+            )
         super().forward_mqa(q, kv, positions, output)
         if not current_platform.is_ppu():
             return
@@ -764,6 +777,13 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             super().__init__(*args, **kwargs)
         finally:
             _upstream_mega.permute_on_load = original_permute
+        self._fused_query_chunk = ppu_envs.VLLM_SAIL_V41_FUSED_QUERY_CHUNK
+        if ppu_envs.VLLM_SAIL_V41_DEFER_OUTPUT:
+            from vllm.config import get_current_vllm_config
+
+            self._delay_int8_output = (
+                get_current_vllm_config().model_config.enforce_eager
+            )
         self._uses_channelwise_o_proj = False
         # v1.1: the inherited __init__ computed the recipe from the device
         # capability, which on PPU (major 8 <= 9) yields (1, 128, 128) — the
@@ -944,7 +964,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         if self._use_int8_wo_a():
             shape = (num_tokens, self.n_wv_group, _PER_TOKEN_SCALE_GROUP)
             return QuantizedActivation(
-                data=torch.empty(shape, dtype=torch.int8, device=hidden_states.device),
+                # In eager execution only, the indexer has no output data dependency.
+                data=torch.empty(
+                    0 if self._delay_int8_output else shape,
+                    dtype=torch.int8,
+                    device=hidden_states.device,
+                ),
                 scale=torch.empty(
                     (num_tokens, self.n_wv_group, 1),
                     dtype=torch.float32,
@@ -1525,7 +1550,6 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 chunk_n,
                 out=(idx_ws[: qe - qs], lens_ws[: qe - qs]),
             )
-            chunk_out = _token_slice(out, token_base + qs, token_base + qe)
             logger.info_once(
                 "[vllm_sail] fused norm-rope PREFILL invoked: s_q=%d h_q=%d "
                 "topk=%d extra_topk=%d kv_bytes=%d",
@@ -1535,22 +1559,33 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 top_k,
                 self.swa_cache_layer.kv_cache.shape[-1],
             )
-            out_data, out_sf, _max_logits, _lse = _call_fused(
-                "prefill",
-                enable_q_norm=False,
-                rms_norm_eps=0.0,
-                token_positions=positions_int32[qs:qe],
-                is_rope_neox_style=False,
-                rope_dim=_ROPE_DIM,
-                cos_sin_cache=self.rotary_emb.cos_sin_cache,
-                n_wv_group=self.n_wv_group,
-                **self._fused_output_args("prefill"),
-                q=q[qs:qe],
-                kv=kv_ws.view(-1, 1, q.shape[-1]),
-                indices=combined_indices.unsqueeze(1),
-                sm_scale=self.scale,
-                d_v=_HEAD_DIM_V,
-                attn_sink=self.attn_sink,
-                topk_length=combined_lens,
-            )
-            self._store_attn_output(chunk_out, out_data, out_sf)
+            # All row references stay relative to the original gathered KV.
+            limit = self._fused_query_chunk or max(1, qe - qs)
+            if qe - qs > limit:
+                logger.info_once(
+                    "SAIL fused query tiling rows=%d limit=%d", qe - qs, limit
+                )
+            for begin in range(qs, qe, limit):
+                end = min(begin + limit, qe)
+                lo, hi = begin - qs, end - qs
+                chunk_out = _token_slice(out, token_base + begin, token_base + end)
+                out_data, out_sf, _max_logits, _lse = _call_fused(
+                    "prefill",
+                    enable_q_norm=False,
+                    rms_norm_eps=0.0,
+                    token_positions=positions_int32[begin:end],
+                    is_rope_neox_style=False,
+                    rope_dim=_ROPE_DIM,
+                    cos_sin_cache=self.rotary_emb.cos_sin_cache,
+                    n_wv_group=self.n_wv_group,
+                    **self._fused_output_args("prefill"),
+                    q=q[begin:end],
+                    kv=kv_ws.view(-1, 1, q.shape[-1]),
+                    indices=combined_indices[lo:hi].unsqueeze(1),
+                    sm_scale=self.scale,
+                    d_v=_HEAD_DIM_V,
+                    attn_sink=self.attn_sink,
+                    topk_length=combined_lens[lo:hi],
+                )
+                self._store_attn_output(chunk_out, out_data, out_sf)
+                del out_data, out_sf, _max_logits, _lse

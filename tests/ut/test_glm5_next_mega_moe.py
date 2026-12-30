@@ -455,6 +455,7 @@ def public_experts(monkeypatch):
         ),
         EplbLayerState=SimpleNamespace,
         sail_envs=SimpleNamespace(
+            VLLM_SAIL_MOE_REMOTE_WAIT_KIB=None,
             VLLM_SAIL_INT8_MEGA_MOE_CHUNK_SIZE=0,
             VLLM_SAIL_INT8_MEGA_MOE_WORKSPACE_MIB=0,
         ),
