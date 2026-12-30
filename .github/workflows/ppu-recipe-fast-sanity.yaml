@@ -1,5 +1,5 @@
 name: PPU recipe fast sanity dispatch
-run-name: "PPU recipe fast_sanity: ${{ inputs.models || 'all' }}"
+run-name: "M890 DeepSeek-V4.1-Flash Fast Sanity · #842 cache A/B"
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
       models:
         description: Comma-separated recipe policy slugs (blank = all)
         required: false
-        default: glm-5.3,deepseek-v4-flash
+        default: deepseek-v4.1-flash
         type: string
       hardware:
         description: Hardware target
@@ -25,10 +25,13 @@ cache-mode: none
 jobs:
   build:
     name: Build PPU wheels
-    if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+    if: >-
+      vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && inputs.models == 'deepseek-v4.1-flash' &&
+      inputs.hardware == 'zhenwu_m890' && github.actor == 'alicesuki'
     uses: ./.github/workflows/_ppu-build.yaml
     with:
-      pr_head_sha: ${{ github.sha }}
+      pr_head_sha: b084974414f4e37b6e100945cc47f9eb0774960c
+      resolve_native_donors: true
 
   recipe-fast-sanity:
     name: Recipe fast sanity
@@ -41,9 +44,10 @@ jobs:
       actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
-      pr_mode: false
-      pr_head_sha: ${{ github.sha }}
-      wheel_source_sha: ${{ github.sha }}
+      pr_mode: true
+      image_digest: sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
+      pr_head_sha: b084974414f4e37b6e100945cc47f9eb0774960c
+      wheel_source_sha: b084974414f4e37b6e100945cc47f9eb0774960c
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}

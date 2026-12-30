@@ -124,7 +124,14 @@ jobs:
             extra_args+=(--pr-default)
           fi
           set -euo pipefail
-          python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
+          selection="$(python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" --hardware "${HARDWARE:-zhenwu_m890}" ${extra_args[@]+"${extra_args[@]}"})"
+          python3 -I - "$selection" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          model, = json.loads(sys.argv[1].removeprefix("recipe_matrix="))["include"]
+          assert model["key"] == "deepseek-v4.1-flash" and model["ppu_count"] == 8
+          rows = [dict(model, key=model["key"] + "-" + arm, arm=arm) for arm in ("before", "after")]
+          print("recipe_matrix=" + json.dumps({"include": rows}, separators=(",", ":")))
+          PY
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   sanity:
@@ -264,7 +271,7 @@ jobs:
           timeout_minutes: 15
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
-          job_suffix: recipe-mount-probe
+          job_suffix: recipe-mount-probe-${{ matrix.model.arm }}
           host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
@@ -348,13 +355,14 @@ jobs:
           image: ${{ steps.runtime-image.outputs.image }}
           timeout_minutes: 60
           execution_timeout_minutes: 45
+          job_suffix: dgcache-${{ matrix.model.arm }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
           command: |
-            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
+            DG_TEST_ARM='${{ matrix.model.arm }}' bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
       - name: Collect and validate K8s pod artifacts
         id: collect

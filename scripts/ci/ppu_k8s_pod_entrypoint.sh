@@ -646,13 +646,22 @@ PY
         dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        timeout -k 2s 10s python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        local seed_helper="$dg_cache_helper"
+        case "$DG_TEST_ARM" in
+            before) seed_helper="${dg_cache_helper%/*}/dgcache_baseline_842.py" ;;
+            after) ;;
+            *) exit 2 ;;
+        esac
+        echo "[dg-ab] arm=$DG_TEST_ARM" >&2
+        timeout -k 2s 10s python3 -IS "$seed_helper" "$dg_cache_root" "$cache" || seed_rc=$?
         case "$seed_rc" in
             0) ;;
             124|137) echo "[dgcache] seed deadline exceeded limit_s=10 exit=$seed_rc" >&2 ;;
             *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
         esac
         rm -rf -- "$cache/pending_dir"
+        export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+        python3 -IS "${dg_cache_helper%/*}/dgcache_measure_842.py" seed "$cache/warm" "$dg_cache_root"
         dg_cache_root="$cache/warm"
     fi
     [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
@@ -723,7 +732,10 @@ case "${mode}" in
         if [[ -n "$dg_cache_helper" ]]; then
             recipe_command=(python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
         fi
-        "${recipe_command[@]}"
+        recipe_rc=0
+        "${recipe_command[@]}" || recipe_rc=$?
+        python3 -IS "${dg_cache_helper%/*}/dgcache_measure_842.py" report "$DG_JIT_CACHE_DIR" "$RESULTS_DIR/results"
+        exit "$recipe_rc"
         ;;
     ppu-probe-bisect)
         [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
