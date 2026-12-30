@@ -10,7 +10,7 @@
       "median_us": 763788.0
     },
     "prefill_4k": {
-      "median_us": 119139.1875
+      "median_us": 119119.8828125
     },
     "prefill_64k": {
       "median_us": 1509565.875
