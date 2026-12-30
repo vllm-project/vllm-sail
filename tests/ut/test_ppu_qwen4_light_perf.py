@@ -61,6 +61,14 @@ def test_qwen4_tp1_matrix(monkeypatch):
             del expected["verify_bs32_ctx128k"]
         actual = recipe.light_perf_cases(resolved)
         assert actual == {key: f"{key}={shape}" for key, shape in expected.items()}
+        baseline_path = (
+            ROOT / "tests/e2e/perf/baselines/890p" / f"{entry['key']}-light-perf.json"
+        )
+        baseline = json.loads(baseline_path.read_text())
+        assert baseline["schema_version"] == 1
+        metrics = baseline["metrics"]
+        assert metrics.keys() == actual.keys()
+        assert all(runner.positive(m["median_us"]) for m in metrics.values())
         cases[name] = list(actual)
         plans[name] = SimpleNamespace(
             resolved=resolved, argv=argv, server_env=resolved["server_env"]
