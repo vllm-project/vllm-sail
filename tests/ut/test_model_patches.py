@@ -58,6 +58,7 @@ EXPECTED_MODULES = {
     "deepseek_v41",
     "deepseek_v41_device",
     "deepseek_v41_engram",
+    "deepseek_v41_engram_exchange",
     "deepseek_v41_indexer",
     "deepseek_v41_int8",
     "deepseek_v41_mega_mhc",
