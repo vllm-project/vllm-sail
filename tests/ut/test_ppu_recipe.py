@@ -4633,6 +4633,19 @@ def test_multinode_fast_sanity_matrix_and_launch(tmp_path, preset, nodes, defaul
     assert "{node_rank}" in resolved["flags"]
 
 
+def test_kimi_decode_fast_sanity_preserves_dspark_target_layers():
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "moonshotai/Kimi-K3.1-Pro.yaml",
+        policy_path=POLICY_DIR / "models/kimi-k3.1-pro-decode-ep.yaml",
+        tier="fast_sanity",
+    )
+    flags = _flag_values(resolved["flags"])
+    assert resolved["layer_override"] is None
+    assert flags["--load-format"] == "dummy"
+    assert json.loads(flags["--speculative-config"])["method"] == "dspark"
+    assert "--use-replayssm" in flags
+
+
 def test_kimi_prefill_810e_keeps_default_pp_transport():
     resolved = ppu_recipe.resolve_recipe(
         ROOT / "recipes/models/moonshotai/Kimi-K3.1-Pro.yaml",

@@ -389,7 +389,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
         ]
     ]
     assert len(default_keys) == 11
-    assert len(all_keys) == 22
+    assert len(all_keys) == 23
     assert default_keys == [
         "deepseek-v4-flash",
         "deepseek-v4-pro",
@@ -485,7 +485,7 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
         ),
         (
             ["recipes/models/moonshotai/Kimi-K3.1-Pro.yaml"],
-            [],
+            ["kimi-k3.1-pro-decode-ep"],
         ),
     ],
 )
@@ -593,6 +593,7 @@ def test_shared_ep_changes_wake_dp_ep_fast_sanity(path: str) -> None:
         "deepseek-v4-flash-dp-ep",
         "deepseek-v4.1-flash-decode",
         "glm-5.3-flash-dp-ep",
+        "kimi-k3.1-pro-decode-ep",
         "minimax-m3-dp-ep",
         "minimax-m3-mxfp4-dp-ep",
         "minimax-m3.1-flash-decode",
@@ -632,7 +633,7 @@ def test_selector_cli_recipes_flags(tmp_path: Path) -> None:
         check=True,
     )
     payload_all = json.loads(res_all.stdout.removeprefix("recipe_matrix="))
-    assert len(payload_all["include"]) == 22
+    assert len(payload_all["include"]) == 23
 
     # During rollout, /ci run uses the default branch workflow with the PR selector.
     legacy_argv = [sys.executable, str(SELECT), "--recipes", "", "fast_sanity"]
