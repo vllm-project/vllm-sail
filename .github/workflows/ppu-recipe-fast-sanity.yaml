@@ -1,5 +1,5 @@
 name: PPU recipe fast sanity dispatch
-run-name: "M890 DeepSeek-V4.1-Flash Fast Sanity · #842 cache A/B"
+run-name: "M890 DeepSeek-V4.1-Flash Fast Sanity · #842 cubin + hgbin A/B"
 
 on:
   workflow_dispatch:
@@ -23,22 +23,11 @@ permissions:
 cache-mode: none
 
 jobs:
-  build:
-    name: Build PPU wheels
+  recipe-fast-sanity:
+    name: Recipe fast sanity
     if: >-
       vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && inputs.models == 'deepseek-v4.1-flash' &&
       inputs.hardware == 'zhenwu_m890' && github.actor == 'alicesuki'
-    uses: ./.github/workflows/_ppu-build.yaml
-    with:
-      pr_head_sha: b084974414f4e37b6e100945cc47f9eb0774960c
-      resolve_native_donors: true
-
-  recipe-fast-sanity:
-    name: Recipe fast sanity
-    needs: build
-    if: >-
-      ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
-      needs.build.result == 'success' }}
     permissions:
       contents: read
       actions: read
@@ -48,6 +37,7 @@ jobs:
       image_digest: sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
       pr_head_sha: b084974414f4e37b6e100945cc47f9eb0774960c
       wheel_source_sha: b084974414f4e37b6e100945cc47f9eb0774960c
-      build_run_id: ${{ github.run_id }}
+      # Reuse the exact wheels from the first comparison, including the vLLM pin.
+      build_run_id: "52704758100"
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}

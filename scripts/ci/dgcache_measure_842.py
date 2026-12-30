@@ -9,6 +9,7 @@ from pathlib import Path
 
 mode, cache, directory = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 snapshot = cache.parent / "seeded.json"
+shared = cache.parent / "shared.json"
 keys = {p.name for p in (cache / "cache").glob("kernel.*") if p.is_dir()}
 
 
@@ -23,6 +24,7 @@ if mode == "seed":
     snapshot.write_text(json.dumps(sorted(keys)))
     size = sum(p.stat().st_size for p in cache.rglob("*") if p.is_file())
     print(f"[dg-ab] seeded={len(keys)} bytes={size}", flush=True)
+    print(f"[dg-ab] seed_formats={formats(cache / 'cache', keys)}")
     try:
         with os.scandir(directory / "cache") as entries:
             names = [
@@ -30,6 +32,7 @@ if mode == "seed":
                 for p in entries
                 if p.name.startswith("kernel.") and p.is_dir(follow_symlinks=False)
             ]
+        shared.write_text(json.dumps(names))
         sample = names[:16]
         counts = formats(directory / "cache", sample)
         print(f"[dg-ab] shared={len(names)} sample={len(sample)} formats={counts}")
@@ -38,6 +41,12 @@ if mode == "seed":
 else:
     seeded = set(json.loads(snapshot.read_text()))
     added = keys - seeded
+    if shared.exists():
+        available = set(json.loads(shared.read_text()))
+        print(
+            f"[dg-ab] new_present_on_nas={len(added & available)} "
+            f"new_absent_from_nas={len(added - available)}"
+        )
     print(
         f"[dg-ab] local={len(keys)} new={len(added)} formats={formats(cache / 'cache', added)}"
     )
