@@ -429,9 +429,11 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     ckpt_root = tmp_path / "checkpoints"
     ckpt_root.mkdir()
     dg_cache = tmp_path / "dg_cache"
-    dg_cache.mkdir()
-    (dg_cache / "warm").write_text("shared")
-    (dg_cache / "alias").symlink_to(dg_cache / "warm")
+    kernel = dg_cache / "cache" / "kernel.gemm.hash"
+    kernel.mkdir(parents=True)
+    (kernel / "kernel.cu").write_text("code")
+    (kernel / "kernel.hgbin").write_text("shared")
+    (kernel.parent / "kernel.alias").symlink_to(kernel)
 
     _write_exec(
         src / "scripts" / "ci" / inner_script,
@@ -446,13 +448,15 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
         '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
         '  test ! -e "$(dirname "$DG_CACHE_DIR")/pending_dir"\n'
+        '  kernel="$DG_CACHE_DIR/cache/kernel.gemm.hash"\n'
         '  if [[ "$TEST_CACHE" == warm ]]; then\n'
-        '    test "$(cat "$DG_CACHE_DIR/warm")" = shared\n'
+        '    test "$(cat "$kernel/kernel.hgbin")" = shared\n'
         "  else\n"
-        '    test ! -e "$DG_CACHE_DIR/warm"\n'
+        '    test ! -e "$kernel"\n'
+        '    mkdir -p "$kernel"\n'
         "  fi\n"
-        '  test ! -L "$DG_CACHE_DIR/alias"\n'
-        '  echo new > "$DG_CACHE_DIR/warm"\n'
+        '  test ! -e "$DG_CACHE_DIR/cache/kernel.alias"\n'
+        '  echo new > "$kernel/kernel.hgbin"\n'
         '  touch "$DG_CACHE_DIR/miss"\n'
         "fi\n"
         'out_dir="${UT_RESULTS_DIR:-${REUSE_RESULTS_DIR:-${RESULTS_DIR:-$(dirname "${SERVE_LOG}")}}}"\n'
@@ -497,7 +501,13 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     assert res.returncode == 0, res.stderr
     if extra_env.get("TEST_CACHE") == "timeout":
         assert (tmp_path / "timed-out").exists()
-    assert (dg_cache / "warm").read_text() == "shared"
+        assert "seed deadline exceeded limit_s=10 exit=124" in res.stderr
+    elif extra_env.get("TEST_CACHE") == "warm":
+        assert "scanned=1 copied=1 copied_bytes=10" in res.stderr
+    elif extra_env.get("TEST_CACHE") == "cold":
+        assert "seed status=unavailable" in res.stderr
+    assert ("[dgcache] jit_attempts=" in res.stderr) == (mode == "recipe-sanity")
+    assert (kernel / "kernel.hgbin").read_text() == "shared"
     assert not (dg_cache / "miss").exists()
     assert (Path(env["PPU_CI_HF_HOME"]) / "hub").is_dir()
 
