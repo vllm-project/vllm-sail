@@ -20,6 +20,18 @@ def test_moe_backend_package_is_importable_without_vllm() -> None:
     assert callable(package.register)
 
 
+def test_extend_enum_preserves_lookup_and_iteration_on_repeated_registration():
+    class Backend(Enum):
+        CUDA = "cuda"
+
+    member = extend_enum(Backend, "PPU", "ppu")
+    assert extend_enum(Backend, "PPU", "ppu") is member
+    assert isinstance(member, Backend)
+    assert (member.name, member.value) == ("PPU", "ppu")
+    assert Backend("ppu") is Backend["PPU"] is Backend.PPU is member
+    assert list(Backend) == [Backend.CUDA, member]
+
+
 _MOE_SOURCE_CASES = [
     ("fp8", "Fp8MoeBackend", "Fp8MoEKernelOracle", "select_fp8_moe_backend"),
     ("int8", "Int8MoeBackend", "Int8MoEKernelOracle", "select_int8_moe_backend"),

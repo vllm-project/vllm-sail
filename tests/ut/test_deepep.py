@@ -19,22 +19,34 @@ from tests.support.source import (
 )
 
 
-def test_deepep_v2_delegates_expanded_layout_to_installed_factory(modules):
+@pytest.mark.parametrize("use_v2", [True, False], ids=["deepep-v2", "passthrough"])
+def test_prepare_finalize_dispatch_on_ppu(modules, use_v2):
     from unittest.mock import Mock
 
     platform = NS(is_ppu=lambda: True)
     modules("vllm.platforms", current_platform=platform)
     upstream = Mock()
+    passthrough = Mock()
     modules(
         "vllm.model_executor.layers.fused_moe.all2all_utils",
         maybe_make_prepare_finalize=upstream,
         maybe_roundup_layer_hidden_size=lambda *args: 0,
+        PassThroughPrepareAndFinalize=passthrough,
     )
     adapter = load_patch("vllm_sail/patch/enhancement/deepep.py")
-    moe = NS(use_deepep_v2_kernels=True)
-    dispatch = adapter.maybe_make_prepare_finalize
-    assert dispatch(moe, None, expert_input_alignment=128) is upstream.return_value
-    upstream.assert_called_once_with(moe, None, expert_input_alignment=128)
+    moe = NS(
+        use_deepep_v2_kernels=use_v2,
+        moe_parallel_config=NS(use_passthrough_all2all=not use_v2),
+    )
+    result = adapter.maybe_make_prepare_finalize(moe, None, expert_input_alignment=128)
+    if use_v2:
+        assert result is upstream.return_value
+        upstream.assert_called_once_with(moe, None, expert_input_alignment=128)
+        passthrough.assert_not_called()
+    else:
+        assert result is passthrough.return_value
+        passthrough.assert_called_once_with()
+        upstream.assert_not_called()
 
 
 @pytest.mark.upstream_source

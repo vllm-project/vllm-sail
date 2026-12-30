@@ -1,19 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for golden identity binding and the pending-review flow.
-
-Covers the schema-v2 accuracy golden behaviours:
-
-1. **Identity binding** — :func:`check_golden_identity` verifies chip,
-   checkpoint tail, and benchmark before any numeric comparison.
-2. **Full golden lifecycle** — build → write → read → compare round-trip.
-3. **Pending-review separation** — naming and promotion semantics.
-4. **Checkpoint identity helpers** — :func:`_checkpoint_tail`,
-   :func:`_quantization_info`, :func:`_checkpoint_identity` from the
-   shared runner.
-
-The module under test imports neither ``torch`` nor ``vllm``, so everything
-here runs on a plain CPU interpreter.
-"""
+"""CPU-only tests for GSM8K golden identity, accuracy gates and promotion."""
 
 from __future__ import annotations
 
@@ -221,9 +207,77 @@ def test_identity_missing_benchmark_is_ok() -> None:
     assert ok is True
 
 
-# ---------------------------------------------------------------------------
-# Full golden lifecycle: build → write → read → compare.
-# ---------------------------------------------------------------------------
+def test_score_threshold_without_a_golden() -> None:
+    assert gate.check_score_threshold(0.95) == (True, None)
+    assert gate.check_score_threshold(0.90) == (True, None)
+    assert gate.check_score_threshold(0.80, threshold=0.70) == (True, None)
+    ok, error = gate.check_score_threshold(0.89)
+    assert not ok and "below threshold" in error
+    ok, error = gate.check_score_threshold(0.60, threshold=0.70)
+    assert not ok and "0.7" in error
+
+
+@pytest.mark.parametrize(
+    "score", [float("nan"), float("inf"), -float("inf"), -0.1, 1.1]
+)
+def test_invalid_accuracy_score(score: float) -> None:
+    ok, error = gate.check_score_threshold(score)
+    assert not ok and error == f"invalid accuracy score: {score!r}"
+
+
+def test_completeness_precedes_accuracy_when_sample_count_is_known() -> None:
+    golden = _make_golden()
+    for score in (0.92, 0.5):
+        ok, error = gate.check_accuracy_golden(score, 100, golden)
+        assert not ok and "completeness" in error and "1319" in error
+    del golden["dataset"]["num_expected"]
+    assert gate.check_accuracy_golden(0.92, 100, golden) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "baseline, score",
+    [(0.92, 0.90), (0.92, 0.91), (0.92, 0.92 + 0.02), (0.95, 0.935)],
+)
+def test_accuracy_band_includes_both_bounds(baseline: float, score: float) -> None:
+    golden = _make_golden(score=baseline)
+    assert gate.check_accuracy_golden(score, 1319, golden) == (True, None)
+
+
+@pytest.mark.parametrize(
+    "baseline, score, tolerance, bound",
+    [
+        (0.92, 0.85, None, "0.9000"),
+        (0.80, 0.90, None, "0.8200"),
+        (0.95, 0.935, {"mode": "band", "abs": 0.01}, "0.9400"),
+    ],
+)
+def test_accuracy_outside_band(
+    baseline: float, score: float, tolerance: dict[str, Any] | None, bound: str
+) -> None:
+    golden = _make_golden(score=baseline, tolerance=tolerance)
+    ok, error = gate.check_accuracy_golden(score, 1319, golden)
+    assert not ok and "band gate failed" in error and bound in error
+
+
+def test_legacy_lower_bound_is_one_sided() -> None:
+    tolerance = {"mode": "lower_bound", "rel": 0.99, "abs": 0.02, "hard_floor": 0.90}
+    golden = _make_golden(score=0.95, tolerance=tolerance)
+    assert golden["tolerance"] == tolerance
+    assert gate.check_accuracy_golden(0.94, 1319, golden) == (True, None)
+    assert gate.check_accuracy_golden(1.0, 1319, golden) == (True, None)
+    ok, error = gate.check_accuracy_golden(0.92, 1319, golden)
+    assert not ok and "regression" in error
+    ok, error = gate.check_accuracy_golden(0.89, 1319, golden)
+    assert not ok and "hard floor" in error
+
+
+def test_generation_config_requires_a_record_but_allows_equivalent_numbers() -> None:
+    golden = _make_golden(generation_cfg={**_GENERATION, "temperature": 1})
+    run = {**_GENERATION, "max_tokens": 10240.0}
+    assert gate.check_generation_config(golden, run) == (True, None)
+    del golden["generation"]
+    ok, error = gate.check_generation_config(golden, run)
+    assert not ok and "--update-golden" in error
 
 
 def test_golden_round_trip(tmp_path: Path) -> None:
@@ -238,7 +292,12 @@ def test_golden_round_trip(tmp_path: Path) -> None:
     assert loaded["score"] == 0.93
     assert loaded["checkpoint"] == CHECKPOINT_A
     assert loaded["checkpoint_tail"] is not None
-    assert loaded["model"] == record["model"]
+    assert loaded["model"] == "demo_model"
+    assert loaded["benchmark"] == "gsm8k"
+    assert loaded["score_num"] == round(0.93 * 1319)
+    assert loaded["generation"] == _GENERATION
+    assert loaded["tolerance"] == {"mode": "band", "abs": 0.02}
+    assert loaded["measured_at"]
     assert gate.check_accuracy_golden(0.93, 1319, loaded) == (True, None)
 
 
@@ -258,176 +317,86 @@ def test_golden_filename_is_formal() -> None:
     assert not name.endswith(runner.PENDING_REVIEW_SUFFIX)
 
 
+def _compare_golden(
+    root: Path, record: dict[str, Any], *, num: int = 1319, update: bool = False
+) -> dict[str, Any]:
+    return _load_evaluator()._golden_compare(
+        record=record,
+        score=record["score"],
+        num=num,
+        chip=CHIP,
+        ckpt_tail=record["checkpoint_tail"],
+        gf=root / gate.golden_filename("demo_model", CHIP),
+        pending_gf=root / gate.pending_golden_filename("demo_model", CHIP),
+        golden_root=root,
+        update_golden=update,
+        model_key="demo_model",
+    )
+
+
 def test_golden_creation_and_promotion(tmp_path: Path) -> None:
-    evaluator = _load_evaluator()
     record = _make_golden()
     formal = tmp_path / gate.golden_filename("demo_model", CHIP)
     pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
 
-    def compare(*, update: bool) -> str:
-        return evaluator._golden_compare(
-            record=record,
-            score=record["score"],
-            num=1319,
-            chip=CHIP,
-            ckpt_tail=record["checkpoint_tail"],
-            gf=formal,
-            pending_gf=pending,
-            golden_root=tmp_path,
-            update_golden=update,
-            model_key="demo_model",
-        )["status"]
-
     with pytest.warns(UserWarning, match="wrote pending"):
-        assert compare(update=False) == "created"
+        assert _compare_golden(tmp_path, record)["status"] == "created"
     assert gate.read_golden(pending) == record
     assert not formal.exists()
 
-    assert compare(update=True) == "updated"
+    assert _compare_golden(tmp_path, record, update=True)["status"] == "updated"
     assert gate.read_golden(formal) == record
     assert not pending.exists()
 
 
 def test_incomplete_run_writes_no_golden(tmp_path: Path) -> None:
-    evaluator = _load_evaluator()
-    record = _make_golden()
-    formal = tmp_path / gate.golden_filename("demo_model", CHIP)
-    pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
-
-    result = evaluator._golden_compare(
-        record=record,
-        score=record["score"],
-        num=20,
-        chip=CHIP,
-        ckpt_tail=record["checkpoint_tail"],
-        gf=formal,
-        pending_gf=pending,
-        golden_root=tmp_path,
-        update_golden=False,
-        model_key="demo_model",
-    )
-
+    result = _compare_golden(tmp_path, _make_golden(), num=20)
     assert result["status"] == "fail_completeness"
-    assert not formal.exists()
-    assert not pending.exists()
+    assert not (tmp_path / gate.golden_filename("demo_model", CHIP)).exists()
+    assert not (tmp_path / gate.pending_golden_filename("demo_model", CHIP)).exists()
 
 
-def test_update_golden_below_threshold_preserves_baselines(
-    tmp_path: Path,
-) -> None:
-    evaluator = _load_evaluator()
+def test_update_golden_below_threshold_preserves_baselines(tmp_path: Path) -> None:
     formal = tmp_path / gate.golden_filename("demo_model", CHIP)
     pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
     original = _make_golden(score=0.95)
-    rejected = _make_golden(score=0.5)
     gate.write_golden(original, formal)
     gate.write_golden(original, pending)
 
-    result = evaluator._golden_compare(
-        record=rejected,
-        score=rejected["score"],
-        num=1319,
-        chip=CHIP,
-        ckpt_tail=rejected["checkpoint_tail"],
-        gf=formal,
-        pending_gf=pending,
-        golden_root=tmp_path,
-        update_golden=True,
-        model_key="demo_model",
-    )
-
+    result = _compare_golden(tmp_path, _make_golden(score=0.5), update=True)
     assert result["status"] == "fail_threshold"
-    assert gate.read_golden(formal)["score"] == original["score"]
-    assert pending.exists()
+    assert gate.read_golden(formal) == original
+    assert gate.read_golden(pending) == original
 
 
-def test_committed_golden_below_threshold_passes_inside_its_band(
-    tmp_path: Path,
+@pytest.mark.parametrize("score, status", [(0.61, "pass"), (0.55, "fail_accuracy")])
+def test_committed_golden_uses_its_band_below_the_fallback_threshold(
+    tmp_path: Path, score: float, status: str
 ) -> None:
-    """A 0.60 golden must gate at 0.60, not at the 0.9 fallback.
-
-    Before the band gate, every checkpoint was held to ``score >= 0.9`` even
-    when its own baseline was lower, so a legitimately lower-accuracy model
-    could never pass.
-    """
-    evaluator = _load_evaluator()
     formal = tmp_path / gate.golden_filename("demo_model", CHIP)
-    pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
     gate.write_golden(_make_golden(score=0.60), formal)
-
-    result = evaluator._golden_compare(
-        record=_make_golden(score=0.61),
-        score=0.61,
-        num=1319,
-        chip=CHIP,
-        ckpt_tail=_make_golden()["checkpoint_tail"],
-        gf=formal,
-        pending_gf=pending,
-        golden_root=tmp_path,
-        update_golden=False,
-        model_key="demo_model",
-    )
-
-    assert result["status"] == "pass"
-    assert result["error"] is None
+    result = _compare_golden(tmp_path, _make_golden(score=score))
+    assert result["status"] == status
+    if status == "pass":
+        assert result["error"] is None
+    else:
+        assert "band gate failed" in result["error"]
 
 
-def test_committed_golden_below_threshold_fails_outside_its_band(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "generation, details",
+    [
+        ({**_GENERATION, "temperature": 0.0}, ("temperature", "run=0.0")),
+        ({**_GENERATION, "top_k": 20}, ("top_k", "<absent>")),
+        ({"temperature": 1.0}, ("top_p", "max_tokens")),
+    ],
+)
+def test_changed_sampling_contract_invalidates_matching_scores(
+    tmp_path: Path, generation: dict[str, Any], details: tuple[str, ...]
 ) -> None:
-    """Below the fallback threshold, the band still decides the verdict."""
-    evaluator = _load_evaluator()
     formal = tmp_path / gate.golden_filename("demo_model", CHIP)
-    pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
-    gate.write_golden(_make_golden(score=0.60), formal)
-
-    result = evaluator._golden_compare(
-        record=_make_golden(score=0.55),
-        score=0.55,
-        num=1319,
-        chip=CHIP,
-        ckpt_tail=_make_golden()["checkpoint_tail"],
-        gf=formal,
-        pending_gf=pending,
-        golden_root=tmp_path,
-        update_golden=False,
-        model_key="demo_model",
-    )
-
-    assert result["status"] == "fail_accuracy"
-    assert "band gate failed" in result["error"]
-
-
-def test_golden_from_another_sampling_contract_is_a_config_failure(
-    tmp_path: Path,
-) -> None:
-    """A drifted knob is not a regression: it invalidates the comparison.
-
-    ``temperature`` alone moves GSM8K by more than the band, so reporting the
-    score delta here would name the wrong cause.  The score below sits inside
-    the band, which proves the contract is settled before the band is.
-    """
-    evaluator = _load_evaluator()
-    formal = tmp_path / gate.golden_filename("demo_model", CHIP)
-    pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
-    gate.write_golden(_make_golden(score=0.95), formal)
-    record = _make_golden(
-        score=0.95,
-        generation_cfg={"temperature": 0.0, "top_p": 0.95, "max_tokens": 10240},
-    )
-
-    result = evaluator._golden_compare(
-        record=record,
-        score=record["score"],
-        num=1319,
-        chip=CHIP,
-        ckpt_tail=record["checkpoint_tail"],
-        gf=formal,
-        pending_gf=pending,
-        golden_root=tmp_path,
-        update_golden=False,
-        model_key="demo_model",
-    )
-
+    gate.write_golden(_make_golden(), formal)
+    result = _compare_golden(tmp_path, _make_golden(generation_cfg=generation))
     assert result["status"] == "fail_config"
-    assert "temperature" in result["error"]
+    for detail in details:
+        assert detail in result["error"]

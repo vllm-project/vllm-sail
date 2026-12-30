@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression for the delegating indexer metadata-builder constructor patch."""
+"""MLA indexer metadata-builder construction and query-layout capabilities."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace as NS
+from unittest.mock import sentinel
 
 import pytest
 
@@ -30,11 +31,17 @@ def builder_factory(modules, patch_utils_module):
         n_head=64,
         q_head_dim=128,
         capability=89,
+        deep_gemm=True,
         text_heads=32,
         kpool=1,
         max_tokens=4096,
     ):
         calls = []
+
+        def upstream_probe(result):
+            if ppu:
+                pytest.fail("PPU must not use a CUDA query-layout probe")
+            return result
 
         class Builder:
             def __init__(self, *args, **kwargs):
@@ -99,14 +106,14 @@ def builder_factory(modules, patch_utils_module):
             DSA_INDEXER_KV_DTYPES=("fp8", "mxfp4"),
             get_paged_mqa_logits_metadata=lambda *args, **kwargs: None,
             dsa_indexer_uses_fp4=lambda config: False,
-            _supports_flattened_device_query_lens=lambda: "upstream-query-lengths",
-            _supports_varlen_paged_mqa_logits=lambda: True,
+            _supports_flattened_device_query_lens=lambda: upstream_probe(sentinel.flat),
+            _supports_varlen_paged_mqa_logits=lambda: upstream_probe(sentinel.varlen),
         )
         modules(
             "vllm_sail.utils.deep_gemm",
             get_num_sms=lambda: 7,
             has_deep_gemm=lambda: True,
-            is_deep_gemm_supported=lambda: True,
+            is_deep_gemm_supported=lambda: deep_gemm,
             get_paged_mqa_logits_metadata=lambda *args: None,
         )
         modules(
@@ -230,12 +237,24 @@ def test_glm_kpool_metadata_matches_padded_query_heads(builder_factory):
     assert builder.indexer_q_head_dim == 128
 
 
-def test_non_ppu_constructor_is_left_untouched(builder_factory):
+@pytest.mark.parametrize("capability,varlen", [(89, True), (80, False)])
+@pytest.mark.parametrize("available", [False, True])
+def test_ppu_query_length_capabilities(
+    builder_factory, modules, capability, varlen, available
+):
+    builder_factory(ppu=True, capability=capability, deep_gemm=available)
+    provider = modules(TARGET)
+    assert provider._supports_varlen_paged_mqa_logits() is (varlen and available)
+    assert provider._supports_flattened_device_query_lens() is available
+
+
+def test_non_ppu_constructor_is_left_untouched(builder_factory, modules):
     builder_cls, calls = builder_factory(ppu=False)
     builder = builder_cls("config")
 
     assert len(calls) == 1
-    assert builder.supports_varlen is True
+    assert builder.supports_varlen is sentinel.varlen
+    assert modules(TARGET)._supports_flattened_device_query_lens() is sentinel.flat
     assert builder.num_sms == 3
     assert builder.scheduler_metadata_buffer.shape == ("upstream",)
     assert not hasattr(builder, "indexer_n_head")

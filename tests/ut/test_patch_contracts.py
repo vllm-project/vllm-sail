@@ -256,6 +256,17 @@ def _function(text):
     return ast.parse(text).body[0]
 
 
+def test_signature_binds_defaults_without_evaluating_them():
+    signature = callable_signature(
+        _function("async def f(value=unavailable(), *, factory=lambda: 1): pass")
+    )
+    assert signature.bind().arguments == {}
+    assert signature.bind(1, factory=2).arguments == {"value": 1, "factory": 2}
+    assert signature.parameters["factory"].kind is inspect.Parameter.KEYWORD_ONLY
+    with pytest.raises(TypeError):
+        signature.bind(1, 2)
+
+
 @pytest.mark.parametrize(
     "upstream,replacement,compatible",
     [

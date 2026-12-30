@@ -1085,6 +1085,147 @@ def test_debug_structure():
         assert forwarded["wheel_source_sha"] == "${{ inputs.wheel_source_sha }}"
 
 
+def test_nightly_wheels_publish_the_pinned_build():
+    nightly = workflow("nightly-wheels.yaml")
+    jobs = nightly["jobs"]
+    assert nightly["permissions"] == {"contents": "read", "actions": "read"}
+    assert nightly["cache-mode"] == "none"
+    assert jobs["prepare"]["if"] == (
+        "github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main'"
+    )
+    assert jobs["build"] == {
+        "needs": "prepare",
+        "uses": "./.github/workflows/_ppu-build.yaml",
+        "with": {"pr_head_sha": "${{ needs.prepare.outputs.sha }}"},
+    }
+    publish = jobs["publish"]
+    assert publish["needs"] == "build"
+    assert (
+        publish["uses"] == "t-head/ci-infra/.github/workflows/push-tmp-wheel.yml@main"
+    )
+    assert publish["with"]["template_repository"] == "t-head/ci-infra"
+    assert publish["with"]["template_ref"] == "main"
+    steps = workflow("_ppu-build.yaml")["jobs"]["build"]["steps"]
+    upload = find_step(steps, name="Upload wheels")
+    assert publish["with"]["artifact_name"] == upload["with"]["name"]
+    for key in ("repo", "commit", "branch", "tag"):
+        assert publish["with"][key] == f"${{{{ needs.build.outputs.{key} }}}}"
+    assert publish["secrets"] == {
+        key: f"${{{{ secrets.{key.upper()} }}}}"
+        for key in ("release_username", "release_token", "template_token")
+    }
+    checkout = find_step(steps, name="Check out vLLM SAIL")
+    source = find_step(steps, id="source")
+    assert checkout["with"]["repository"] == source["env"]["SOURCE_REPO"]
+    assert source["env"]["SOURCE_REPO"] == "${{ github.repository }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert (
+        steps.index(checkout)
+        < steps.index(source)
+        < steps.index(find_step(steps, name="Build or repackage wheels"))
+    )
+
+
+@pytest.fixture
+def wheel_git(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "-qm", "base")
+    return git
+
+
+@pytest.mark.parametrize(
+    "event,branch,success",
+    [
+        ("schedule", "main", True),
+        ("workflow_dispatch", "main", True),
+        ("workflow_dispatch", "feature/nightly", True),
+        ("workflow_dispatch", "missing", False),
+        ("workflow_dispatch", "main\nsha=injected", False),
+    ],
+)
+def test_source_resolution_uses_real_git_and_rejects_invalid_branches(
+    tmp_path, wheel_git, event, branch, success
+):
+    wheel_git("branch", "feature/nightly")
+    wheel_git("commit", "--allow-empty", "-qm", "advance main")
+    wheel_git(
+        "config",
+        "--file",
+        str(tmp_path / "gitconfig"),
+        f"url.{tmp_path.as_uri()}.insteadOf",
+        "https://github.com/example/project.git",
+    )
+    output = tmp_path / "outputs"
+    trigger = "a" * 40
+    prepare = workflow("nightly-wheels.yaml")["jobs"]["prepare"]
+    result = run_shell(
+        find_step(prepare["steps"], id="source")["run"],
+        output=output,
+        env={
+            **os.environ,
+            "SOURCE_EVENT": event,
+            "SOURCE_BRANCH": branch,
+            "TRIGGER_SHA": trigger,
+            "GITHUB_REPOSITORY": "example/project",
+        },
+    )
+    assert (result.returncode == 0) is success, result.stderr
+    if success:
+        assert read_github_file(output) == {
+            "sha": trigger if event == "schedule" else wheel_git("rev-parse", branch),
+            "branch": branch,
+        }
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "detached,tags",
+    [(False, ()), (False, ("v1", "v2")), (True, ()), (True, ("v1", "v2"))],
+)
+def test_build_source_metadata_uses_checkout_without_branch_fallback(
+    tmp_path, wheel_git, detached, tags
+):
+    wheel_git("checkout", "-qb", "feature/build")
+    wheel_git("tag", "old-tag")
+    wheel_git("commit", "--allow-empty", "-qm", "build commit")
+    commit = wheel_git("rev-parse", "HEAD")
+    for tag in tags:
+        wheel_git("tag", "-a", tag, "-m", tag)
+    if detached:
+        wheel_git("checkout", "-q", "--detach", commit)
+    steps = workflow("_ppu-build.yaml")["jobs"]["build"]["steps"]
+    output = tmp_path / "outputs"
+    run_shell(
+        find_step(steps, id="source")["run"],
+        cwd=tmp_path,
+        output=output,
+        check=True,
+        env={
+            **_different_owner_env(tmp_path),
+            "SOURCE_REPO": "example/build-source",
+            "SOURCE_BRANCH": "main",
+            "GITHUB_REPOSITORY": "example/workflow-source",
+            "GITHUB_REF_NAME": "main",
+            "GITHUB_SHA": "a" * 40,
+        },
+    )
+    assert read_github_file(output) == {
+        "repo": "example/build-source",
+        "commit": commit,
+        "branch": "" if detached else "feature/build",
+        "tag": ",".join(tags),
+    }
+
+
 def test_build_leaf_preserves_retry_identity_and_image_output():
     config = workflow("_ppu-build.yaml")
     assert set(config[True]) == {"workflow_call"}

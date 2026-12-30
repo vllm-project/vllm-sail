@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""fp8-capable PPU (890P/SM89) gating for the kpool PPU patches.
-
-890P reports PPU capability ``(8, 9)`` and supports native fp8. The kpool INT8
-port only applies to PPUs without native fp8 (810E/SM80). On a fp8-capable PPU
-every redirect must fall back to the upstream fp8 implementation instead of
-forcing INT8.
-"""
+"""Kpool delegates to upstream on FP8-capable PPUs and other platforms."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,35 +24,15 @@ def _patch_module():
     return module
 
 
-class _ForwardCudaSpy:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    def forward_cuda(self, hidden_states, q_quant, k, weights, **kwargs):
-        self.calls.append(kwargs)
-        return "upstream-cuda"
-
-
-class _Upstream:
-    def __init__(self) -> None:
-        self.calls: list[dict] = []
-
-    def __call__(self, self_obj, hidden_states, q_quant, k, weights, **kwargs):
-        self.calls.append(kwargs)
-        return "upstream"
-
-
-_PIN_KEYS = {
-    "self",
-    "hidden_states",
-    "q_quant",
-    "k",
-    "weights",
-    "gate_score",
-    "compress_ape",
-    "index_kpool",
-    "positions",
+_DEFAULT_KWARGS = {
+    "gate_score": None,
+    "compress_ape": None,
+    "index_kpool": 1,
+    "positions": None,
 }
+_PIN_KEYS = frozenset(
+    {"self", "hidden_states", "q_quant", "k", "weights", *_DEFAULT_KWARGS}
+)
 
 
 def _fp8_ppu():
@@ -66,40 +41,32 @@ def _fp8_ppu():
 
 def test_forward_ppu_delegates_to_forward_cuda_on_fp8_ppu(monkeypatch) -> None:
     module = _patch_module()
-    spy = _ForwardCudaSpy()
+    spy = SimpleNamespace(forward_cuda=Mock())
     monkeypatch.setattr(module, "current_platform", _fp8_ppu())
-    monkeypatch.setattr(module, "_UPSTREAM_FORWARD_CUDA_KEYS", frozenset(_PIN_KEYS))
+    monkeypatch.setattr(module, "_UPSTREAM_FORWARD_CUDA_KEYS", _PIN_KEYS)
     q = torch.zeros(1)
     out = module.forward_ppu(spy, q, q, q, q, gate_score=None, topk_backend="triton")
-    assert out == "upstream-cuda"
-    assert spy.calls == [
-        {
-            "gate_score": None,
-            "compress_ape": None,
-            "index_kpool": 1,
-            "positions": None,
-        }
-    ]
+    assert out is spy.forward_cuda.return_value
+    spy.forward_cuda.assert_called_once_with(q, q, q, q, **_DEFAULT_KWARGS)
 
 
-def test_forward_native_delegates_upstream_on_fp8_ppu(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "ppu,accepts_topk", [(True, False), (False, False), (False, True)]
+)
+def test_forward_native_respects_upstream_signature(monkeypatch, ppu, accepts_topk):
     module = _patch_module()
-    upstream = _Upstream()
-    monkeypatch.setattr(module, "current_platform", _fp8_ppu())
+    upstream = Mock()
+    platform = _fp8_ppu() if ppu else SimpleNamespace(is_ppu=lambda: False)
+    # Only newer upstream versions accept topk_backend.
+    extra = {"topk_backend": "triton"} if accepts_topk else {}
+    monkeypatch.setattr(module, "current_platform", platform)
     monkeypatch.setattr(module, "_upstream_forward_native", upstream)
-    monkeypatch.setattr(module, "_UPSTREAM_FORWARD_NATIVE_KEYS", frozenset(_PIN_KEYS))
+    monkeypatch.setattr(module, "_UPSTREAM_FORWARD_NATIVE_KEYS", _PIN_KEYS.union(extra))
     q = torch.zeros(1)
-    assert (
-        module.forward_native(object(), q, q, q, q, topk_backend="triton") == "upstream"
-    )
-    assert upstream.calls == [
-        {
-            "gate_score": None,
-            "compress_ape": None,
-            "index_kpool": 1,
-            "positions": None,
-        }
-    ]
+    indexer = object()
+    out = module.forward_native(indexer, q, q, q, q, topk_backend="triton")
+    assert out is upstream.return_value
+    upstream.assert_called_once_with(indexer, q, q, q, q, **_DEFAULT_KWARGS, **extra)
 
 
 def test_fwht_redirect_delegates_original_on_fp8_ppu(monkeypatch) -> None:

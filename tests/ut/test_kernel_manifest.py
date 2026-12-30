@@ -103,6 +103,17 @@ def test_rope_ir_registers_both_inplace_and_functional_kernels(shipped, operator
     assert f'ops.impl("{operator}", TORCH_BOX(&{operator}))' in bindings
 
 
+def test_gdn_hggc_pipeline_copy_retains_block_synchronization():
+    kernel = Path(__file__).parents[2] / "csrc/upstream/gdn/fused_gdn_decode_kernel.hg"
+    source = kernel.read_text()
+    start = source.index("#if defined(__HGGCCC__)", source.index("void cp_async_16b"))
+    hggc_copy = source[start : source.index("#else", start)]
+    assert "#include <hggc_pipeline_primitives.h>" in source
+    assert "__pipeline_memcpy_async(smem_ptr, gmem_ptr, 16);" in hggc_copy
+    assert "asm volatile" not in hggc_copy
+    assert "cp_async_wait_all();\n    __syncthreads();" in source
+
+
 @pytest.mark.parametrize("operation,symbol", [("sum", "+="), ("or", "|=")])
 def test_histogram_warp_reduction_uses_hggc_shuffle_fallback(
     shipped, operation, symbol
@@ -596,6 +607,8 @@ def test_sm100_hc_exclusion_and_marlin_schemas_follow_real_bindings(
     "op",
     [
         "fused_deepseek_v4_kv_rope_insert",
+        "fused_gdn_decode_post_conv_mtp",
+        "fused_qknorm_rope_cache",
         "fused_minimax_m3_qknorm_rope_kv_insert",
         "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
         "fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert",
@@ -617,27 +630,14 @@ def test_model_kernel_dependencies_are_compiled_and_bound(shipped, op):
     assert op in shipped.ops(shipped.compiled())
     root = Path(__file__).parents[2]
     bindings = (root / "csrc/upstream/torch_bindings.cpp").read_text()
-    assert f'"{op}(' in bindings or f'"{op}( ' in bindings
+    assert f'"{op}(' in bindings
     namespace = "_C_cache_ops" if op == "concat_and_cache_mla_rope_fused" else "_C"
     cuda_block = bindings.split(
         f"STABLE_TORCH_LIBRARY_IMPL({namespace}, CUDA, ops) {{"
     )[1].split("\n}")[0]
-    assert f"TORCH_BOX(&{op})" in cuda_block
-    from vllm_sail.native.stubs import load_schemas
-
-    assert op not in {entry.name for entry in load_schemas()}
-
-
-def test_step5_qknorm_rope_cache_is_compiled_and_bound(shipped: m.Manifest) -> None:
-    # Step5 attention calls this for every non-fused-prepare forward; upstream
-    # binds it through the vllm:: namespace rather than a bare symbol.
-    op = "fused_qknorm_rope_cache"
-    assert op in shipped.ops(shipped.compiled())
-    root = Path(__file__).parents[2]
-    bindings = (root / "csrc/upstream/torch_bindings.cpp").read_text()
-    assert f'"{op}("' in bindings
-    cuda_block = bindings.split("STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {")[1]
-    assert f"TORCH_BOX(&vllm::{op})" in cuda_block.split("\n}")[0]
+    # Step5's kernel is registered with a namespace-qualified C++ symbol.
+    symbol = f"vllm::{op}" if op == "fused_qknorm_rope_cache" else op
+    assert f'ops.impl("{op}", TORCH_BOX(&{symbol}))' in " ".join(cuda_block.split())
     from vllm_sail.native.stubs import load_schemas
 
     assert op not in {entry.name for entry in load_schemas()}

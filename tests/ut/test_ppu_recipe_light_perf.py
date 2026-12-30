@@ -30,6 +30,115 @@ def modules(monkeypatch):
     return ppu_recipe, ppu_recipe_light_perf
 
 
+def _check_checkpoint(runner, path, model_id, precision, config, invalid):
+    resolved = {"model_id": model_id, "precision": precision}
+    runner.write_json(path / "config.json", config)
+    assert runner.verify_checkpoint_precision(resolved, path) == 0
+    for section, key, value in invalid:
+        original = section[key]
+        section[key] = value
+        runner.write_json(path / "config.json", config)
+        with pytest.raises(ValueError, match=model_id.split("/")[1]):
+            runner.verify_checkpoint_precision(resolved, path)
+        section[key] = original
+
+
+def test_qwen4_checkpoint(modules, tmp_path):
+    _, runner = modules
+    text = {
+        "num_hidden_layers": 40,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 2048,
+    }
+    quant = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    config = {
+        "model_type": "qwen4_moe",
+        "text_config": text,
+        "quantization_config": quant,
+    }
+    _check_checkpoint(
+        runner,
+        tmp_path,
+        "Qwen/Qwen4-35B-A3B",
+        "fp8",
+        config,
+        [
+            (config, "model_type", "other"),
+            (text, "num_hidden_layers", 1),
+            (text, "indexer_compress_ratio", 1),
+            (text, "indexer_budget", 1024),
+            (config, "quantization_config", {}),
+            (quant, "weight_block_size", [64, 128]),
+        ],
+    )
+
+
+def test_glm_checkpoint(modules, tmp_path):
+    _, runner = modules
+    text = {
+        "index_topk": 2048,
+        "index_kpool": 4,
+        "layer_types": ["linear_attention"] * 34 + ["deepseek_sparse_attention"] * 11,
+    }
+    config = {
+        "model_type": "glm5_next",
+        "text_config": text,
+        "quantization_config": {
+            "quant_method": "mxfp4",
+            "fp8_channelwise_layers": ["dense"],
+        },
+    }
+    _check_checkpoint(
+        runner,
+        tmp_path,
+        "zai-org/GLM-5.3-Flash",
+        "mxfp4",
+        config,
+        [
+            (config, "model_type", "glm_moe_dsa"),
+            (text, "layer_types", ["linear_attention"] * 45),
+            (config, "quantization_config", {"quant_method": "fp8"}),
+            (text, "index_kpool", 1),
+        ],
+    )
+
+
+def test_minimax_checkpoint(modules, tmp_path):
+    _, runner = modules
+    weights = {"type": "float", "num_bits": 8, "strategy": "channel"}
+    inputs = {"type": "float", "num_bits": 8, "strategy": "token", "dynamic": True}
+    config = {
+        "model_type": "minimax_m3_vl",
+        "text_config": {
+            "num_hidden_layers": 60,
+            "sparse_attention_config": {
+                "sparse_block_size": 128,
+                "sparse_topk_blocks": 16,
+            },
+        },
+        "quantization_config": {
+            "quant_method": "compressed-tensors",
+            "config_groups": {
+                "FP8_DYNAMIC": {"weights": weights, "input_activations": inputs}
+            },
+        },
+    }
+    _check_checkpoint(
+        runner,
+        tmp_path,
+        "MiniMaxAI/MiniMax-M3.1-Flash",
+        "fp8",
+        config,
+        [
+            (config, "model_type", "other"),
+            (weights, "type", "int"),
+            (weights, "strategy", "block"),
+            (inputs, "dynamic", False),
+            (config["text_config"], "num_hidden_layers", 1),
+        ],
+    )
+
+
 def _write_policy(root, recipe_module, kind):
     policy = recipe_module._load_yaml(POLICY)
     policy["tiers"].pop("model_sanity")

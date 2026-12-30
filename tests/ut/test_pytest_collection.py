@@ -8,12 +8,26 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
-from tests.support.runtime_coverage import has_runtime_importorskip
+import pytest
+
+from tests.support.runtime_coverage import (
+    PIN_MARKS,
+    has_runtime_importorskip,
+    orphaned_tests,
+    unrouted_tests,
+    unrouted_ut_tests,
+)
+from tests.support.source import source_root
 
 ROOT = Path(__file__).parents[2]
+TESTS = ROOT / "tests"
 # The default-branch controller also classifies release PRs that still carry these tests.
-_LEGACY_OPS_UT_FILES = {
+_LEGACY_UT_FILES = {
+    "tests/ut/test_model_checkpoint_resolution.py",
+    "tests/ut/test_model_generation_sanity.py",
+    "tests/ut/test_nightly_wheels_workflow.py",
     "tests/ut/test_ppu_ops_pipeline.py",
     "tests/ut/test_ppu_ops_runner.py",
     "tests/ut/test_ppu_ops_select.py",
@@ -50,7 +64,7 @@ def validate_skip_ppu_ut_partition(
     for rel in checked_ut_files:
         target = root / rel
         if not target.is_file():
-            if rel in _LEGACY_OPS_UT_FILES:
+            if rel in _LEGACY_UT_FILES:
                 continue
             raise AssertionError(f"SKIP_PPU_FILES entry does not exist: {rel}")
         if cpu_by_file.get(rel, 0) <= 0:
@@ -169,105 +183,192 @@ raise SystemExit(pytest.main(
     assert "UT partition:" in result.stdout
 
 
-def test_skip_ppu_ut_guard_rejects_pin_marked_or_runtime_skipped_files(
-    tmp_path: Path,
-) -> None:
-    import pytest
+# Existing gaps at #551 (92a9251c). Remove entries as they are routed to Pin UT.
+# Keep exact names even for modules skipped during collection, so a new test in
+# one of those modules cannot silently inherit its siblings' exemption.
+_KNOWN_GAPS = {
+    "test_gdn_prefill_backends.py::test_the_installed_patch_binds_forward_pla_to_the_real_upstream_module",
+    "test_kimi_k3_dsa_front_end.py::test_attention_op_receives_the_strided_column_slice",
+    "test_kimi_k3_dsa_front_end.py::test_body_never_copies_the_query",
+    "test_kimi_k3_dsa_front_end.py::test_both_gemms_run_on_the_packed_weights",
+    "test_kimi_k3_dsa_front_end.py::test_cache_dtype_selects_the_prologue",
+    "test_kimi_k3_dsa_front_end.py::test_delegates_to_upstream_off_ppu",
+    "test_kimi_k3_dsa_front_end.py::test_install_replaces_target_and_records_the_original",
+    "test_kimi_k3_dsa_front_end.py::test_platform_is_only_touched_inside_the_bodies",
+    "test_kimi_k3_dsa_front_end.py::test_reapplication_is_rejected",
+    "test_nvtx_profiling.py::test_real_torch_attention_dump_restores_values_layout_and_native_parameters",
+    "test_nvtx_profiling.py::test_real_torch_input_snapshot_roundtrip",
+    "test_step5_sm80_routes.py::test_sm80_missing_launchers_report_no_compiled_op",
+    "test_step5_sparse_cases.py::test_real_torch_special_topk_inputs_replay_without_synthetic_content",
+    "test_step5_sparse_cases.py::test_real_torch_topk_dump_load_and_replay_uses_values_and_layout",
+    "test_step5_static_experts.py::test_megamoe_full_logical_bank_loads_rank63_weights_and_scales",
+}
 
-    ok_file = tmp_path / "tests" / "ut" / "test_ok.py"
-    ok_file.parent.mkdir(parents=True)
-    ok_file.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
-    validate_skip_ppu_ut_partition(
-        root=tmp_path,
-        skip_files={"tests/ut/test_ok.py"},
-        skip_prefixes=("tests/ut/fixtures/",),
-        cpu_by_file={"tests/ut/test_ok.py": 1},
-        pin_by_file={},
+
+def test_no_orphaned_runtime_tests():
+    orphans = orphaned_tests(TESTS)
+    assert not orphans, (
+        "CI does not collect these tests. Move runtime unit tests to tests/ut/ "
+        "with @pytest.mark.requires_runtime or device E2E tests to tests/e2e/:\n"
+        + "\n".join(orphans)
     )
 
-    with pytest.raises(AssertionError, match="pin-UT items"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files={"tests/ut/test_ok.py"},
-            skip_prefixes=(),
-            cpu_by_file={"tests/ut/test_ok.py": 1},
-            pin_by_file={"tests/ut/test_ok.py": 1},
-        )
 
-    with pytest.raises(AssertionError, match="must not skip PPU"):
+def test_runtime_importorskip_is_routed_to_pin_ut():
+    gaps = unrouted_ut_tests(TESTS / "ut")
+    assert not gaps - _KNOWN_GAPS, (
+        "torch/vllm/triton importorskip skips bare CPU UT and Pin UT deselects these "
+        "tests. Add @pytest.mark.requires_runtime or a suitable Pin UT marker:\n"
+        + "\n".join(sorted(gaps - _KNOWN_GAPS))
+    )
+    assert not _KNOWN_GAPS - gaps, (
+        "Remove resolved entries from _KNOWN_GAPS:\n"
+        + "\n".join(sorted(_KNOWN_GAPS - gaps))
+    )
+
+
+def test_source_checkout_validation(tmp_path):
+    with pytest.raises(pytest.skip.Exception, match="VLLM_SOURCE_ROOT"):
+        source_root(None)
+    with pytest.raises(pytest.UsageError, match="requires VLLM_SOURCE_ROOT"):
+        source_root(None, required=True)
+    for required in (True, False):
+        with pytest.raises(pytest.UsageError, match="must contain vllm/__init__.py"):
+            source_root(str(tmp_path), required=required)
+
+    package = tmp_path / "vllm"
+    package.mkdir()
+    (package / "__init__.py").write_text("raise RuntimeError('must not import')\n")
+    assert source_root(str(tmp_path), required=True) == tmp_path.resolve()
+
+
+def test_skip_ppu_requires_cpu_only_coverage(tmp_path):
+    file = "tests/ut/test_example.py"
+    fixture = "tests/ut/fixtures/example.py"
+
+    def validate(path, *, cpu=True, pin=False):
         validate_skip_ppu_ut_partition(
             root=tmp_path,
-            skip_files=set(),
+            skip_files={path} if path == file else set(),
             skip_prefixes=("tests/ut/fixtures/",),
-            cpu_by_file={},
-            pin_by_file={"tests/ut/fixtures/test_pin.py": 1},
+            cpu_by_file={path: 1} if cpu else {},
+            pin_by_file={path: 1} if pin else {},
         )
 
     with pytest.raises(AssertionError, match="does not exist"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files={"tests/ut/test_missing.py"},
-            skip_prefixes=(),
-            cpu_by_file={},
-            pin_by_file={},
-        )
-
+        validate(file)
+    (tmp_path / file).parent.mkdir(parents=True)
+    (tmp_path / file).write_text("def test_ok(): pass\n")
+    validate(file)
+    with pytest.raises(AssertionError, match="must not skip PPU"):
+        validate(file, pin=True)
     with pytest.raises(AssertionError, match="no CPU UT items"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files={"tests/ut/test_ok.py"},
-            skip_prefixes=(),
-            cpu_by_file={},
-            pin_by_file={},
-        )
+        validate(file, cpu=False)
+    for arg in ('"torch"', 'modname="torch"'):
+        (tmp_path / file).write_text(f"def test_rt(): pytest.importorskip({arg})\n")
+        with pytest.raises(AssertionError, match="runtime importorskip"):
+            validate(file)
 
-    skip_file = tmp_path / "tests" / "ut" / "test_runtime_skip.py"
-    skip_file.write_text(
-        'import pytest\n\ndef test_rt():\n    pytest.importorskip("torch")\n',
-        encoding="utf-8",
-    )
+    (tmp_path / fixture).parent.mkdir()
+    (tmp_path / fixture).write_text('torch = pytest.importorskip("torch")\n')
+    with pytest.raises(AssertionError, match="must not skip PPU"):
+        validate(fixture, pin=True)
+    with pytest.raises(AssertionError, match="no CPU UT items"):
+        validate(fixture, cpu=False)
     with pytest.raises(AssertionError, match="runtime importorskip"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files={"tests/ut/test_runtime_skip.py"},
-            skip_prefixes=(),
-            cpu_by_file={"tests/ut/test_runtime_skip.py": 1},
-            pin_by_file={},
-        )
+        validate(fixture)
 
-    skip_kw_file = tmp_path / "tests" / "ut" / "test_runtime_kw_skip.py"
-    skip_kw_file.write_text(
-        'import pytest\n\ndef test_rt():\n    pytest.importorskip(modname="torch")\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(AssertionError, match="runtime importorskip"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files={"tests/ut/test_runtime_kw_skip.py"},
-            skip_prefixes=(),
-            cpu_by_file={"tests/ut/test_runtime_kw_skip.py": 1},
-            pin_by_file={},
-        )
 
-    prefix_test = tmp_path / "tests" / "ut" / "fixtures" / "test_gdn_mtp_reference.py"
-    prefix_test.parent.mkdir(parents=True, exist_ok=True)
-    prefix_test.write_text(
-        'import pytest\ntorch = pytest.importorskip("torch")\n',
-        encoding="utf-8",
+def test_runtime_discovery_checks_nested_tests_and_ignores_helpers(tmp_path):
+    tests = tmp_path / "tests"
+    for name in ("ut/nested/kernel_test.py", "ut/helper.py", "extra/test_new.py"):
+        path = tests / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('def test_kernel(): pytest.importorskip("triton.language")\n')
+    assert orphaned_tests(tests) == ["tests/extra/test_new.py"]
+    assert unrouted_ut_tests(tests / "ut") == {"nested/kernel_test.py::test_kernel"}
+
+
+# A bare marker name as a parameter ID also matches pytest's -m expression.
+@pytest.mark.parametrize("marker", sorted(PIN_MARKS), ids="marker-{}".format)
+def test_pin_marker_covers_inherited_and_parametrized_runtime_tests(marker):
+    mark = f"pytest.mark.{marker}"
+    source = f"""
+        def _load():
+            return pytest.importorskip(modname="vllm.platforms")
+
+        @pytest.fixture(name="runtime")
+        def _runtime():
+            return _load()
+
+        @{mark}
+        class TestRouted:
+            def test_inherited(self, runtime): pass
+
+        @pytest.mark.usefixtures("runtime")
+        class TestMixed:
+            @{mark}()
+            def test_marked(self): pass
+            def test_unmarked(self): pass
+
+        @pytest.mark.parametrize("x", [pytest.param(1, marks=[{mark}])])
+        def test_all(x, runtime): pass
+
+        @pytest.mark.parametrize("x", [pytest.param(1, marks={mark}), 2])
+        def test_partial(x, runtime): pass
+
+        def test_cpu():
+            pytest.importorskip("vllm_sail")
+            pytest.importorskip("torchvision")
+    """
+    assert unrouted_tests(dedent(source)) == {
+        "TestMixed::test_unmarked",
+        "test_partial",
+    }
+    assert not unrouted_tests(
+        f"pytestmark = [pytest.mark.other, {mark}]\n"
+        "torch = pytest.importorskip('torch')\ndef test_math(): pass"
     )
-    with pytest.raises(AssertionError, match="no CPU UT items|runtime importorskip"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files=set(),
-            skip_prefixes=("tests/ut/fixtures/",),
-            cpu_by_file={},
-            pin_by_file={},
-        )
-    with pytest.raises(AssertionError, match="runtime importorskip"):
-        validate_skip_ppu_ut_partition(
-            root=tmp_path,
-            skip_files=set(),
-            skip_prefixes=("tests/ut/fixtures/",),
-            cpu_by_file={"tests/ut/fixtures/test_gdn_mtp_reference.py": 1},
-            pin_by_file={},
-        )
+
+
+def test_module_and_class_helpers_have_independent_names():
+    source = """
+        def _runtime():
+            return pytest.importorskip("vllm")
+        def _cpu(): pass
+        def test_same_name():
+            _runtime()
+        class TestHelpers:
+            def _runtime(self): pass
+            @classmethod
+            def _cpu(cls):
+                return pytest.importorskip("torch")
+            def test_same_name(self):
+                self._runtime()
+                _cpu()
+            def test_global(self):
+                _runtime()
+            def test_self(self):
+                self._cpu()
+            @classmethod
+            def test_cls(cls):
+                cls._cpu()
+    """
+    assert unrouted_tests(dedent(source)) == {
+        "test_same_name",
+        "TestHelpers::test_global",
+        "TestHelpers::test_self",
+        "TestHelpers::test_cls",
+    }
+
+
+def test_runtime_autouse_fixture_covers_unmarked_tests():
+    source = """
+        @pytest.fixture(autouse=True)
+        def installed():
+            pytest.importorskip("vllm")
+        @pytest.mark.requires_runtime
+        def test_marked(): pass
+        def test_missing(): pass
+    """
+    assert unrouted_tests(dedent(source)) == {"test_missing"}

@@ -3,8 +3,11 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -741,6 +744,67 @@ def test_duplicate_json_keys_do_not_overwrite_the_inventory(tmp_path):
     path.write_text('{"important":true,"cpu":[],"cpu":["tests/test_a.py"],"ppu":[]}')
     with pytest.raises(ValueError, match="Duplicate JSON key"):
         reuse.load_modules(tmp_path, None)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_cancel_reaps_parallel_groups_and_stops_scheduling(mini, tmp_path, signum):
+    files = [f"tests/test_{i}.py" for i in range(4)]
+    generate(tmp_path, "demo", files)
+    for i, path in enumerate(files):
+        (tmp_path / path).write_text(f"""
+import os, signal, time
+from pathlib import Path
+
+def test_worker():
+    # Keep running after TERM to exercise the escalation to SIGKILL.
+    signal.signal(signal.SIGTERM, lambda *_: Path({str(tmp_path / f"term-{i}")!r}).touch())
+    Path({str(tmp_path / f"pid-{i}")!r}).write_text(str(os.getpid()))
+    time.sleep(15)
+""")
+    args = [sys.executable, "-I", reuse.__file__, "run", "--module", "demo"]
+    proc = subprocess.Popen(
+        [*args, *mini, "--results", "results"],
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        start_new_session=True,
+    )
+
+    def wait_for(*markers):
+        deadline = time.monotonic() + 15
+        while not all((tmp_path / name).exists() for name in markers):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+
+    try:
+        wait_for("pid-0", "pid-1")
+        os.killpg(proc.pid, signum)
+        # A second cancellation must not interrupt the TERM-to-KILL grace period.
+        wait_for("term-0", "term-1")
+        proc.send_signal(signum)
+        assert proc.wait(timeout=5) == 128 + signum
+        assert not (tmp_path / "pid-2").exists()
+        assert not (tmp_path / "pid-3").exists()
+        for path in tmp_path.glob("pid-*"):
+            with pytest.raises(ProcessLookupError):
+                os.killpg(int(path.read_text()), 0)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for path in tmp_path.glob("pid-*"):
+            if pid := path.read_text():
+                with suppress(ProcessLookupError):
+                    os.killpg(int(pid), signal.SIGKILL)
+        raise
+
+
+def test_late_cancellation_fails_and_restores_handlers():
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    with pytest.raises(SystemExit) as exc, reuse.runner.cancel_on_signal():
+        # No worker left to notice cancellation during shutdown.
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert all(signal.getsignal(sig) == handler for sig, handler in previous.items())
 
 
 def test_timeout_stops_descendants_in_the_same_process_group(tmp_path):

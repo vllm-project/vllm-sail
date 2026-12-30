@@ -8,6 +8,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -15,6 +16,174 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 SLUG = "deepseek-v4.1-flash"
 POLICY = Path(f"tests/ppu/policy/models/{SLUG}.yaml")
+SCENARIOS = ("prefill_only", "decode_only", "mixed", "cached", "chunked", "verify")
+
+
+def _check_workloads(slug, mode, drafts, cases):
+    """Baselines record case names but not the shapes behind them."""
+    dep = mode == "DEP"
+    dp = 8 if dep else 1
+    glm = slug == "glm-5.3-flash"
+    minimax = slug == "minimax-m3.1-flash"
+    if dep:
+        budgets = (1024, 2048) if minimax else (1024,)
+        assert cases["prefill_only"] == {
+            f"prefill_bs{dp * n}_q{budget // n}": (f"{n}*" if n > 1 else "")
+            + str(budget // n)
+            for budget in budgets
+            for n in (1, 2, 4)
+        }
+    elif slug != SLUG:  # The V4.1 CLI test covers its original TP prefill sweep.
+        lengths = [2048, 4096, 16384, 32768, 65536]
+        if not glm:
+            lengths.append(102400)
+        assert cases["prefill_only"] == {f"prefill_bs1_q{q}": str(q) for q in lengths}
+
+    suffix = 512 if dep else 1024
+    prompt = 512 if dep else 2048
+    cached = cases["cached"]
+    for ctx in (32, 128):
+        history = ctx * 1024
+        prefix = f"bs{dp}_ctx{ctx}k"
+        assert cached[f"cached_{prefix}_q256"] == f"256@{history + 256}"
+        if minimax:
+            assert cached[f"cached_{prefix}_q32"] == f"32@{history + 32}"
+        if slug == SLUG:
+            assert cached[f"cached_{prefix}"] == f"{suffix}@{history + suffix}"
+        else:
+            prefix += f"_q{suffix}"
+        assert cases["chunked"][f"chunked_{prefix}"] == f"{suffix}@{history + suffix}c"
+
+        batches = (1, 4, 16) if dep else (1, 8, 32)
+        for n in batches:
+            label = f"bs{dp * n}_ctx{ctx}k"
+            batch = f"{n}*" if n > 1 else ""
+            decode = f"{batch}1@{history + 1}"
+            verify = f"{batch}{drafts + 1}@{history + drafts + 1}:{drafts}"
+            # The largest batch exceeds KV capacity for selected 128K workloads.
+            large = ctx == 128 and n == batches[-1]
+            skip = large and (minimax or (glm and not dep))
+            if skip:
+                assert f"decode_{label}" not in cases["decode_only"]
+                assert f"mixed_{label}" not in cases["mixed"]
+            else:
+                assert cases["decode_only"][f"decode_{label}"] == decode
+                assert cases["mixed"][f"mixed_{label}"] == f"{prompt},{decode}"
+            if skip or (large and slug == "qwen4-35b-a3b"):
+                assert f"verify_{label}" not in cases["verify"]
+            else:
+                assert cases["verify"][f"verify_{label}"] == verify
+
+    if glm:
+        assert cases["decode_only"][f"decode_bs{dp}_ctx32k_plus3"] == "1@32772"
+        assert cases["verify"][f"verify_bs{dp}_ctx32k_plus2"] == "3@32773:2"
+    if minimax:
+        assert cached[f"cached_bs{dp}_ctx32k_q33"] == "33@32801"
+        assert cases["verify"][f"verify_bs{dp}_ctx32k_plus124"] == "8@32900:7"
+
+
+def _check_model_options(slug, mode, resolved, opts):
+    if slug == "qwen4-35b-a3b":
+        assert resolved["hf_model_id"] == "Qwen/Qwen4-35B-A3B-FP8"
+        assert "--language-model-only" in opts and "--enable-chunked-prefill" in opts
+        assert not opts.keys() & {"--kv-cache-dtype", "--block-size"}
+    elif slug == "glm-5.3-flash":
+        assert (opts["--block-size"], opts["--kv-cache-dtype"]) == ("256", "bfloat16")
+    elif slug == "minimax-m3.1-flash":
+        assert (opts["--block-size"], opts["--kv-cache-dtype"]) == ("128", "fp8")
+    if mode == "TEP":
+        assert opts["--moe-backend"] == "deep_gemm_mega_moe"
+        assert "--no-enable-eplb" in opts
+    elif mode == "DEP":
+        assert "--moe-backend" not in opts
+
+
+@pytest.mark.parametrize(
+    "slug,precision,method,drafts,topologies",
+    [
+        (SLUG, "mxfp4", "dspark", 5, {"TP": 8, "DEP": 8}),
+        ("glm-5.3-flash", "mxfp4", "mtp", 2, {"TP": 2, "DEP": 8}),
+        ("minimax-m3.1-flash", "fp8", "dspark", 7, {"TEP": 8, "DEP": 8}),
+        ("qwen4-35b-a3b", "fp8", "mtp", 3, {"TP": 1}),
+    ],
+)
+def test_checked_in_light_perf_jobs(
+    monkeypatch, slug, precision, method, drafts, topologies
+):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts/ci"))
+    import ppu_e2e_select as select
+    import ppu_recipe as recipe
+    import ppu_recipe_light_perf as runner
+
+    baselines = ROOT / "tests/e2e/perf/baselines/890p"
+    entries = {
+        entry["preset"]: (entry, resolved)
+        for entry, resolved in select._recipe_entries(slug, "light_perf")
+    }
+    matrix = select.build_recipe_matrix(slug, "light_perf")
+    assert matrix == select.build_recipe_matrix(
+        slug, "light_perf", capture_baseline=True
+    )
+    for job, mode in zip(matrix["include"], topologies, strict=True):
+        devices = topologies[mode]
+        assert job["key"] == f"{slug}-{mode.lower()}"
+        assert job["ppu_count"] == devices
+        names = [f"{mode}_{scenario}" for scenario in SCENARIOS]
+        assert job["presets"].split(",") == names
+        plans = {}
+        cases = {}
+        for name, scenario in zip(names, SCENARIOS, strict=True):
+            entry, resolved = entries[name]
+            assert resolved["variant"] == "default"
+            assert resolved["hardware"] == "zhenwu_m890"
+            assert resolved["precision"] == precision
+            assert resolved["ppu_count"] == devices
+            argv = resolved["argv"]
+            opts = {k: v for k, v, _ in recipe._parse_flag_entries(argv[3:])}
+            assert opts["--load-format"] == "dummy" and opts["--routing"] == "zipf"
+            assert opts["--seed"] == "0"
+            assert (opts["--iters"], opts["--samples"]) == ("20", "5")
+            assert not opts.keys() & {
+                "--tool-call-parser",
+                "--reasoning-parser",
+                "--hf-overrides",
+            }
+            _check_model_options(slug, mode, resolved, opts)
+            if scenario == "verify":
+                spec = json.loads(opts["--speculative-config"])
+                assert spec["method"] == method
+                assert spec["num_speculative_tokens"] == drafts
+
+            cases[scenario] = {
+                key: case.split("=", 1)[1]
+                for key, case in recipe.light_perf_cases(resolved).items()
+            }
+            path = baselines / f"{entry['key']}-light-perf.json"
+            baseline = json.loads(path.read_text())
+            assert baseline["schema_version"] == 1
+            metrics = baseline["metrics"]
+            assert metrics.keys() == cases[scenario].keys(), name
+            assert all(runner.positive(m["median_us"]) for m in metrics.values())
+            plans[name] = SimpleNamespace(
+                resolved=resolved, argv=argv, server_env=resolved["server_env"]
+            )
+
+        _check_workloads(slug, mode, drafts, cases)
+        preset_cases = json.loads(job["preset_cases"])
+        assert preset_cases == {
+            f"{mode}_{key}": list(group) for key, group in cases.items()
+        }
+        launches = runner._group_commands(plans)
+        assert [group["presets"] for group in launches] == (
+            [names[:-1], names[-1:]]
+            if mode == "DEP"
+            else [names[:1], names[1:-1], names[-1:]]
+        )
+        for launch in launches:
+            assert f"--nproc-per-node={devices}" in launch["argv"]
+            assert launch["argv"].count("--case") == sum(
+                len(preset_cases[name]) for name in launch["presets"]
+            )
 
 
 @pytest.fixture
