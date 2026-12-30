@@ -59,3 +59,13 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
         # the class would leak one checkpoint's mapping into later instances.
         if use_int8:
             self.hf_to_vllm_mapper = int8_weights_mapper(self.hf_to_vllm_mapper)
+
+        if not use_int8 and current_platform.is_ppu():
+            from vllm_sail import envs
+
+            if getattr(
+                envs, "VLLM_SAIL_DSV41_MASK_I32", False
+            ) and current_platform.is_device_capability(89):
+                from .masked_route import bind_mask_route
+
+                bind_mask_route(self.language_model.model, vllm_config)
