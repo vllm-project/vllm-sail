@@ -1273,13 +1273,19 @@ def test_fast_sanity_resolves_worker_mounts_before_staging_candidate_code():
         assert mounts["env"][key] == worker["env"][key]
 
 
-def test_fast_sanity_privilege_follows_m890_worker_mounts():
+def test_fast_sanity_privilege_and_rack_policy_follow_m890_worker_mounts():
     steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
-    assert "container_options" not in find_step(steps, id="mount-probe")["with"]
-    options = yaml.safe_load(find_step(steps, id="recipe")["with"]["container_options"])
+    probe = find_step(steps, id="mount-probe")["with"]
+    assert "container_options" not in probe
+    assert "rack_policy" not in probe
+    worker = find_step(steps, id="recipe")["with"]
+    options = yaml.safe_load(worker["container_options"])
     for mounted in ("", "false", "true"):
         ctx = {"steps.mounts.outputs.m890_multinode": mounted}
         assert expression(options["privileged"], ctx) is (mounted == "true")
+        assert expression(worker["rack_policy"], ctx) == (
+            "same" if mounted == "true" else ""
+        )
 
 
 def test_mount_probe_public_reason_allowlist(tmp_path):

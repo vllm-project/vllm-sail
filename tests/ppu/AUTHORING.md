@@ -228,9 +228,10 @@ CI runners. Promotion follows three tiers:
    to be scheduled, compared with 60 minutes for a single node. Both have
    45 minutes for execution after scheduling.
 
-   M890 multi-node Fast Sanity workers mount the IMEX and InfiniBand device
-   directories read-only and set `PCCL_MNNVL_ENABLE=1`. These workers run
-   candidate code with `privileged: true` to open the devices.
+   M890 multi-node Fast Sanity jobs use `rack_policy: same` to place all
+   workers on one ICN rack. The workers mount the IMEX and InfiniBand device
+   directories read-only and set `PCCL_MNNVL_ENABLE=1`. They run candidate
+   code with `privileged: true` to open the devices.
    Single-node workers, 810E jobs and the mount probe do not use these settings.
 
    Each matrix row requests one distributed job. The selector reports total
