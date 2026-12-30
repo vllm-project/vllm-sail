@@ -581,23 +581,29 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         return output
 
     def _run_experts(self, api, buffer, x, topk_ids, topk_weights, output, l1, l2):
-        api.mega_moe_pre_dispatch(
-            x,
-            topk_ids.to(torch.int32).contiguous(),
-            topk_weights.to(torch.float32).contiguous(),
-            buf_x=buffer.x,
-            buf_x_sf=buffer.x_sf,
-            buf_topk_idx=buffer.topk_idx,
-            buf_topk_weights=buffer.topk_weights,
-            num_tokens=x.shape[0],
-            mma_type=self.mma_type,
-            **(
-                {"group_size": 0}
-                if self.weight_format
-                in (MEGA_MOE_FP8_CHANNELWISE, MEGA_MOE_INT8_CHANNELWISE)
-                else {}
-            ),
-        )
+        staged = False
+        if self.mma_type == "fp4xfp4" and hasattr(x, "_sail_mxfp4"):
+            from vllm_sail.models.deepseek_v41.mhc_outputs import stage_if_ready
+
+            staged = stage_if_ready(self, x, topk_ids, topk_weights, buffer)
+        if not staged:
+            api.mega_moe_pre_dispatch(
+                x,
+                topk_ids.to(torch.int32).contiguous(),
+                topk_weights.to(torch.float32).contiguous(),
+                buf_x=buffer.x,
+                buf_x_sf=buffer.x_sf,
+                buf_topk_idx=buffer.topk_idx,
+                buf_topk_weights=buffer.topk_weights,
+                num_tokens=x.shape[0],
+                mma_type=self.mma_type,
+                **(
+                    {"group_size": 0}
+                    if self.weight_format
+                    in (MEGA_MOE_FP8_CHANNELWISE, MEGA_MOE_INT8_CHANNELWISE)
+                    else {}
+                ),
+            )
         # Every EP rank participates, including ranks with zero local tokens.
         kernel = getattr(api, self.mma_format.kernel)
         kernel(output, l1, l2, buffer, **self._kernel_kwargs)

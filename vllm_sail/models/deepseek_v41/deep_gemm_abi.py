@@ -141,5 +141,15 @@ def mhc_token_scales():
     return _mhc_policy() == "exact"
 
 
+def mhc_fp4_output():
+    # MXFP4 block scales do not use the per-token FP8 rounding policy.
+    kernel, _ = _mhc_headers()
+    return (
+        _mhc_outputs("y_fp4", "y_fp4_sf")
+        and re.search(r"y_fp4\b", kernel) is not None
+        and re.search(r"y_fp4_sf\b", kernel) is not None
+    )
+
+
 def legacy_mhc_scales():
     return envs.VLLM_SAIL_DSV41_MHC_FP8 and _mhc_policy() == "legacy"
