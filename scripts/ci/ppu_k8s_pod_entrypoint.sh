@@ -619,6 +619,7 @@ if [[ -n "${candidate_vllm_commit}" ]]; then
     export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${candidate_vllm_commit}"
 fi
 
+dg_cache_helper=""
 prepare_recipe_environment() {
     dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
     dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
@@ -641,11 +642,16 @@ PY
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
         # A timed-out seed leaves only complete kernels in the writable tree.
-        local cache script_dir
-        script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+        local cache seed_rc=0
+        dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        timeout 10s python3 -IS "$script_dir/ppu_k8s_dgcache.py" "$dg_cache_root" "$cache" || true
+        timeout -k 2s 10s python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        case "$seed_rc" in
+            0) ;;
+            124|137) echo "[dgcache] seed deadline exceeded limit_s=10 exit=$seed_rc" >&2 ;;
+            *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
+        esac
         rm -rf -- "$cache/pending_dir"
         dg_cache_root="$cache/warm"
     fi
@@ -713,6 +719,9 @@ case "${mode}" in
             fi
             # Keep the artifact packer outside the workload's signal group.
             recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
+        fi
+        if [[ -n "$dg_cache_helper" ]]; then
+            recipe_command=(python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
         fi
         "${recipe_command[@]}"
         ;;
