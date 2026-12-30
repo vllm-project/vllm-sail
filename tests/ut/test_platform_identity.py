@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import logging
 import os
 import sys
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.modules import load_patch
 from tests.support.source import ROOT, definition, function
 from vllm_sail.native import hgml
 
@@ -338,6 +340,58 @@ def test_unmasked_hgml_count_is_not_cached_across_initialization(
     assert platform.device_count() == 3
     _enable_torch(monkeypatch, count=2)
     assert platform.device_count() == 2
+
+
+@pytest.mark.parametrize("has_hook", [False, True], ids=["legacy", "platform"])
+def test_cumem_dispatch_and_partial_sleep_failure(platform_classes, modules, has_hook):
+    ppu, base = platform_classes
+    if has_hook:
+        base.get_mem_allocator_instance = classmethod(lambda cls: None)
+
+    class CuMemAllocator:
+        @staticmethod
+        def get_instance():
+            pytest.fail("PPU must use HGGC")
+
+    class Executor:
+        def sleep(self, level=1):
+            if level == 2:
+                raise RuntimeError("worker failed")
+            return level
+
+    platform = ppu()
+    allocator = object()
+    tags = frozenset(("weights", "kv_cache"))
+    modules("vllm.platforms", Platform=base, current_platform=platform)
+    modules("vllm_sail.native.cumem", get_instance=lambda: allocator)
+    modules("vllm.device_allocator.cumem", CuMemAllocator=CuMemAllocator)
+    modules("vllm.v1.executor.abstract", Executor=Executor, SLEEP_TAGS=tags)
+    original = CuMemAllocator.get_instance
+    load_patch("vllm_sail/patch/enhancement/cumem.py").install()
+
+    assert isinstance(vars(ppu)["get_mem_allocator_instance"], classmethod)
+    assert not inspect.signature(ppu.get_mem_allocator_instance).parameters
+    assert platform.get_mem_allocator_instance() is allocator
+    if has_hook:
+        assert CuMemAllocator.get_instance is original
+    else:
+        assert isinstance(vars(CuMemAllocator)["get_instance"], staticmethod)
+        assert not inspect.signature(CuMemAllocator.get_instance).parameters
+        assert CuMemAllocator.get_instance() is allocator
+
+    executor = Executor()
+    executor.sleeping_tags = set()
+    assert executor.sleep() == 1
+    with pytest.raises(RuntimeError, match="worker failed"):
+        executor.sleep(level=2)
+    assert executor.sleeping_tags == tags
+
+
+def test_cumem_skips_non_ppu_platforms(platform_classes, modules, patch_utils_module):
+    _, base = platform_classes
+    modules("vllm.platforms", Platform=base, current_platform=base())
+    load_patch("vllm_sail/patch/enhancement/cumem.py").install()
+    assert not patch_utils_module.PATCH_REGISTRY
 
 
 @pytest.mark.parametrize(

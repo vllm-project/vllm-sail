@@ -1,30 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select native HGGC bindings at the vLLM 0.33 allocator entry points."""
+"""Support older allocator dispatch and recover from partial PPU sleep."""
 
 from vllm_sail.patch.utils import patch
-
-_MODULE = "vllm.device_allocator.cumem"
-_PATCH = {
-    "reason": "vLLM's empty wheel needs native HGGC pluggable allocation on PPU.",
-    "remove_when": "vLLM provides a platform hook for tagged memory allocators.",
-}
+from vllm_sail.platform_utils import is_ppu
 
 
 def install():
-    from vllm.platforms import current_platform
+    from vllm.platforms import Platform, current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
 
     from vllm.v1.executor.abstract import SLEEP_TAGS, Executor
 
-    from vllm_sail.native import cumem as hggc
+    # PPUPlatform defines the hook even when vLLM still calls cuMem directly.
+    if not hasattr(Platform, "get_mem_allocator_instance"):
+
+        @patch(
+            "vllm.device_allocator.cumem",
+            "CuMemAllocator.get_instance",
+            reason="Older vLLM dispatches all CUDA-like platforms to cuMem.",
+            remove_when="The pinned vLLM includes vllm-project/vllm#78082.",
+        )
+        def get_instance():
+            return current_platform.get_mem_allocator_instance()
 
     original_sleep = Executor.sleep
-
-    @patch(_MODULE, "CuMemAllocator.get_instance", **_PATCH)
-    def get_instance():
-        return hggc.get_instance()
 
     @patch(
         "vllm.v1.executor.abstract",
