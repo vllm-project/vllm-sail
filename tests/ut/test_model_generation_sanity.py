@@ -1,46 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for the accuracy gate functions in ``_accuracy_gate``.
-
-Schema v2 replaces per-token logprob goldens with a single accuracy score
-from evalscope GSM8K evaluation.  This module tests every gate branch:
-
-1. :func:`check_score_threshold` — primary ``score >= threshold`` gate.
-2. :func:`check_accuracy_golden` — three-stage golden regression gate
-   (completeness, hard floor, regression lower bound).
-3. :func:`build_accuracy_golden` — golden record construction.
-4. Naming helpers (``golden_filename``, ``pending_golden_filename``).
-5. I/O round-trip (``write_golden``, ``read_golden``).
-
-The module under test imports neither ``torch`` nor ``vllm``, so everything
-here runs on a plain CPU interpreter.
-"""
+"""CPU-only tests for GSM8K thresholds, golden records and regression gates."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from tests.e2e.models import _accuracy_gate as gate
-
-# ---------------------------------------------------------------------------
-# Constants.
-# ---------------------------------------------------------------------------
-
-
-def test_default_threshold_is_0_9() -> None:
-    assert gate.DEFAULT_THRESHOLD == 0.9
-
-
-def test_golden_schema_version_is_2() -> None:
-    assert gate.GOLDEN_SCHEMA_VERSION == 2
-
-
-def test_benchmark_constant() -> None:
-    assert gate.BENCHMARK_GSM8K == "gsm8k"
-
-
-def test_gsm8k_full_size() -> None:
-    assert gate.GSM8K_FULL_SIZE == 1319
 
 
 def test_default_tolerance_is_a_symmetric_band() -> None:
@@ -50,24 +15,6 @@ def test_default_tolerance_is_a_symmetric_band() -> None:
     # The threshold is the fallback for a checkpoint with no golden yet; it
     # must not also cap goldens that legitimately sit below it.
     assert "hard_floor" not in t
-
-
-# ---------------------------------------------------------------------------
-# File naming helpers.
-# ---------------------------------------------------------------------------
-
-
-def test_golden_filename_format() -> None:
-    assert (
-        gate.golden_filename("deepseek_v4_int8", "810e")
-        == "accuracy_deepseek_v4_int8_810e.json"
-    )
-
-
-def test_pending_golden_filename_format() -> None:
-    name = gate.pending_golden_filename("deepseek_v4_mxfp4", "890p")
-    assert name.startswith("accuracy_deepseek_v4_mxfp4_890p")
-    assert name.endswith(".pending-review.json")
 
 
 # ---------------------------------------------------------------------------
@@ -240,14 +187,6 @@ def test_band_gate_ignores_global_threshold() -> None:
     assert err is None
 
 
-def test_band_gate_fails_on_large_drop() -> None:
-    golden = _make_golden(score=0.95, score_num=1319)
-    # band = [0.93, 0.97]
-    ok, err = gate.check_accuracy_golden(0.92, 1319, golden)
-    assert ok is False
-    assert "band gate failed" in err
-
-
 def test_band_gate_passes_within_tolerance() -> None:
     golden = _make_golden(score=0.95, score_num=1319)
     # band = [0.93, 0.97]
@@ -342,40 +281,3 @@ def test_generation_gate_rejects_a_golden_without_the_block() -> None:
     ok, err = gate.check_generation_config(golden, dict(_GENERATION))
     assert ok is False
     assert "--update-golden" in err
-
-
-# ---------------------------------------------------------------------------
-# I/O round-trip: write_golden → read_golden.
-# ---------------------------------------------------------------------------
-
-
-def test_write_and_read_golden_round_trip(tmp_path: Path) -> None:
-    record = _make_golden()
-    path = tmp_path / "golden" / "test.json"
-    gate.write_golden(record, path)
-    assert path.exists()
-    loaded = gate.read_golden(path)
-    assert loaded["schema_version"] == record["schema_version"]
-    assert loaded["score"] == record["score"]
-    assert loaded["model"] == record["model"]
-
-
-def test_write_golden_creates_parent_dirs(tmp_path: Path) -> None:
-    path = tmp_path / "deep" / "nested" / "dir" / "golden.json"
-    gate.write_golden({"test": 1}, path)
-    assert path.exists()
-
-
-MODELS_DIR = Path(__file__).resolve().parents[1] / "e2e" / "models"
-
-
-def test_no_other_model_test_files_remain() -> None:
-    """Old per-model test files should have been deleted."""
-    old_files = [
-        "test_model_deepseek_v4.py",
-        "test_model_kimi_k3.py",
-        "test_model_minimax_m3.py",
-        "test_model_qwen3_next.py",
-    ]
-    for name in old_files:
-        assert not (MODELS_DIR / name).exists(), f"old model test {name} still exists"

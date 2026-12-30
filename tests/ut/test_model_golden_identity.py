@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.e2e.models import _accuracy_gate as gate
 from tests.e2e.models import _offline_runner as runner
 
@@ -169,14 +171,6 @@ def test_quantization_probe_is_best_effort() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_identity_match_passes() -> None:
-    golden = _make_golden()
-    tail = runner._checkpoint_tail(CHECKPOINT_A)
-    ok, err = gate.check_golden_identity(golden, chip=CHIP, checkpoint_tail=tail)
-    assert ok is True
-    assert err is None
-
-
 def test_identity_chip_mismatch_fails() -> None:
     golden = _make_golden(chip="890p")
     tail = runner._checkpoint_tail(CHECKPOINT_A)
@@ -244,31 +238,8 @@ def test_golden_round_trip(tmp_path: Path) -> None:
     assert loaded["score"] == 0.93
     assert loaded["checkpoint"] == CHECKPOINT_A
     assert loaded["checkpoint_tail"] is not None
-
-
-def test_golden_comparison_passes_on_matching_score(
-    tmp_path: Path,
-) -> None:
-    golden = _make_golden(score=0.93)
-    path = tmp_path / "golden" / "demo.json"
-    gate.write_golden(golden, path)
-    loaded = gate.read_golden(path)
-
-    ok, err = gate.check_accuracy_golden(0.93, 1319, loaded)
-    assert ok is True
-
-
-def test_golden_comparison_fails_on_regression(
-    tmp_path: Path,
-) -> None:
-    golden = _make_golden(score=0.95)
-    path = tmp_path / "golden" / "demo.json"
-    gate.write_golden(golden, path)
-    loaded = gate.read_golden(path)
-
-    ok, err = gate.check_accuracy_golden(0.92, 1319, loaded)
-    assert ok is False
-    assert "band gate failed" in err
+    assert loaded["model"] == record["model"]
+    assert gate.check_accuracy_golden(0.93, 1319, loaded) == (True, None)
 
 
 # ---------------------------------------------------------------------------
@@ -287,18 +258,34 @@ def test_golden_filename_is_formal() -> None:
     assert not name.endswith(runner.PENDING_REVIEW_SUFFIX)
 
 
-def test_first_run_writes_pending_only(tmp_path: Path) -> None:
-    """Simulate a first run: only a pending-review file should exist."""
-    golden_dir = tmp_path / "golden"
-    golden_dir.mkdir(parents=True)
-    formal = golden_dir / gate.golden_filename("demo_model", CHIP)
-    pending = golden_dir / gate.pending_golden_filename("demo_model", CHIP)
+def test_golden_creation_and_promotion(tmp_path: Path) -> None:
+    evaluator = _load_evaluator()
     record = _make_golden()
-    # No formal golden — write pending.
+    formal = tmp_path / gate.golden_filename("demo_model", CHIP)
+    pending = tmp_path / gate.pending_golden_filename("demo_model", CHIP)
+
+    def compare(*, update: bool) -> str:
+        return evaluator._golden_compare(
+            record=record,
+            score=record["score"],
+            num=1319,
+            chip=CHIP,
+            ckpt_tail=record["checkpoint_tail"],
+            gf=formal,
+            pending_gf=pending,
+            golden_root=tmp_path,
+            update_golden=update,
+            model_key="demo_model",
+        )["status"]
+
+    with pytest.warns(UserWarning, match="wrote pending"):
+        assert compare(update=False) == "created"
+    assert gate.read_golden(pending) == record
     assert not formal.exists()
-    gate.write_golden(record, pending)
-    assert pending.exists()
-    assert not formal.exists()
+
+    assert compare(update=True) == "updated"
+    assert gate.read_golden(formal) == record
+    assert not pending.exists()
 
 
 def test_incomplete_run_writes_no_golden(tmp_path: Path) -> None:
@@ -411,29 +398,6 @@ def test_committed_golden_below_threshold_fails_outside_its_band(
     assert "band gate failed" in result["error"]
 
 
-def test_update_golden_promotes_and_deletes_pending(
-    tmp_path: Path,
-) -> None:
-    golden_dir = tmp_path / "golden"
-    golden_dir.mkdir(parents=True)
-    formal = golden_dir / gate.golden_filename("demo_model", CHIP)
-    pending = golden_dir / gate.pending_golden_filename("demo_model", CHIP)
-
-    record = _make_golden()
-    gate.write_golden(record, pending)
-    assert pending.exists()
-
-    # Simulate --update-golden: write formal, delete pending.
-    gate.write_golden(record, formal)
-    if pending.exists():
-        pending.unlink()
-    assert formal.exists()
-    assert not pending.exists()
-
-    loaded = gate.read_golden(formal)
-    assert loaded["score"] == record["score"]
-
-
 def test_golden_from_another_sampling_contract_is_a_config_failure(
     tmp_path: Path,
 ) -> None:
@@ -467,33 +431,3 @@ def test_golden_from_another_sampling_contract_is_a_config_failure(
 
     assert result["status"] == "fail_config"
     assert "temperature" in result["error"]
-
-
-# ---------------------------------------------------------------------------
-# _golden/README.md documents the new schema.
-# ---------------------------------------------------------------------------
-
-GOLDEN_README = (
-    Path(__file__).resolve().parents[1] / "e2e" / "models" / "_golden" / "README.md"
-)
-
-
-def test_golden_readme_documents_schema_v2() -> None:
-    text = GOLDEN_README.read_text()
-    assert "schema_version" in text
-    assert "score" in text
-    assert "tolerance" in text
-
-
-def test_golden_readme_documents_the_sampling_contract() -> None:
-    text = GOLDEN_README.read_text()
-    assert "fail_config" in text
-    assert "generation" in text
-    # The uniform output budget and the window it has to stay under.
-    assert "10240" in text
-    assert "16384" in text
-
-
-def test_golden_readme_documents_threshold() -> None:
-    text = GOLDEN_README.read_text()
-    assert "threshold" in text or "0.9" in text

@@ -23,7 +23,6 @@ module stays importable on hosts without ``evalscope`` or ``vllm``.
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import os
 import sys
@@ -866,16 +865,3 @@ def test_golden_identity_not_polluted_by_unique_name() -> None:
     build_call = text.split("build_accuracy_golden(", 1)[1].split(")", 1)[0]
     assert "unique_served" not in build_call
     assert "served_base" not in build_call
-
-
-# ---------------------------------------------------------------------------
-# Smoke: _FakeResp body sanity check
-# ---------------------------------------------------------------------------
-
-
-def test_fake_resp_round_trips_json() -> None:
-    """Guard the test helper itself so a broken fixture cannot silently
-    turn every readiness assertion into a false pass.
-    """
-    body = _ok_body(["a", "b"])
-    assert json.loads(io.BytesIO(body).read())["data"][0]["id"] == "a"

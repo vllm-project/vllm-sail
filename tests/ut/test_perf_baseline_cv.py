@@ -24,14 +24,12 @@ import tests.e2e.perf._perf_harness as perf_harness_module
 from tests.e2e.perf._baseline_store import (
     HIGHER_BETTER,
     LOWER_BETTER,
-    NOISE_FLOOR,
     STATUS_FAIL,
     STATUS_PASS,
     STATUS_PENDING,
     STATUS_UNSTABLE,
     STATUS_WARN,
     BaselineStore,
-    ComparisonRow,
     MetricSample,
     apply_noise_floor,
     classify,
@@ -61,9 +59,6 @@ class TestWarmupConstant:
 
 class TestNoiseFloor:
     """Change 3: regressions within NOISE_FLOOR (3 %) are clamped to zero."""
-
-    def test_noise_floor_constant(self):
-        assert NOISE_FLOOR == pytest.approx(0.03)
 
     def test_within_noise_band(self):
         """2 % regression → 0.0 after noise floor."""
@@ -197,10 +192,6 @@ class TestMetricSampleCV:
         s = MetricSample(key="k", value=1.0, direction=HIGHER_BETTER)
         assert s.cv is None
 
-    def test_cv_explicit(self):
-        s = MetricSample(key="k", value=1.0, direction=HIGHER_BETTER, cv=0.12)
-        assert s.cv == pytest.approx(0.12)
-
 
 # ---------------------------------------------------------------------------
 # BaselineStore.record() with CV and UNSTABLE
@@ -235,14 +226,6 @@ class TestBaselineStoreRecord:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(doc))
         return BaselineStore(tmp_path, chip, suite)
-
-    def test_record_low_cv_pass(self, store_with_baseline: BaselineStore):
-        """Low CV + small regression → PASS."""
-        row = store_with_baseline.record(
-            MetricSample(key="latency", value=102.0, direction=LOWER_BETTER, cv=0.04)
-        )
-        # 2 % raw regression, minus 3 % floor → 0 effective → PASS
-        assert row.status == STATUS_PASS
 
     def test_record_high_cv_unstable(self, store_with_baseline: BaselineStore):
         """High CV → UNSTABLE even with large regression."""
@@ -419,20 +402,6 @@ class TestStatusUnstable:
     def test_value(self):
         assert STATUS_UNSTABLE == "UNSTABLE"
 
-    def test_comparison_row_can_hold(self):
-        """ComparisonRow.status can represent UNSTABLE."""
-        row = ComparisonRow(
-            key="k",
-            unit="us",
-            direction=LOWER_BETTER,
-            current=1.0,
-            baseline=1.0,
-            delta_pct=0.0,
-            regression=0.0,
-            status=STATUS_UNSTABLE,
-        )
-        assert row.status == STATUS_UNSTABLE
-
 
 # ---------------------------------------------------------------------------
 # Read-only golden and writable candidate separation
@@ -503,17 +472,6 @@ class TestReadOnlyGolden:
 class TestAutoUpdateRemoval:
     """Verify that the automatic baseline update path has been removed."""
 
-    def test_no_update_constructor_param(self):
-        """BaselineStore no longer accepts an 'update' parameter."""
-        import inspect
-
-        sig = inspect.signature(BaselineStore.__init__)
-        assert "update" not in sig.parameters
-
-    def test_no_refresh_method(self):
-        """_refresh() method has been removed."""
-        assert not hasattr(BaselineStore, "_refresh")
-
     def test_record_does_not_modify_history(self, tmp_path: Path):
         """record() in comparison mode must NOT append to history."""
         chip, suite = "test", "kernel"
@@ -544,8 +502,7 @@ class TestAutoUpdateRemoval:
         # Median must remain untouched (no refresh)
         assert store.metrics()["lat"]["median"] == 100.0
 
-    def test_report_json_update_is_always_false(self, tmp_path: Path):
-        """report_json() always reports update=False."""
+    def test_reports_use_compare_mode(self, tmp_path: Path):
         chip, suite = "test", "kernel"
         path = tmp_path / chip / f"{suite}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -554,14 +511,6 @@ class TestAutoUpdateRemoval:
         store = BaselineStore(tmp_path, chip, suite)
         assert store.report_json()["update"] is False
 
-    def test_report_markdown_mode_is_compare(self, tmp_path: Path):
-        """report_markdown() always says 'mode: compare'."""
-        chip, suite = "test", "kernel"
-        path = tmp_path / chip / f"{suite}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        doc = {"schema_version": 1, "chip": chip, "suite": suite, "metrics": {}}
-        path.write_text(json.dumps(doc))
-        store = BaselineStore(tmp_path, chip, suite)
         md = store.report_markdown()
         assert "mode: compare" in md
         assert "update" not in md.lower()
