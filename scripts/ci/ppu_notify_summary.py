@@ -348,6 +348,11 @@ class JobExecution(NamedTuple):
 
 GH_API_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 _GH_HTTP_STATUS = re.compile(r"\bHTTP(?:/[0-9.]+)?\s+([1-5][0-9]{2})\b")
+_GH_USAGE_ERROR = re.compile(
+    r"^[ \t]*(?:(?:gh|error):[ \t]*)?(?:unknown (?:flag|shorthand flag|command)"
+    r"|flag needs an argument|required flags?|accepts [^\n]*\bargs?)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _decode_bounded_stream(raw, limit=4096):
@@ -377,7 +382,27 @@ def _is_retryable_gh_api_error(error):
         ):
             return True
         return False
-    return True
+    return not _GH_USAGE_ERROR.search(detail)
+
+
+def _decode_json_pages(raw):
+    """Decode the concatenated JSON values from `gh api --paginate`."""
+    if isinstance(raw, bytes | bytearray):
+        raw = raw.decode("utf-8")
+    if not isinstance(raw, str):
+        raise TypeError("Expected JSON text or bytes")
+    decoder = json.JSONDecoder()
+    pages = []
+    index = 0
+    while index < len(raw):
+        if raw[index].isspace():
+            index += 1
+            continue
+        page, index = decoder.raw_decode(raw, index)
+        pages.append(page)
+    if not pages:
+        raise json.JSONDecodeError("Expected at least one JSON page", raw, index)
+    return pages
 
 
 def run_jobs(expected):
@@ -395,7 +420,7 @@ def run_jobs(expected):
             if key not in (URL, SECRET, ROSTER, TARGETS)
         }
 
-        def api(endpoint, *options):
+        def api(endpoint, *options, paginated=False):
             max_attempts = len(GH_API_BACKOFF_SECONDS) + 1
             for try_index in range(max_attempts):
                 try:
@@ -405,6 +430,8 @@ def run_jobs(expected):
                         stderr=subprocess.PIPE,
                         timeout=20,
                     )
+                    if paginated:
+                        return _decode_json_pages(output)
                     return json.loads(output)
                 except (
                     subprocess.CalledProcessError,
@@ -427,32 +454,51 @@ def run_jobs(expected):
 
         executions = {}
         for number in range(1, attempt + 1):
-            pages = api(f"{route}/{number}/jobs?per_page=100", "--paginate", "--slurp")
-            if not isinstance(pages, list):
-                raise TypeError("Expected paginated job list")
-            seen = set()
+            pages = api(
+                f"{route}/{number}/jobs?per_page=100", "--paginate", paginated=True
+            )
+            attempt_jobs, seen_ids = [], set()
+            max_total_count = 0
             for page in pages:
                 if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
                     raise TypeError("Expected jobs page")
+                total_count = page.get("total_count")
+                if type(total_count) is not int or total_count < 0:
+                    raise ValueError("Invalid job count")
+                max_total_count = max(max_total_count, total_count)
                 for job in page["jobs"]:
-                    name = job["name"]
-                    if name not in expected:
-                        continue
-                    if name in seen:
-                        raise ValueError("Ambiguous job name")
-                    seen.add(name)
-                    # Partial reruns can copy prior jobs with new IDs and attempt
-                    # numbers. Their original execution timestamps are retained.
-                    timestamps = job["started_at"], job["completed_at"]
-                    if executions.get(name) == timestamps:
-                        continue
-                    executions[name] = timestamps
-                    jobs[name] = JobExecution(
-                        job["conclusion"],
-                        number,
-                        job.get("id"),
-                        job_duration(*timestamps),
-                    )
+                    if not isinstance(job, dict):
+                        raise TypeError("Expected job object")
+                    job_id = job.get("id")
+                    if job_id is not None:
+                        if job_id in seen_ids:
+                            raise ValueError("Duplicate job ID")
+                        seen_ids.add(job_id)
+                    attempt_jobs.append(job)
+            # Check the whole attempt before selecting notification jobs.
+            if len(attempt_jobs) < max_total_count:
+                raise ValueError("Missing jobs pages")
+
+            seen = set()
+            for job in attempt_jobs:
+                name = job["name"]
+                if name not in expected:
+                    continue
+                if name in seen:
+                    raise ValueError("Ambiguous job name")
+                seen.add(name)
+                # Partial reruns can copy prior jobs with new IDs and attempt
+                # numbers. Their original execution timestamps are retained.
+                timestamps = job["started_at"], job["completed_at"]
+                if executions.get(name) == timestamps:
+                    continue
+                executions[name] = timestamps
+                jobs[name] = JobExecution(
+                    job["conclusion"],
+                    number,
+                    job.get("id"),
+                    job_duration(*timestamps),
+                )
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         # A later snapshot could contain a failure that supersedes an old pass.
         jobs.clear()
