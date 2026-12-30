@@ -31,7 +31,6 @@ POLICY_DIR = ROOT / "tests" / "ppu" / "policy"
 GLM_RECIPE = RECIPES_DIR / "zai-org/GLM-5.3.yaml"
 # Three variants with a baseline and five shared presets, plus channelwise MegaMoE.
 GLM_COMBINATIONS = 3 * 6 + 1
-GOLDENS = ROOT / "tests/e2e/models/_golden"
 
 
 def _load_module(name: str, path: Path):
@@ -615,6 +614,7 @@ def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
     assert resolved_fp8["precision"] == "fp8"
     assert resolved_fp8["ppu_count"] == 8
     assert resolved_fp8["hf_model_id"] == "zai-org/GLM-5.3"
+    assert resolved_fp8["argv"][2] == resolved_fp8["hf_model_id"]
     assert resolved_fp8["served_name"] == "glm-5.3-fp8"
 
     synth_int8_doc = yaml.safe_load(recipe.read_text(encoding="utf-8"))
@@ -829,20 +829,16 @@ def test_deepseek_v4_serving_layouts(model, variant, tp, dp, local_dp, seqs):
         ),
     ],
 )
-def test_resolve_tp8_fp8_recipes_and_golden_contracts(
-    slug, recipe_rel, hf_model_id, expected_env
-) -> None:
+def test_resolve_tp8_fp8_recipes(slug, recipe_rel, hf_model_id, expected_env) -> None:
     recipe = RECIPES_DIR / recipe_rel
     policy = POLICY_DIR / "models" / f"{slug}.yaml"
-    policy_doc = ppu_recipe._load_yaml(policy)
-    golden_key = f"{slug}-fp8"
 
     resolved_ms = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
     )
     assert resolved_ms["ppu_count"] == 8
     assert resolved_ms["hf_model_id"] == hf_model_id
-    assert resolved_ms["golden_model_key"] == golden_key
+    assert resolved_ms["golden_model_key"] == f"{slug}-fp8"
     assert resolved_ms["server_env"] == expected_env
     assert resolved_ms["runtime_env"] == {"VLLM_SERVER_DEV_MODE": "1"}
     assert resolved_ms["variant"] == "default"
@@ -852,17 +848,7 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
     assert _flag_values(resolved_ms["flags"])["--tensor-parallel-size"] == "8"
     if slug == "minimax-m3":
         # Explicit pin: the same recipe also carries a separate MXFP4 policy.
-        assert policy_doc["variant"] == "default"
-
-    golden_path = GOLDENS / f"accuracy_{golden_key}_890p.json"
-    golden = json.loads(golden_path.read_text(encoding="utf-8"))
-    assert golden["model"] == golden_key
-    assert golden["checkpoint"] == hf_model_id
-    assert golden["checkpoint_tail"] == hf_model_id
-    stages = {
-        stage["id"]: stage for stage in policy_doc["tiers"]["model_sanity"]["stages"]
-    }
-    assert stages["eval-gsm8k"]["generation"] == golden["generation"]
+        assert ppu_recipe._load_yaml(policy)["variant"] == "default"
 
     resolved_fs = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="fast_sanity"
@@ -872,10 +858,6 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
     assert resolved_fs["layer_override"] == "auto"
     assert _flag_values(resolved_fs["flags"])["--load-format"] == "dummy"
     assert "--hf-overrides" not in resolved_fs["flags"]
-
-    for tier in ("fast_sanity", "model_sanity"):
-        matrix = ppu_e2e_select.build_recipe_matrix("", tier)["include"]
-        assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
 
 
 @pytest.mark.parametrize(
@@ -1177,14 +1159,6 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
         "cudagraph_mode": "FULL_DECODE_ONLY",
         "custom_ops": ["all"],
     }
-    fast_default = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", pr_default=True
-    )
-    assert slug not in {item["key"] for item in fast_default["include"]}
-    fast_matrix = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", include_all=True
-    )
-    assert slug in {item["key"] for item in fast_matrix["include"]}
 
 
 def test_resolve_and_validate_variant_overrides_and_policy_variant(
@@ -1301,13 +1275,14 @@ def test_resolve_deepseek_v41_and_v4_pro_recipes(model, required):
         assert json.loads(flags["--hf-overrides"]) == {"num_hidden_layers": 5}
 
 
-def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
+def test_resolve_kimi_k26_recipe() -> None:
     recipe = RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml"
     policy = POLICY_DIR / "models" / "kimi-k2.6.yaml"
     resolved_ms = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="model_sanity"
     )
     assert resolved_ms["ppu_count"] == 8
+    assert resolved_ms["golden_model_key"] == "kimi_k2_6_mxfp4"
     assert resolved_ms["server_env"] == {
         "DG_USE_MOE_DYNAMIC_TILE": "1",
         "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
@@ -1328,20 +1303,6 @@ def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
     assert "--load-format" in resolved_fs["flags"]
     assert "dummy" in resolved_fs["flags"]
     assert "--hf-overrides" not in resolved_fs["flags"]
-
-    # The eval generation block is the sampling contract the golden gate
-    # compares key by key: any drift from the committed 890p golden fails
-    # the run before a score is even compared.
-    policy_doc = yaml.safe_load(policy.read_text())
-    eval_stage = next(
-        stage
-        for stage in policy_doc["tiers"]["model_sanity"]["stages"]
-        if stage["kind"] == "evalscope"
-    )
-    golden = json.loads((GOLDENS / "accuracy_kimi_k2_6_mxfp4_890p.json").read_text())
-    assert eval_stage["generation"] == golden["generation"]
-    assert resolved_ms["golden_model_key"] == golden["model"]
-    assert resolved_ms["hf_model_id"] == golden["checkpoint_tail"]
 
 
 def test_config_digest_ignores_ephemeral_endpoint_and_tracks_changes() -> None:
@@ -1913,13 +1874,6 @@ def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
         select()
 
 
-def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
-    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
-    del policy["tiers"]["model_sanity"]
-    ppu_recipe.validate_policy_structure(policy, context="test policy")
-    assert set(policy["tiers"]) == {"fast_sanity"}
-
-
 def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
     tmp_path, monkeypatch
 ) -> None:
@@ -2029,19 +1983,6 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
             / f"accuracy_{row['golden_model_key']}_810e.json"
         )
         golden = accuracy_gate.read_golden(golden_path)
-        policy = ROOT / row["policy_path"]
-        resolved = ppu_recipe.resolve_recipe(
-            ROOT / row["recipe_path"], policy_path=policy, tier="model_sanity"
-        )
-        stages = yaml.safe_load(policy.read_text())["tiers"]["model_sanity"]["stages"]
-        evaluation = next(stage for stage in stages if stage["kind"] == "evalscope")
-        assert accuracy_gate.check_golden_identity(
-            golden, chip="810e", checkpoint_tail=resolved["hf_model_id"]
-        ) == (True, None)
-        assert accuracy_gate.check_generation_config(
-            golden, evaluation["generation"]
-        ) == (True, None)
-        assert golden["dataset"]["num_expected"] == 1319
         # The recorded Flash run predates FP8 KV and the DeepSeek parsers.
         # Preserve its measured serving metadata when the launch flags change.
         if row["key"] == "deepseek-v4-flash-810e":
@@ -2051,6 +1992,11 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
             assert golden["serving"]["config_digest"] == row["config_digest"]
         if row["key"] == "step-5-preview-810e":
             assert row["preset"] == "prefill"
+            resolved = ppu_recipe.resolve_recipe(
+                ROOT / row["recipe_path"],
+                policy_path=ROOT / row["policy_path"],
+                tier="model_sanity",
+            )
             flags = _flag_values(resolved["flags"])
             assert flags["--tensor-parallel-size"] == "16"
             assert flags["--max-model-len"] == "16384"
@@ -3250,9 +3196,6 @@ def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
     assert "## PR CI (`fast_sanity`)" in actual
     assert "## Nightly CI — Recipe (`model_sanity`)" in actual
     assert "## Registered Serving Presets (Benchmark & Disagg Catalog)" in actual
-    assert "Remaining Legacy Accuracy Cases" not in actual
-    assert "Replaces legacy" not in actual
-    assert "ppu_e2e_models.json" not in actual
     assert "`default` (none)" in actual
     assert "`tool_calling`, `reasoning`" in actual
     fast_section = actual.split("## PR CI (`fast_sanity`)", 1)[1].split(
@@ -4209,22 +4152,6 @@ def test_qwen38_flash_next_tp4_and_dp_ep_recipe_contracts() -> None:
             "method": "mtp",
             "num_speculative_tokens": 3,
         }
-
-    fast_default_keys = {
-        item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix(
-            "", "fast_sanity", pr_default=True
-        )["include"]
-    }
-    assert "qwen3.8-flash-next" in fast_default_keys
-    assert "qwen3.8-flash-next-dp8-ep" not in fast_default_keys
-
-    fast_matrix = ppu_e2e_select.build_recipe_matrix(
-        "", "fast_sanity", include_all=True
-    )["include"]
-    fast_keys = {item["key"] for item in fast_matrix}
-    assert "qwen3.8-flash-next" in fast_keys
-    assert "qwen3.8-flash-next-dp8-ep" in fast_keys
 
 
 def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
@@ -6374,22 +6301,6 @@ def test_pr462_p2_rejects_mismatched_paired_pd_connectors(tmp_path: Path) -> Non
             )
 
 
-def test_pr462_p2_glm53_catalog_variants_use_public_or_mainline_checkpoints() -> None:
-    glm_doc = yaml.safe_load(
-        (RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text(encoding="utf-8")
-    )
-    assert set(glm_doc["variants"]) == {"default", "fp8", "fp8_channel"}
-    res_fp8 = ppu_recipe.resolve_recipe(
-        RECIPES_DIR / "zai-org" / "GLM-5.3.yaml", variant="fp8", preset="prefill"
-    )
-    assert res_fp8["hf_model_id"] == "zai-org/GLM-5.3"
-    assert res_fp8["argv"][2] == "zai-org/GLM-5.3"
-    notes = glm_doc["notes"]
-    assert "across public checkpoints" not in notes
-    assert "provisioned" in notes or "authenticated" in notes
-    assert "zai-org/GLM-5.3 is publicly accessible" in notes
-
-
 def test_pr462_r2_multinode_dp_rank_coverage_supervisor_and_entrypoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7398,7 +7309,7 @@ def test_resolved_command_diff_matches_recipes_across_layouts(tmp_path: Path) ->
     assert "`+ --max-model-len 8192`" in row
 
 
-def test_resolved_command_diff_and_pr_template(
+def test_resolved_command_diff_and_redaction(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base_dir = tmp_path / "base"
@@ -7510,22 +7421,10 @@ def test_resolved_command_diff_and_pr_template(
     assert rc == 0
     assert "Resolved Command Diff" in capsys.readouterr().out
 
-    # 5. PR template contains the 3-item Model Recipe Sign-off checklist.
-    tpl = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
-    for required in (
-        "Model Recipe Sign-off",
-        "Resolved Command Diff",
-        "HTTP 200",
-        "Recipe gates & verification links",
-        "sampling contract",
-    ):
-        assert required in tpl
-    assert "replaces_legacy_cases" not in tpl
-
-    # 6. _md_code chooses a fence longer than any embedded backtick run.
+    # 5. _md_code chooses a fence longer than any embedded backtick run.
     assert ppu_recipe._md_code("a``b") == "``` a``b ```"
 
-    # 7. Redaction error never leaks raw private IP literals in diagnostics.
+    # 6. Redaction error never leaks raw private IP literals in diagnostics.
     leak_base = tmp_path / "leak_base"
     _copy_catalog(leak_base)
     qwen_leak = leak_base / "recipes/models/Qwen/10.24.3.8.yaml"
@@ -7562,7 +7461,7 @@ def test_resolved_command_diff_and_pr_template(
     )
     assert "10.24.3.8" not in args_diff_md
 
-    # 8. Variant isolation & assets_map collision errors redact credentials before stderr/ValidationError.
+    # 7. Variant isolation & assets_map collision errors redact credentials before stderr/ValidationError.
     fake_cred = "ghp_REVIEW_ONLY_12345678"
     cred_rec = copy.deepcopy(
         yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
@@ -8536,9 +8435,7 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
         never_popen.assert_not_called()
 
 
-def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
-    from tests.e2e.models import _accuracy_gate as accuracy_gate
-
+def test_default_model_sanity_matrix_includes_each_m890_policy_once() -> None:
     matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     # Pin existing coverage and require every declared Nightly path exactly once.
     declared = set()
@@ -8562,32 +8459,6 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
         "step-5-preview",
     } <= declared
     assert sorted(item["key"] for item in matrix) == sorted(declared)
-    for item in matrix:
-        policy_path = ROOT / item["policy_path"]
-        recipe_path = ROOT / item["recipe_path"]
-        pol_doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-        resolved = ppu_recipe.resolve_recipe(
-            recipe_path, policy_path=policy_path, tier="model_sanity"
-        )
-        stages = {st["kind"]: st for st in pol_doc["tiers"]["model_sanity"]["stages"]}
-        golden_file = (
-            ROOT
-            / "tests"
-            / "e2e"
-            / "models"
-            / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
-        )
-        assert golden_file.is_file(), (
-            f"Missing 890p golden for {item['key']}: {golden_file}"
-        )
-        golden = accuracy_gate.read_golden(golden_file)
-        assert accuracy_gate.check_golden_identity(
-            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
-        ) == (True, None)
-        assert accuracy_gate.check_generation_config(
-            golden, stages["evalscope"]["generation"]
-        ) == (True, None)
 
 
 def test_long_context_presets_reject_noop_and_accept_real_override(

@@ -3,7 +3,6 @@
 
 import json
 import os
-from collections import Counter
 from itertools import combinations
 from pathlib import Path
 from pprint import pformat
@@ -188,17 +187,6 @@ def _compare(pair, left, right):
     print(report)
 
 
-def _check_selection(rows, tier, root=recipe.DEFAULT_POLICY_ROOT):
-    expected = {
-        path.stem
-        for path in (root / "models").glob("*.yaml")
-        if tier in recipe._load_yaml(path).get("tiers", {})
-    }
-    assert Counter(row["key"] for row in rows) == Counter(expected), tier
-    for row in rows:
-        assert row["policy_path"] == f"tests/ppu/policy/models/{row['key']}.yaml"
-
-
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])
 def test_selected_parallel_policies(tier, monkeypatch):
     # Match a clean selector invocation even on hosts configured for serving.
@@ -206,9 +194,16 @@ def test_selected_parallel_policies(tier, monkeypatch):
         if key.startswith(("VLLM_", "PPU_", "CUDA_VISIBLE_DEVICES")):
             monkeypatch.delenv(key)
     rows = build_recipe_matrix("all", tier, hardware=None)["include"]
-    _check_selection(rows, tier)
+    expected = {}
+    for path in (recipe.DEFAULT_POLICY_ROOT / "models").glob("*.yaml"):
+        policy = recipe._load_yaml(path)
+        if tier in policy["tiers"]:
+            expected[path.stem] = policy["recipe"]
+    assert sorted(row["key"] for row in rows) == sorted(expected)
     cases = {}
     for row in rows:
+        assert row["policy_path"] == f"tests/ppu/policy/models/{row['key']}.yaml"
+        assert row["recipe_path"] == expected[row["key"]]
         case = _case(recipe.REPO_ROOT / row["policy_path"], tier, row["ppu_count"])
         resolved = case[0]
         for key in (
@@ -316,16 +311,6 @@ def test_parallelism_must_fit_schedule_and_topology(tmp_path):
         _example(tmp_path, args=[TP, "4", PP, "4"], scheduled=16)
     with pytest.raises(AssertionError, match="DCP must divide TP"):
         _example(tmp_path, args=[DCP, "3"])
-
-
-@pytest.mark.parametrize("copies", [0, 2])
-def test_selector_cannot_drop_or_repeat_a_policy(tmp_path, copies):
-    models = tmp_path / "models"
-    models.mkdir()
-    (models / "new.yaml").write_text("tiers: {model_sanity: {}}")
-    row = {"key": "new", "policy_path": "tests/ppu/policy/models/new.yaml"}
-    with pytest.raises(AssertionError, match="model_sanity"):
-        _check_selection([row] * copies, "model_sanity", tmp_path)
 
 
 def test_real_preset_alias_is_a_duplicate_launch():

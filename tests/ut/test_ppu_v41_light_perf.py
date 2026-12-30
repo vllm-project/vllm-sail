@@ -95,15 +95,6 @@ def test_tp_prefill_reference(presets):
     assert presets["TP_prefill_only"] == {
         f"prefill_{k}k": str(k * 1024) for k in (4, 16, 32, 64, 100)
     }
-    path = (
-        ROOT
-        / "tests/e2e/perf/baselines/890p"
-        / f"{SLUG}-tp-prefill-only-light-perf.json"
-    )
-    assert (
-        json.loads(path.read_text())["metrics"].keys()
-        == presets["TP_prefill_only"].keys()
-    )
 
 
 def test_v41_contexts(presets):

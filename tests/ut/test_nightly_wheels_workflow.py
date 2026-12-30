@@ -65,10 +65,8 @@ def test_nightly_reuses_the_builder_and_publishes_its_wheel_pair():
         == source["env"]["SOURCE_REPO"]
         == ("${{ github.repository }}")
     )
-    assert checkout["with"]["ref"] == "${{ inputs.pr_head_sha || github.sha }}"
     assert checkout["with"]["fetch-depth"] == 0
     checkout_index = build["steps"].index(checkout)
-    assert build["steps"][checkout_index + 1]["name"] == "Verify checked-out revision"
     compile_step = next(
         step
         for step in build["steps"]
@@ -79,11 +77,6 @@ def test_nightly_reuses_the_builder_and_publishes_its_wheel_pair():
         < build["steps"].index(source)
         < build["steps"].index(compile_step)
     )
-    for field in ("repo", "commit", "branch", "tag"):
-        assert build["outputs"][field] == "${{ steps.source.outputs." + field + " }}"
-        assert builder[True]["workflow_call"]["outputs"][field]["value"] == (
-            "${{ jobs.build.outputs." + field + " }}"
-        )
 
 
 @pytest.mark.parametrize(

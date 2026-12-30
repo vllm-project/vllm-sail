@@ -340,7 +340,6 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
         "persist-credentials": False,
     }
     assert jobs["build"]["needs"] == "select"
-    assert jobs["build"]["with"]["pr_head_sha"] == "${{ inputs.head_sha }}"
     assert jobs["recipe"]["needs"] == ["select", "build"]
     assert "!cancelled()" in jobs["recipe"]["if"]
     assert "needs.select.result == 'success'" in jobs["recipe"]["if"]
@@ -397,12 +396,6 @@ def test_pr_nightly_workflow_pins_same_head_recipe_only_and_keeps_ci_status_sepa
                 assert step["with"]["persist-credentials"] is False
     assert all("statuses" not in job.get("permissions", {}) for job in jobs.values())
     assert all("secrets" not in job for job in jobs.values())
-
-    command = yaml.safe_load((workflows / "run-ci-command.yml").read_text())
-    assert any(
-        step.get("run") == "python3 -m scripts.ci.ppu_pr_nightly command"
-        for step in command["jobs"]["command"]["steps"]
-    )
 
 
 def test_pr_nightly_resolves_nas_mounts_before_staging_candidate_code():

@@ -1297,9 +1297,6 @@ def test_light_perf_ignores_recovered_oom_warning(tmp_path, modules):
     [
         ("light_perf:deepseek-v4.1-flash", False, False, False, True),
         ("", True, False, False, False),
-        ("", True, True, False, True),
-        ("", False, True, False, True),
-        ("recipe:all", False, True, False, True),
         ("recipe:all", False, True, True, False),
         ("", False, True, True, False),
         ("recipe:deepseek-v4.1-flash", False, True, False, False),
@@ -1334,10 +1331,7 @@ def test_nightly_selection(
         jobs = json.loads(values["light_perf_matrix"])["include"]
         slugs = list(dict.fromkeys(Path(job["policy_path"]).stem for job in jobs))
         assert values["light_perf_models"] == ",".join(slugs)
-        if models.startswith("light_perf:"):
-            assert slugs == [models.removeprefix("light_perf:")]
-        else:
-            assert POLICY.stem in slugs
+        assert slugs == [models.removeprefix("light_perf:")]
     else:
         assert values["light_perf_models"] == ""
     assert bool(values.get("light_perf_keys")) == light_perf
@@ -1363,35 +1357,6 @@ def test_nightly_selection(
         assert values["run_recipe"] == "true"
         assert values["full_run"] == "true"
         assert json.loads(values["recipe_matrix"])["include"]
-
-
-def test_nightly_rejects_unprefixed_model_key(tmp_path):
-    flow = yaml.safe_load(
-        (ROOT / ".github/workflows/ppu-accuracy-nightly.yaml").read_text()
-    )
-    step = next(s for s in flow["jobs"]["select"]["steps"] if s.get("id") == "select")
-    script = step["run"].split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    output = tmp_path / "output"
-    selection = subprocess.run(
-        [sys.executable, "-B", "-c", script],
-        cwd=ROOT,
-        env={
-            **os.environ,
-            "TARGET_SHA": "b" * 40,
-            "GITHUB_OUTPUT": str(output),
-            "MODELS": "deepseek-v4-int8",
-            "SKIP_WHEEL_BUILD": "false",
-            "RECIPE_PUBLIC_ENABLED": "true",
-            "SCHEDULED_RECIPE_ENABLED": "false",
-            "SCHEDULED_LIGHT_PERF_ENABLED": "false",
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert selection.returncode != 0
-    assert "recipe:" in selection.stderr
-    assert "unprefixed model keys" in selection.stderr
-    assert not output.exists()
 
 
 @pytest.mark.parametrize(

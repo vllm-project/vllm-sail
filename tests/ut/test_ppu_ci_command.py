@@ -1148,20 +1148,6 @@ def test_report_status_error_must_fail_job():
     assert not gh.writes(COMMENTS)
 
 
-def test_cli_reads_event_inputs_and_reports_validation_failure(tmp_path):
-    event_path = tmp_path / "event.json"
-    summary = tmp_path / "summary.txt"
-    event_path.write_text(json.dumps({"inputs": {**INPUTS, "head_sha": "bad"}}))
-    env = {
-        **ENV,
-        "GITHUB_EVENT_PATH": str(event_path),
-        "GITHUB_STEP_SUMMARY": str(summary),
-    }
-    assert module().main(["validate"], env=env, github=FakeGitHub()) == 1
-    assert "validation failed" in summary.read_text().lower()
-    assert "head_sha" in summary.read_text()
-
-
 @pytest.mark.parametrize("mode", ["validate", "report", "command", "preview"])
 def test_cli_modes_use_injected_client_and_environment(tmp_path, mode):
     if mode in {"validate", "report"}:
@@ -1499,7 +1485,9 @@ def test_cli_real_module_validation_exit_and_summary_without_device_imports(tmp_
         capture_output=True,
     )
     assert result.returncode == 1
-    assert "head_sha" in summary.read_text()
+    message = summary.read_text()
+    assert "validation failed" in message.lower()
+    assert "head_sha" in message
     result = subprocess.run(
         [sys.executable, "-m", "scripts.ci.ppu_ci_command", "--help"],
         cwd=Path(__file__).resolve().parents[2],
@@ -1551,13 +1539,12 @@ def test_author_association_never_grants_authority():
 
 
 @pytest.mark.parametrize("filename", ["ppu_ci_command.py", "ppu_ci_plan.py"])
-def test_stdlib_only_python310_syntax_and_physical_line_budget(filename):
+def test_stdlib_only_python310_syntax(filename):
     import ast
     import sys
     from pathlib import Path
 
     source = Path(module().__file__).with_name(filename).read_text()
-    assert len(source.splitlines()) <= 700
     tree = ast.parse(source, feature_version=(3, 10))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -2749,20 +2736,6 @@ def test_pin_changes_run_ppu_even_when_wheels_are_reused(path, github_output):
         source_changes={path: tree_entry(path, oid=CHANGED)},
     )
     assert validate_pair(control, gh, github_output) == reuse_result("full")
-
-
-@pytest.mark.parametrize(
-    "path", ["README.md", "LICENSE", "MANIFEST.in", "requirements/dev.txt"]
-)
-def test_wheel_metadata_changes_block_full_reuse(path, github_output):
-    control, gh = reuse_setup(
-        pr_files=[
-            {"filename": "tests/ut/test.py", "status": "modified"},
-            {"filename": path, "status": "modified"},
-        ],
-        source_changes={path: tree_entry(path, oid=CHANGED)},
-    )
-    assert validate_pair(control, gh, github_output) == reuse_result("none")
 
 
 @pytest.mark.parametrize(

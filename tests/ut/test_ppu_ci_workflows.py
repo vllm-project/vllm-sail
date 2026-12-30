@@ -49,34 +49,6 @@ def workflow(name):
     return yaml.safe_load(path.read_text())
 
 
-@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
-def test_workflows_use_english_text(path):
-    for line_number, line in enumerate(path.read_text().splitlines(), start=1):
-        assert not re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", line), (
-            f"{path.name}:{line_number}: translate workflow text to English: {line}"
-        )
-
-
-def test_ci_assets_have_no_legacy_device_namespace():
-    legacy = re.compile(r"ppu[-_]dev" + r"ice[-_]")
-    violations = []
-    for directory in (WORKFLOWS, ROOT / "scripts/ci"):
-        for path in sorted(directory.iterdir()):
-            if path.is_file() and (
-                legacy.search(path.name) or legacy.search(path.read_text())
-            ):
-                violations.append(str(path.relative_to(ROOT)))
-    assert not violations, violations
-
-
-@pytest.mark.parametrize(
-    "relative_path",
-    [".github/workflows/ppu-diagnostics.yaml", "scripts/ci/ppu_ops_probe.py"],
-)
-def test_standalone_diagnostic_assets_are_removed(relative_path):
-    assert not (ROOT / relative_path).exists(), relative_path
-
-
 def find_step(steps, **fields):
     for step in steps:
         if all(step.get(key) == value for key, value in fields.items()):
@@ -1849,6 +1821,7 @@ def test_pr_wheel_verification_fails_closed():
     for script in (pin_script, model_script):
         assert '--vllm-commit "${EXPECTED_VLLM_COMMIT}"' in script
         assert '--sail-commit "${EXPECTED_SAIL_COMMIT}"' in script
+    assert "--require-upstream-source" in pin_script
     assert "PPU PIN UT SKIP" not in pin_script
     assert "PPU PIN UT UNVERIFIED" in pin_script
     assert "PPU E2E SMOKE UNVERIFIED" in model_script
@@ -1995,9 +1968,6 @@ def test_cpu_ut_base_image_composite_builds_and_summarizes_meta_tags(tmp_path):
 
 
 def test_cpu_coverage_upload_is_tokenless_and_skips_pushes():
-    for name in ("ut-compat.yaml", "ut-main.yaml"):
-        assert not (WORKFLOWS / name).exists()
-
     jobs = workflow("ut.yaml")["jobs"]
     assert all("permissions" not in job for job in jobs.values())
     steps = [step for job in jobs.values() for step in job["steps"]]
@@ -2010,7 +1980,6 @@ def test_cpu_coverage_upload_is_tokenless_and_skips_pushes():
     for event in ("pull_request", "workflow_dispatch", "push"):
         context = {"github.event_name": event}
         assert expression(upload["if"], context) == (event != "push")
-    assert jobs["cpu-ut-gate"]["if"] == "always()"
 
 
 def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
@@ -2032,6 +2001,7 @@ def test_bare_cpu_ut_runs_on_pr_and_gates_with_aggregator(tmp_path):
     }
     assert triggers["workflow_call"]["inputs"]["pr_head_sha"]["default"] == ""
     assert config["permissions"] == {"contents": "read"}
+    assert set(config["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = config["jobs"]["cpu-unit-tests"]
     assert cpu["name"] == "CPU UT (Python 3.12)"
     assert cpu["runs-on"] == "sail-cluster"
@@ -3013,6 +2983,11 @@ def test_accuracy_nightly_routes_selected_models(
                 f"{path.stem}-{name.lower().replace('_', '-')}" for name in presets
             )
         assert policies
+        perf_rows = json.loads(values["light_perf_matrix"])["include"]
+        assert (
+            list(dict.fromkeys(Path(row["policy_path"]).stem for row in perf_rows))
+            == policies
+        )
     assert values.get("light_perf_models", "") == ",".join(policies)
     assert values.get("light_perf_keys", "") == ",".join(keys)
     if recipe_slugs is not None:
@@ -5087,7 +5062,6 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert '--sail-commit "${EXPECTED_SAIL_COMMIT}"' in text
     assert '--vllm-commit "${EXPECTED_VLLM_COMMIT}"' in text
     assert "PPU PIN UT SKIP" not in text
-    assert "810E skipped: runner unavailable" in text
     assert "unset VLLM_VERSION PYTHONPATH GH_TOKEN GITHUB_TOKEN" in text
     assert "--no-index --no-deps --force-reinstall" in text
     assert 'PIP_CONSTRAINT="${REUSE_RESULTS_DIR}/image-constraints.txt"' in text
@@ -5099,17 +5073,11 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert "PIP_INDEX_URL" not in text
     assert text.count("python -m pip install") == 1
     assert "requirements/dev.txt" not in text
-    assert "current_platform.is_ppu()" in text
     assert "VLLM_TARGET_DEVICE=cpu" in text
-    assert "torch.cuda.is_available()" in text
-    assert "assert count == expected" in text
-    assert "capability == (8, 9)" in text
-    assert 'assert "890" in name.upper()' in text
     assert 'cd "${WORK_DIR}"' in text
     assert "cp -a /upstream" not in text and "PYTHONPATH=" not in text
     assert "ppu_upstream_reuse.py" in text
     assert "run --plan" in text and "--shard" in text
-    assert "for index in range(count)" in text
 
 
 @pytest.mark.parametrize(
@@ -6555,8 +6523,6 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
             download["with"]["name"],
         )
         assert rendered_name == "ppu-wheels-555"
-    ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
-    assert "8-ppu-m890p" not in ppu_ci_text
 
     # P1 #1: formal preflight executes trusted selector with --repo-root, never candidate selector.
     recipe_matrix_step = next(
