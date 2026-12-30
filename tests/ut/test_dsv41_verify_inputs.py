@@ -16,7 +16,7 @@ def _helpers(file, names, scope):
     return scope
 
 
-def test_forward_cast_isolation(monkeypatch):
+def _cast_fixture(monkeypatch):
     ctx = SimpleNamespace(additional_kwargs={})
     monkeypatch.setitem(
         sys.modules,
@@ -46,6 +46,11 @@ def test_forward_cast_isolation(monkeypatch):
     def cast(i, role="attention"):
         return fn(SimpleNamespace(layer_id=i, _sail_target_layers=40), x, role)
 
+    return ctx, device, cuda, cast
+
+
+def test_forward_cast_isolation(monkeypatch):
+    ctx, device, cuda, cast = _cast_fixture(monkeypatch)
     first = cast(0)
     for i in range(1, 40):
         assert cast(i) is first
@@ -58,3 +63,23 @@ def test_forward_cast_isolation(monkeypatch):
     assert cast(1, "slots") is not again
     cuda.is_current_stream_capturing = lambda: False
     assert cast(0) is not cast(0)
+
+
+def test_grouped_casts_keep_positions_and_slots_separate(monkeypatch):
+    ctx, stream, _, cast = _cast_fixture(monkeypatch)
+    # Verification inputs may already be cached under a native capture ID.
+    key = "vllm_sail.dsv41.verify"
+    verification = (0, ((0, stream.cuda_stream, 42), 64))
+    ctx.additional_kwargs[key] = verification
+    pos, slots = cast(0, "qkv"), cast(0, "slots")
+    assert pos is not slots
+    assert cast(1, "qkv") is pos
+    assert cast(1, "slots") is slots
+    assert ctx.additional_kwargs[key] is verification
+    stream.cuda_stream += 1
+    assert cast(2, "slots") is not slots
+    assert cast(2, "qkv") is not pos
+    stream.cuda_stream -= 1
+    ctx.additional_kwargs = {}
+    assert cast(2, "slots") is not slots
+    assert cast(2, "qkv") is not pos

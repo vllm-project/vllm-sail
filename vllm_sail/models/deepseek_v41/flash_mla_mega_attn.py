@@ -867,6 +867,24 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
 
         return FlashIndexer if base is DeepseekV4Indexer else base
 
+    def forward(self, positions, hidden_states, llama_4_scaling=None, *args, **kwargs):
+        if (
+            getattr(self, "_sail_grouped", None) is not None
+            and llama_4_scaling is None
+            and not args
+            and not kwargs
+        ):
+            from .verify_inputs import grouped
+
+            out = grouped(self, positions, hidden_states)
+            if out is not None:
+                return out
+        if llama_4_scaling is None and not args:
+            return super().forward(positions, hidden_states, **kwargs)
+        return super().forward(
+            positions, hidden_states, llama_4_scaling, *args, **kwargs
+        )
+
     def _split_qkv_and_norm(self, raw):
         if (
             ppu_envs.VLLM_SAIL_DSV41_Q_NORM_FP8
@@ -1337,10 +1355,15 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     ) -> None:
         """Select the projection after the linear loaders finalize wo_a."""
         self._uses_channelwise_o_proj = False
+        self._sail_grouped = None
         if getattr(self, "_sail_flash_target", False):
             from .joint_query import joint_weights
 
             self._sail_joint_weights = joint_weights(self)
+            if ppu_envs.VLLM_SAIL_DSV41_GROUP_QKV:
+                from .verify_inputs import grouped_parameters
+
+                self._sail_grouped = grouped_parameters(self)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
         self._sail_wv = None
