@@ -319,11 +319,14 @@ def test_complete_resolver_retains_only_documented_ppu_differences(
         == upstream_doc.rstrip()
     )
     copied.body[0] = upstream.body[0]
+    assert (
+        ast.unparse(copied.body.pop(1)) == "from vllm_sail.platform_utils import is_ppu"
+    )
     ppu_branches = [
         node
         for node in copied.body
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "current_platform.is_ppu()"
+        and ast.unparse(node.test) == "is_ppu(current_platform)"
     ]
     assert len(ppu_branches) == 1
     assert ast.unparse(ppu_branches[0].body[0].test) == (

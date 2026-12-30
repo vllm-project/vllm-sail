@@ -1028,7 +1028,7 @@ def sparse_indexer(installed):
             _encode_layer_name=lambda name: name,
         ),
     )
-    Indexer.forward_ppu = forward
+    Indexer.forward_cuda = forward
     native = function(
         path,
         "sparse_attn_indexer_forward_native",
@@ -1171,14 +1171,14 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
     for node in copied.body:
         if (
             isinstance(node, ast.If)
-            and ast.unparse(node.test) == "current_platform.is_ppu()"
+            and ast.unparse(node.test) == "is_ppu(current_platform)"
         ):
             ppu_conditions.append(node)
             continue
         if (
             isinstance(node, ast.If)
             and ast.unparse(node.test)
-            == "current_platform.is_ppu() and self.dcp_world_size > 1"
+            == "is_ppu(current_platform) and self.dcp_world_size > 1"
         ):
             assert len(node.body) == 1 and isinstance(node.body[0], ast.Raise)
             assert not node.orelse
@@ -1189,10 +1189,10 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
         ):
             assert ast.unparse(node.value) == "None"
             continue
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.module == "vllm_sail.utils.deep_gemm"
-        ):
+        if isinstance(node, ast.ImportFrom) and node.module in {
+            "vllm_sail.utils.deep_gemm",
+            "vllm_sail.platform_utils",
+        }:
             continue
         if isinstance(node, ast.If) and "is_deep_gemm_supported" in ast.unparse(
             node.test
@@ -1201,7 +1201,7 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
             node = node.orelse[0]
             assert (
                 ast.unparse(node.test)
-                == "not current_platform.is_ppu() and current_platform.is_cuda() and (not has_deep_gemm())"
+                == "not is_ppu(current_platform) and current_platform.is_cuda() and (not has_deep_gemm())"
             )
             node.test = next(
                 n.test
@@ -1216,7 +1216,7 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
             assert isinstance(warmup, ast.If)
             assert (
                 ast.unparse(warmup.test)
-                == "self.dcp_world_size > 1 and (not current_platform.is_ppu()) and current_platform.is_cuda() and has_cutedsl()"
+                == "self.dcp_world_size > 1 and (not is_ppu(current_platform)) and current_platform.is_cuda() and has_cutedsl()"
             )
             warmup.test = original.body[-1].body[-1].test
         if isinstance(node, ast.If) and "_get_direct_dcp_topk_workspace" in ast.unparse(
@@ -1226,7 +1226,7 @@ def test_complete_dense_constructor_preserves_upstream_outside_ppu_regions(
             guard = next(
                 v
                 for v in node.test.values
-                if ast.unparse(v) == "not current_platform.is_ppu()"
+                if ast.unparse(v) == "not is_ppu(current_platform)"
             )
             node.test.values.remove(guard)
         kept.append(node)
@@ -1290,15 +1290,15 @@ def test_indexer_forward_does_not_depend_on_model_quantization(
     assert indexer.parent_initialized
     assert not hasattr(indexer, "_v41_int8_indexer")
     state.config.quant_config = None
-    indexer.forward_ppu.__func__.__globals__["get_current_vllm_config"] = unavailable
-    indexer.forward_ppu.__func__.__globals__["current_platform"] = state.platform
+    indexer.forward_cuda.__func__.__globals__["get_current_vllm_config"] = unavailable
+    indexer.forward_cuda.__func__.__globals__["current_platform"] = state.platform
     q, weights = types.SimpleNamespace(dtype="int8"), object()
-    assert indexer.forward_ppu(None, q, None, weights) == "sparse_ppu"
+    assert indexer.forward_cuda(None, q, None, weights) == "sparse_ppu"
     assert sparse_indexer.calls[0][3:7] == (q, None, None, weights)
     assert not hasattr(indexer, "_v41_int8_indexer")
 
 
-@pytest.mark.parametrize("dispatch", ["forward_ppu", "forward_native"])
+@pytest.mark.parametrize("dispatch", ["forward_cuda", "forward_native"])
 @pytest.mark.parametrize(
     "dtype,has_scale,fp4_cache",
     [

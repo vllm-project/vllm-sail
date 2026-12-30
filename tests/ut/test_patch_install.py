@@ -128,21 +128,20 @@ def test_performance_category_imports_with_vllm(installed_patches) -> None:
 
 @pytest.mark.requires_runtime
 def test_patches_actually_land(installed_patches) -> None:
-    """Assert each Phase-2 patch is present on its real upstream target."""
+    """Check live replacements and verify that core dispatch stays intact."""
     from vllm.model_executor.custom_op import CustomOp
     from vllm.platforms.interface import Platform
     from vllm.utils import import_utils
 
     from vllm_sail.patch.utils import PATCH_MARKER
 
-    # Additive predicates exist.
     assert hasattr(Platform, "is_ppu")
-    assert hasattr(CustomOp, "forward_ppu")
+    assert "forward_ppu" not in vars(CustomOp)
+    assert not getattr(CustomOp.dispatch_forward, PATCH_MARKER, None)
 
     # Replacements carry the marker recording what they replaced.
     assert getattr(import_utils.has_cutedsl, PATCH_MARKER, None) is not None
     assert getattr(import_utils.has_humming, PATCH_MARKER, None) is not None
-    assert getattr(CustomOp.dispatch_forward, PATCH_MARKER, None) is not None
 
 
 @pytest.mark.requires_runtime

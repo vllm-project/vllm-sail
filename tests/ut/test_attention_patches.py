@@ -122,15 +122,6 @@ _ATTENTION_TARGETS = (
         "vllm.v1.attention.ops.triton_decode_attention",
         "_decode_grouped_att_m_fwd",
     ),
-    ("vllm.model_executor.layers.sparse_attn_indexer", "SparseAttnIndexer.__init__"),
-    (
-        "vllm.model_executor.layers.sparse_attn_indexer",
-        "SparseAttnIndexer.forward_native",
-    ),
-    (
-        "vllm.model_executor.layers.sparse_attn_indexer",
-        "SparseAttnIndexer.forward_ppu",
-    ),
     (
         "vllm.model_executor.kernels.mhc.tilelang",
         "_hc_prenorm_gemm_outputs",
@@ -150,13 +141,19 @@ _ATTENTION_TARGETS = (
     ),
 )
 
-#: The fork's five forward_ppu overrides (mhc x4 + sparse attn indexer).
-_FORWARD_PPU_CLASSES = (
+_OOT_ATTENTION_CLASSES = (
     ("vllm.model_executor.layers.mhc", "MHCPreOp"),
     ("vllm.model_executor.layers.mhc", "MHCPostOp"),
-    ("vllm.model_executor.layers.mhc", "HCHeadOp"),
     ("vllm.model_executor.layers.mhc", "MHCFusedPostPreOp"),
     ("vllm.model_executor.layers.sparse_attn_indexer", "SparseAttnIndexer"),
+    (
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        "QwenGatedDeltaNetAttention",
+    ),
+    (
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        "ChunkGatedDeltaRule",
+    ),
 )
 
 
@@ -279,21 +276,25 @@ def test_attention_targets_installed_or_unimportable(
 
 
 @pytest.mark.requires_runtime
-def test_forward_ppu_overrides_exist_and_differ_from_default(installed) -> None:
-    """The five forward_ppu overrides exist and are not the CustomOp default."""
-    from vllm.model_executor.custom_op import CustomOp
+def test_attention_oot_classes_leave_upstream_methods_intact(installed) -> None:
+    from vllm.model_executor.custom_op import op_registry_oot
+    from vllm.platforms import current_platform
 
-    default = _unwrap(inspect.getattr_static(CustomOp, "forward_ppu"))
-    assert getattr(default, PATCH_MARKER, None), "CustomOp.forward_ppu not patched"
+    from vllm_sail.platform_utils import is_ppu
+    from vllm_sail.registry import custom_ops
 
-    for module_path, class_name in _FORWARD_PPU_CLASSES:
+    custom_ops.register()
+    for module_path, class_name in _OOT_ATTENTION_CLASSES:
         cls = getattr(importlib.import_module(module_path), class_name)
-        implementation = _unwrap(inspect.getattr_static(cls, "forward_ppu"))
-        assert implementation is not None, f"{class_name}.forward_ppu missing"
-        assert implementation is not default, (
-            f"{class_name}.forward_ppu is the CustomOp default, so the fork's "
-            "per-op override was never installed"
+        assert not hasattr(cls, "forward_ppu")
+        assert not any(
+            record.target.startswith(f"{module_path}.{class_name}.")
+            for record in installed
         )
+        if is_ppu(current_platform):
+            replacement = op_registry_oot[class_name]
+            assert issubclass(replacement, cls) and replacement is not cls
+            assert replacement.name == cls.name
 
 
 @pytest.mark.requires_runtime
@@ -352,23 +353,6 @@ def test_gdn_fused_decode_env_gate_both_ways(monkeypatch) -> None:
     assert ppu_envs.VLLM_PPU_FUSED_GDN_DECODE is True
     monkeypatch.setenv("VLLM_PPU_FUSED_GDN_DECODE", "true")
     assert ppu_envs.VLLM_PPU_FUSED_GDN_DECODE is True
-
-
-@pytest.mark.requires_runtime
-def test_gdn_chunk_backend_patched_when_target_importable(installed) -> None:
-    """ChunkGatedDeltaRule selects the current PLA/Triton prefill route."""
-    module_path = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
-    try:
-        gdn = importlib.import_module(module_path)
-    except ImportError:
-        pytest.skip("qwen_gdn target not importable in this environment")
-
-    implementation = _unwrap(
-        inspect.getattr_static(gdn.ChunkGatedDeltaRule, "__init__")
-    )
-    markers = getattr(implementation, PATCH_MARKER, None)
-    assert isinstance(markers, dict)
-    assert f"{module_path}.ChunkGatedDeltaRule.__init__" in markers
 
 
 @pytest.mark.requires_runtime
@@ -623,7 +607,6 @@ def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
         "vllm_sail.patch.enhancement.attention.mla_indexer",
         "vllm_sail.patch.enhancement.attention.triton_decode_attention",
         "vllm_sail.patch.enhancement.attention.sparse_attn_indexer",
-        "vllm_sail.patch.enhancement.attention.mhc",
         "vllm_sail.patch.enhancement.attention.mhc_tilelang",
         "vllm_sail.patch.enhancement.attention.kv_cache_interface",
         "vllm_sail.patch.enhancement.attention.packed_token_cache_split",

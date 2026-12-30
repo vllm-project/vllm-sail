@@ -29,6 +29,7 @@ def quant_patch(modules, monkeypatch):
     calls = []
 
     class QuantFP8:
+        register_oot = staticmethod(lambda cls: cls)
         use_per_token_if_dynamic = True
         static = False
         num_token_padding = None
@@ -55,9 +56,9 @@ def quant_patch(modules, monkeypatch):
     modules("vllm_sail", envs=envs)
     monkeypatch.setenv("VLLM_SAIL_OPT_PER_TOKEN_FP8", "1")
     monkeypatch.setenv("VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT", "0")
-    patched = _load("vllm_sail/patch/enhancement/fp8_quant.py")
-    assert provider.QuantFP8.forward_cuda is patched.forward_cuda
-    return QuantFP8(), platform, provider, native, calls
+    patched = _load("vllm_sail/registry/custom_ops/_fp8_quant.py")
+    assert provider.QuantFP8.forward_cuda is not patched.PPUQuantFP8.forward_cuda
+    return patched.PPUQuantFP8(), platform, provider, native, calls
 
 
 def test_per_token_dispatch_preserves_upper_bound(quant_patch):
@@ -250,8 +251,8 @@ def dispatch(monkeypatch):
     )
     module = NS(_FP8_DTYPE="e4m3")
     forward = function(
-        "vllm_sail/patch/enhancement/fp8_quant.py",
-        "forward_cuda",
+        "vllm_sail/registry/custom_ops/_fp8_quant.py",
+        "PPUQuantFP8.forward_cuda",
         {
             "current_platform": platform,
             "ppu_envs": envs,

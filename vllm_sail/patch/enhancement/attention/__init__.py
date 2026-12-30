@@ -12,9 +12,6 @@ Import order notes:
   (already imported by the parent package) but is otherwise independent.
 * ``sparse_mqa_indexer`` follows ``mla_indexer`` and ``indexer_topk`` so its
   constructors see PPU query rows and the SAIL DeepSelect capability checks.
-* The ``forward_ppu`` additions (``mhc``, ``sparse_attn_indexer``) rely on the
-  parent package's ``custom_op_dispatch`` having installed the dispatch reroute
-  first; the parent ``__init__`` guarantees that.
 * ``dsv41_swa_mxfp8_insert`` / ``dsv41_kv_insert_mxfp8`` replace the 584B
   writes of the fused V4.1 insert ops with the 528B MXFP8 Triton writer; they
   only fire when ``kv_mxfp8`` is set and the SWA cache is a 528B record, so
@@ -38,7 +35,6 @@ from vllm_sail.patch.enhancement.attention import (
     flashmla_backend,  # noqa: F401
     flashmla_sparse_backend,  # noqa: F401
     kv_cache_interface,  # noqa: F401
-    mhc,  # noqa: F401
     mhc_tilelang,  # noqa: F401
     mhc_delayed,  # noqa: F401
     mla_attention,  # noqa: F401

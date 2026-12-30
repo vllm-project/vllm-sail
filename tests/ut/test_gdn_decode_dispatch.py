@@ -110,7 +110,16 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
 
     supports = function(path, "supports_fused_mtp_decode", namespace)
 
-    class Layer:
+    oot = {}
+    pluggable = function(
+        upstream_source_root / "vllm/model_executor/custom_op.py",
+        "PluggableLayer",
+        dict(
+            nn=NS(Module=object), logger=NS(debug=lambda *a: None), op_registry_oot=oot
+        ),
+    )
+
+    class Layer(pluggable):
         def __init__(self, config, vllm_config, prefix=""):
             self.beta_scale = 1.0
             self.A_log = NS(dtype=torch.float32)
@@ -143,8 +152,25 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
         setattr(
             Layer, name, function(path, f"QwenGatedDeltaNetAttention.{name}", namespace)
         )
+
+    class Olmo(Layer):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.olmo = True
+
+    modules(
+        "vllm.model_executor.layers.mamba.gdn.olmo_gdn_linear_attn",
+        OlmoHybridGatedDeltaNetAttention=Olmo,
+    )
+    modules(
+        "vllm_sail.patch.enhancement.attention.gdn",
+        chunk_gated_delta_rule_init=lambda self: None,
+        forward_pla=lambda self: None,
+        _warmup_prefill_kernels=lambda self: None,
+    )
     provider = modules(
         "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        ChunkGatedDeltaRule=type("Chunk", (pluggable,), {}),
         QwenGatedDeltaNetAttention=Layer,
         supports_fused_mtp_decode=supports,
     )
@@ -158,8 +184,11 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
     }
     original_getters = env_module.environment_variables
     load_patch("vllm_sail/patch/enhancement/attention/gdn_decode.py")
+    load_patch("vllm_sail/registry/custom_ops/_gdn.py")
     return NS(
         layer=Layer,
+        olmo=Olmo,
+        oot=oot,
         env=env_module,
         torch=torch,
         platform=platform,
@@ -180,13 +209,7 @@ def gdn_provider(modules, monkeypatch, upstream_source_root):
 @pytest.mark.upstream_source
 @pytest.mark.parametrize(
     "attribute",
-    [
-        "environment_variables",
-        "compile_factors",
-        "__init__",
-        "_fused_gdn_decode_unsupported_reason",
-        "_can_use_fused_gdn_mtp_decode",
-    ],
+    ["environment_variables", "compile_factors"],
 )
 def test_decode_patches_record_originals_and_reject_reapplication(
     gdn_provider, attribute
@@ -194,18 +217,13 @@ def test_decode_patches_record_originals_and_reject_reapplication(
     from vllm_sail.patch.utils import PATCH_MARKER, patch
 
     f = gdn_provider
-    if attribute in ("environment_variables", "compile_factors"):
-        module, target = "vllm.envs", attribute
-        replacement = getattr(f.env, attribute)
-        original = (
-            f.original_getters
-            if attribute == "environment_variables"
-            else f.original_compile_factors
-        )
-    else:
-        module = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
-        target = f"QwenGatedDeltaNetAttention.{attribute}"
-        replacement, original = getattr(f.layer, attribute), f.originals[attribute]
+    module, target = "vllm.envs", attribute
+    replacement = getattr(f.env, attribute)
+    original = (
+        f.original_getters
+        if attribute == "environment_variables"
+        else f.original_compile_factors
+    )
     assert replacement is not original
     assert getattr(replacement, PATCH_MARKER)[f"{module}.{target}"] is original
     with pytest.raises(RuntimeError, match="already patched"):
@@ -215,6 +233,19 @@ def test_decode_patches_record_originals_and_reject_reapplication(
             reason="GDN lifecycle regression",
             remove_when="upstream registers platform GDN backends",
         )(lambda *a, **kw: None)
+
+
+@pytest.mark.upstream_source
+def test_gdn_oot_keeps_original_methods_and_olmo_initialization(gdn_provider):
+    f = gdn_provider
+    for name, original in f.originals.items():
+        assert getattr(f.layer, name) is original
+        assert getattr(f.oot["Layer"], name) is not original
+    qwen = f.layer(None, f.config)
+    olmo = f.olmo(None, f.config)
+    assert type(qwen) is f.oot["Layer"]
+    assert type(olmo) is f.oot["Olmo"] and olmo.olmo
+    assert olmo.gdn_decode_kernel == qwen.gdn_decode_kernel == "pla"
 
 
 @pytest.mark.upstream_source

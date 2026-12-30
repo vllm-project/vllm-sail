@@ -175,6 +175,32 @@ def test_general_hook_does_not_eagerly_validate_unused_step5_settings(
     assert getattr(envs, name) == "v2"
 
 
+def test_registry_registration_order_and_idempotency(monkeypatch):
+    events = []
+    names = (
+        "tuned_configs",
+        "custom_ops",
+        "linear_kernels",
+        "quant_config",
+        "renderers",
+        "step5_gate",
+        "simulated_router",
+        "moe_backends",
+    )
+    for name in names:
+        module = _module(
+            f"vllm_sail.registry.{name}", register=lambda name=name: events.append(name)
+        )
+        monkeypatch.setattr(registry_pkg, name, module, raising=False)
+    monkeypatch.setattr(registry_pkg, "_registered", False)
+    monkeypatch.setattr(registry_pkg, "_registration_error", None)
+
+    registry_pkg.register()
+    registry_pkg.register()
+
+    assert events == list(names)
+
+
 def test_registry_registration_fails_terminally_after_partial_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -191,6 +217,10 @@ def test_registry_registration_fails_terminally_after_partial_failure(
         "tuned_configs": _module(
             "vllm_sail.registry.tuned_configs",
             register=lambda: events.append("configs"),
+        ),
+        "custom_ops": _module(
+            "vllm_sail.registry.custom_ops",
+            register=lambda: events.append("custom_ops"),
         ),
         "linear_kernels": _module(
             "vllm_sail.registry.linear_kernels", register=register_linear
@@ -220,4 +250,4 @@ def test_registry_registration_fails_terminally_after_partial_failure(
     with pytest.raises(RuntimeError, match="previously failed"):
         registry_pkg.register()
 
-    assert events == ["configs", "linear"]
+    assert events == ["configs", "custom_ops", "linear"]

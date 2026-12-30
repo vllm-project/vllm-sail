@@ -8,17 +8,9 @@ from the package selector ``vllm.models.glm5next.sparse_indexer``, which picks
 class's ``forward_cuda`` calls CUDA DeepGEMM's fp8/fp4 MQA logits and the
 model's fp8 Triton kpool kernels unconditionally.
 
-PPU runs the same layer through a dedicated INT8 module function
-(``vllm_sail.attention.ops.mla_sparse_kpool``) registered as the
-``ppu_sparse_attn_indexer_kpool`` torch op, mirroring how the shared
-``SparseAttnIndexer`` is redirected to ``ppu_sparse_attn_indexer``:
-
-* ``forward_ppu`` -- additive. Unpacks the optional ``(q, q_scale)`` tuple and
-  calls the PPU op with the same arguments ``forward_cuda`` passes to the CUDA
-  module function, plus the tail-cache coordinates.
-* ``forward_native`` -- PPU redirects to ``forward_ppu`` so the disabled
-  custom-op path also uses the PPU implementation; other platforms delegate to
-  upstream. The enabled path is redirected by ``custom_op_dispatch``.
+The OOT subclass binds both enabled and disabled custom-op paths to
+the helpers below. It keeps upstream FP8 on M890 and uses the dedicated
+INT8 op on 810E.
 
 Do not import ``vllm.model_executor.layers.sparse_attn_indexer_kpool`` (or the
 legacy ``vllm.models.glm5next.nvidia.attention`` that uses it): it registers the
@@ -32,6 +24,8 @@ import inspect
 import sys
 
 import torch
+
+from vllm_sail.platform_utils import is_ppu
 
 try:
     from vllm.models.glm5next.nvidia import sparse_indexer as _kpool_indexer
@@ -89,38 +83,12 @@ _EXPECTED_CONSUMERS = (
 )
 
 
-_FORWARD_PPU_REASON = (
-    "PPU implementation of the kpool sparse-attention indexer, calling the "
-    "INT8 ppu_sparse_attn_indexer_kpool custom op registered by "
-    "vllm_sail.ops on PPUs without native fp8 (810E/SM80). fp8-capable "
-    "PPUs (890P/SM89) delegate to the upstream fp8 path. Upstream has no "
-    "forward_ppu; installed additively and reached through the "
-    "custom_op_dispatch patch (enabled path) or the forward_native "
-    "redirect (disabled path). The INT8 path rejects PCP and DCP before "
-    "cache access because distributed pool/tail input gathering and "
-    "global top-k merging are not implemented."
-)
-_FORWARD_PPU_REMOVE_WHEN = (
-    "upstream's kpool indexer grows a platform hook, or PPU stops overriding this op."
-)
-_FORWARD_NATIVE_REASON = (
-    "Fork-equivalent redirect: on PPU without native fp8 (810E/SM80) the "
-    "kpool indexer must use the INT8 op even when the CustomOp is "
-    "disabled, so forward_native dispatches to forward_ppu before the "
-    "CUDA branch; other platforms and fp8-capable PPUs (890P/SM89, which "
-    "keep the upstream fp8 path) delegate to the upstream implementation."
-)
-_FORWARD_NATIVE_REMOVE_WHEN = (
-    "upstream's forward_native grows a platform hook, or PPU stops overriding this op."
-)
-
-
 def fp8_mqa_logits(
     q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k,
     logits_dtype: torch.dtype = torch.float32,
 ):
     """Keep GLM's FP8 producers on SAIL's legacy FP8 scoring API."""
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_mqa_logits(
             q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, max_seqlen_k,
             logits_dtype=logits_dtype,
@@ -143,7 +111,7 @@ def fp8_paged_mqa_logits(
     max_model_len, logits_dtype: torch.dtype = torch.float32, indices=None,
 ):
     """Generate the FP8 schedule from the device-built per-query GLM rows."""
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_paged_mqa_logits(
             q, kv_cache, weights, context_lens, block_tables, schedule_metadata,
             max_model_len, logits_dtype=logits_dtype, indices=indices,
@@ -188,7 +156,7 @@ def forward_ppu(
     topk_backend: str = "auto",
 ):
     if not (
-        current_platform.is_ppu() and not current_platform.supports_fp8()
+        is_ppu(current_platform) and not current_platform.supports_fp8()
     ):
         # fp8-capable PPU (890P/SM89): keep the upstream fp8/fp4 kernels.
         # Forcing the INT8 port here would lose performance and depends on
@@ -206,8 +174,8 @@ def forward_ppu(
         }
         if "topk_backend" in _UPSTREAM_FORWARD_CUDA_KEYS:
             upstream_kwargs["topk_backend"] = topk_backend
-        return self.forward_cuda(
-            hidden_states, q_quant, k, weights, **upstream_kwargs
+        return _upstream_forward_cuda(
+            self, hidden_states, q_quant, k, weights, **upstream_kwargs
         )
 
     if getattr(self, "dcp_world_size", 1) != 1:
@@ -277,8 +245,8 @@ def forward_native(
     positions: torch.Tensor | None = None,
     topk_backend: str = "auto",
 ):
-    if current_platform.is_ppu() and not current_platform.supports_fp8():
-        return self.forward_ppu(
+    if is_ppu(current_platform) and not current_platform.supports_fp8():
+        return self.forward_cuda(
             hidden_states,
             q_quant,
             k,
@@ -336,17 +304,4 @@ if not _unavailable:
             ),
             remove_when="The upstream Kpool indexer selects a platform logits backend.",
         )(_replacement)
-    patch(
-        _MODULE,
-        "SparseAttnIndexerKpool.forward_ppu",
-        allow_missing=True,
-        reason=_FORWARD_PPU_REASON,
-        remove_when=_FORWARD_PPU_REMOVE_WHEN,
-    )(forward_ppu)
-    patch(
-        _MODULE,
-        "SparseAttnIndexerKpool.forward_native",
-        reason=_FORWARD_NATIVE_REASON,
-        remove_when=_FORWARD_NATIVE_REMOVE_WHEN,
-    )(forward_native)
     _check_live_consumer()

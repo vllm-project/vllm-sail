@@ -8,6 +8,23 @@ import pytest
 from tests.support.modules import load_patch
 
 
+def _register_kpool(modules, patch):
+    modules("vllm_sail.patch.enhancement.attention", sparse_attn_indexer_kpool=patch)
+    modules(
+        "vllm_sail.patch.enhancement.attention.sparse_attn_indexer",
+        sparse_attn_indexer_init=lambda self: None,
+        sparse_attn_indexer_forward_ppu=lambda self: None,
+        sparse_attn_indexer_forward_native=lambda self: None,
+    )
+    modules(
+        "vllm.model_executor.layers.sparse_attn_indexer",
+        SparseAttnIndexer=type(
+            "SparseAttnIndexer", (), {"register_oot": staticmethod(lambda cls: cls)}
+        ),
+    )
+    return load_patch("vllm_sail/registry/custom_ops/_sparse_indexer.py")
+
+
 @pytest.fixture
 def kpool(modules):
     def load(*, fp8=False):
@@ -30,6 +47,8 @@ def kpool(modules):
         modules("vllm_sail.ops")
 
         class Indexer:
+            register_oot = staticmethod(lambda cls: cls)
+
             def forward_native(self, *args, **kwargs):
                 raise AssertionError("INT8 redirect must reach the registered PPU path")
 
@@ -62,13 +81,14 @@ def kpool(modules):
         patch = load_patch(
             "vllm_sail/patch/enhancement/attention/sparse_attn_indexer_kpool.py"
         )
-        assert Indexer.forward_ppu is patch.forward_ppu
-        return Indexer, calls
+        registered = _register_kpool(modules, patch)
+        assert Indexer.forward_cuda is not patch.forward_ppu
+        return registered.PPUSparseAttnIndexerKpool, calls
 
     return load
 
 
-@pytest.mark.parametrize("method", ["forward_ppu", "forward_native"])
+@pytest.mark.parametrize("method", ["forward_cuda", "forward_native"])
 def test_int8_dcp_fails_before_accessing_or_mutating_cache(kpool, method):
     cls, calls = kpool()
     layer = cls()
@@ -78,7 +98,7 @@ def test_int8_dcp_fails_before_accessing_or_mutating_cache(kpool, method):
     assert calls == []
 
 
-@pytest.mark.parametrize("method", ["forward_ppu", "forward_native"])
+@pytest.mark.parametrize("method", ["forward_cuda", "forward_native"])
 def test_int8_pcp_fails_before_dtype_query_or_cache_access(kpool, method):
     cls, calls = kpool()
     layer = cls()
@@ -90,7 +110,7 @@ def test_int8_pcp_fails_before_dtype_query_or_cache_access(kpool, method):
     assert calls == []
 
 
-@pytest.mark.parametrize("method", ["forward_ppu", "forward_native"])
+@pytest.mark.parametrize("method", ["forward_cuda", "forward_native"])
 @pytest.mark.parametrize("requested,producer", [("fp32", "bf16"), ("bf16", "fp32")])
 def test_int8_dtype_mismatch_fails_before_cache_access(
     kpool, method, requested, producer
@@ -133,7 +153,7 @@ def test_int8_matching_dtype_preserves_inputs_and_tail_coordinates(kpool, dtype)
     )
     gate, ape, positions = object(), object(), object()
     assert (
-        layer.forward_ppu(
+        layer.forward_cuda(
             hidden,
             (q, scale),
             k,
@@ -177,7 +197,7 @@ def test_fp8_dcp_keeps_upstream_dispatch(kpool):
     cls, calls = kpool(fp8=True)
     layer = cls()
     layer.dcp_world_size = 2
-    assert layer.forward_ppu(*[object() for _ in range(4)], topk_backend="triton") == (
+    assert layer.forward_cuda(*[object() for _ in range(4)], topk_backend="triton") == (
         "upstream-fp8",
         2,
         "triton",
@@ -187,7 +207,7 @@ def test_fp8_dcp_keeps_upstream_dispatch(kpool):
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("method", ["forward_ppu", "forward_native", "forward"])
+@pytest.mark.parametrize("method", ["forward_cuda", "forward_native", "forward"])
 @pytest.mark.parametrize("dcp_world", [1, 2])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
@@ -253,6 +273,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         inspect=inspect,
         op_registry={},
         op_registry_oot={},
+        logger=NS(debug=lambda *args: None),
         get_cached_compilation_config=lambda: compilation,
         current_platform=platform,
         has_deep_gemm=lambda: True,
@@ -272,9 +293,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         namespace,
     )
     modules("vllm.model_executor.custom_op", CustomOp=base)
-    dispatcher = load_patch("vllm_sail/patch/enhancement/custom_op_dispatch.py")
-    assert base.dispatch_forward is dispatcher.dispatch_forward
-    assert base.forward_ppu is dispatcher.forward_ppu
+    dispatch = base.dispatch_forward
     cls = function(
         upstream_source_root / "vllm/models/glm5next/nvidia/sparse_indexer.py",
         "SparseAttnIndexerKpool",
@@ -297,8 +316,14 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
     installed = load_patch(
         "vllm_sail/patch/enhancement/attention/sparse_attn_indexer_kpool.py"
     )
-    assert cls.forward_ppu is installed.forward_ppu
-    assert cls.forward_native is installed.forward_native
+    registered = _register_kpool(modules, installed)
+    assert base.dispatch_forward is dispatch and not hasattr(base, "forward_ppu")
+    assert cls.forward_cuda is not installed.forward_ppu
+    assert cls.forward_native is not installed.forward_native
+    assert (
+        namespace["op_registry_oot"][cls.__name__]
+        is registered.PPUSparseAttnIndexerKpool
+    )
 
     class Cache:
         def __init__(self, prefix):
@@ -316,8 +341,9 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
 
     cache, tail, output = Cache("indexer"), Cache("tail"), object()
     layer = cls(cache, 128, "ue8m0", 4, 128, 16, 32, output, tail_cache=tail)
+    assert type(layer) is registered.PPUSparseAttnIndexerKpool
     assert layer._forward_method == (
-        layer.forward_ppu if enabled else layer.forward_native
+        layer.forward_cuda if enabled else layer.forward_native
     )
     assert compilation.enabled_custom_ops == ({cls.name} if enabled else set())
     assert compilation.disabled_custom_ops == (set() if enabled else {cls.name})
@@ -397,7 +423,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         assert pcp_layer._parallel_config is config.parallel_config
         assert pcp_layer.dcp_world_size == 1
         assert pcp_layer._forward_method == (
-            pcp_layer.forward_ppu if enabled else pcp_layer.forward_native
+            pcp_layer.forward_cuda if enabled else pcp_layer.forward_native
         )
         if fp8:
             assert (
