@@ -248,7 +248,7 @@ jobs:
       - name: Resolve PR Fast Sanity checkpoint
         id: mount-probe
         if: inputs.pr_mode
-        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
@@ -323,7 +323,7 @@ jobs:
 
       - name: Run recipe fast sanity on K8s PPU cluster
         id: recipe
-        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
