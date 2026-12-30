@@ -13,6 +13,17 @@ from typing import Any
 
 # Bound rendezvous and teardown separately from vLLM's (longer) ready timeout.
 SYNC_TIMEOUT = 120
+# The primary can still be inside chat, long prefill or streaming probes
+# when a headless server exits. Keep rendezvous and heartbeat timeouts short.
+PROBE_BUDGET = 180 + 180 + 60
+STORE_ERRORS = (RuntimeError, OSError)
+
+
+def _sync_failure(attempt, stage):
+    """Preserve the primary error and keep raw store diagnostics out of summaries."""
+    attempt.update(status="fail", sync_failed=True)
+    attempt.setdefault("sync_error", f"Fast Sanity {stage} failed")
+    attempt.setdefault("error", attempt["sync_error"])
 
 
 @dataclass
@@ -22,6 +33,7 @@ class FastSanityCluster:
     master_addr: str
     master_port: int
     store: Any
+    sync_error: str | None = None
     _heartbeats: dict[str, tuple[bytes, float]] = field(default_factory=dict)
 
     @classmethod
@@ -94,46 +106,105 @@ class FastSanityCluster:
             raise RuntimeError(f"Headless server exited with code {proc.returncode}")
 
     def stop(self, label, failed):
-        # Check every worker's health before stopping rank zero. Otherwise an
-        # orderly shutdown of the distributed engine can look like a peer crash.
-        if self.rank:
-            if failed:
-                self.store.set(f"{label}/failed/{self.rank}", "1")
-            self.store.set(f"{label}/ack/{self.rank}", "1")
-            self.store.get(f"{label}/shutdown")
-        else:
-            self.store.set(f"{label}/stop", "1")
-            try:
-                self.store.wait([f"{label}/ack/{i}" for i in range(1, self.nodes)])
-            finally:
-                self.store.set(f"{label}/shutdown", "1")
+        # Take the health snapshot before rank zero stops its server. A failed
+        # server can still have a healthy runner that participates in teardown.
+        try:
+            if self.rank:
+                if failed:
+                    self.store.set(f"{label}/failed/{self.rank}", "1")
+                self.store.set(f"{label}/ack/{self.rank}", "1")
+                self.store.wait(
+                    [f"{label}/shutdown"],
+                    timedelta(seconds=PROBE_BUDGET + 2 * SYNC_TIMEOUT),
+                )
+            else:
+                try:
+                    self.store.set(f"{label}/stop", "1")
+                    self.store.wait([f"{label}/ack/{i}" for i in range(1, self.nodes)])
+                finally:
+                    # Release healthy peers even when another pod disappeared.
+                    self.store.set(f"{label}/shutdown", "1")
+        except STORE_ERRORS:
+            self.sync_error = "shutdown synchronization"
+
+    def _send_log(self, label, log_path, attempt):
+        tail = b""
+        if log_path.is_file():
+            with log_path.open("rb") as stream:
+                stream.seek(max(0, log_path.stat().st_size - 128 * 1024))
+                tail = stream.read(128 * 1024)
+        if attempt["status"] != "pass":
+            tail += b"\n" + attempt["error"].encode()
+        if self.sync_error:
+            self.store.set(f"{label}/unconfirmed/{self.rank}", "1")
+        self.store.set(f"{label}/log/{self.rank}", tail)
+
+    def _collect_logs(self, label, log_path, attempt):
+        peers = range(1, self.nodes)
+        # Spend one timeout on all logs. Missing peers must not hide later logs.
+        try:
+            keys = [
+                f"{label}/log/{i}"
+                for i in peers
+                if not self.sync_error or self.store.check([f"{label}/ack/{i}"])
+            ]
+            if keys:
+                self.store.wait(keys)
+        except STORE_ERRORS:
+            _sync_failure(attempt, "log collection")
+        responders = []
+        with log_path.open("ab") as log:
+            for peer in peers:
+                key = f"{label}/log/{peer}"
+                try:
+                    if not self.store.check([key]):
+                        _sync_failure(attempt, f"worker {peer} cleanup")
+                        continue
+                    tail = self.store.get(key)
+                    responders.append(peer)
+                    log.write(f"\n--- Fast Sanity worker {peer} ---\n".encode())
+                    log.write(tail)
+                    if self.store.check([f"{label}/unconfirmed/{peer}"]):
+                        _sync_failure(attempt, f"worker {peer} cleanup")
+                    if self.store.check([f"{label}/failed/{peer}"]):
+                        attempt.update(status="fail", worker_failed=True)
+                        attempt.setdefault("error", f"Fast Sanity worker {peer} failed")
+                except STORE_ERRORS:
+                    _sync_failure(attempt, f"worker {peer} log collection")
+        return responders
 
     def collect(self, label, log_path, attempt):
-        """Join after cleanup and include bounded peer diagnostics in the allowed log."""
-        if self.rank:
-            tail = b""
-            if log_path.is_file():
-                with log_path.open("rb") as stream:
-                    stream.seek(max(0, log_path.stat().st_size - 128 * 1024))
-                    tail = stream.read(128 * 1024)
-            if attempt["status"] != "pass":
-                tail += b"\n" + attempt["error"].encode()
-            self.store.set(f"{label}/log/{self.rank}", tail)
-        else:
-            with log_path.open("ab") as log:
-                for peer in range(1, self.nodes):
-                    log.write(f"\n--- Fast Sanity worker {peer} ---\n".encode())
-                    log.write(self.store.get(f"{label}/log/{peer}"))
-                    if self.store.check([f"{label}/failed/{peer}"]):
-                        attempt.update(
-                            status="fail",
-                            error=f"Fast Sanity worker {peer} failed",
-                            worker_failed=True,
-                        )
-        verdict = self.broadcast(f"{label}/result", attempt)
-        # Keep the store alive until every peer has received the same result.
-        if self.rank:
-            self.store.set(f"{label}/received/{self.rank}", "1")
-        else:
-            self.store.wait([f"{label}/received/{i}" for i in range(1, self.nodes)])
-        return verdict
+        """Exchange the attempt only after each runner has cleaned up locally."""
+        if self.sync_error:
+            _sync_failure(attempt, self.sync_error)
+        try:
+            if self.rank:
+                self._send_log(label, log_path, attempt)
+                # Allow rank zero to finish cleanup and wait for other logs.
+                self.store.wait(
+                    [f"{label}/result"], timedelta(seconds=2 * SYNC_TIMEOUT)
+                )
+            else:
+                responders = self._collect_logs(label, log_path, attempt)
+            attempt = self.broadcast(f"{label}/result", attempt)
+            if self.rank:
+                self.store.set(f"{label}/received/{self.rank}", "1")
+            elif responders:
+                self.store.wait([f"{label}/received/{i}" for i in responders])
+        except STORE_ERRORS:
+            _sync_failure(attempt, "result synchronization")
+        return attempt
+
+    def confirm_retry(self, attempt):
+        """Only rank zero can release a retry after all result receipts arrive."""
+        if self.rank and attempt.get("sync_failed"):
+            return False
+        try:
+            if self.rank:
+                self.store.wait(["fast_2l/retry"], timedelta(seconds=2 * SYNC_TIMEOUT))
+            if self.broadcast("fast_2l/retry", not attempt.get("sync_failed")):
+                return True
+        except STORE_ERRORS:
+            pass
+        _sync_failure(attempt, "retry synchronization")
+        return False

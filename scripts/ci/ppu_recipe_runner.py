@@ -37,7 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
-from ppu_fast_sanity_cluster import FastSanityCluster  # noqa: E402
+from ppu_fast_sanity_cluster import PROBE_BUDGET, FastSanityCluster  # noqa: E402
 from ppu_recipe import (  # noqa: E402
     SINGLE_NODE_MAX_DEVICES_BY_HARDWARE,
     ValidationError,
@@ -137,10 +137,10 @@ def _stop_server(
     *,
     grace_s: float = 30.0,
     sig_state: dict[str, bool] | None = None,
-) -> None:
-    """Stop vLLM server and all surviving workers in its process group."""
+) -> bool:
+    """Stop the server group and report whether termination was confirmed."""
     if proc is None:
-        return
+        return True
     started = time.monotonic()
     deadline = started + grace_s
     # start_new_session=True sets pgid == proc.pid; workers may outlive the leader.
@@ -168,15 +168,19 @@ def _stop_server(
             pass
 
     # Unconditionally SIGKILL the process group even if leader already exited.
+    killed = True
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+    except ProcessLookupError:
         pass
+    except OSError:
+        killed = False
 
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        pass
+        return False
+    return killed
 
 
 def _install_sigterm_guard(state: dict[str, bool]) -> Any:
@@ -231,8 +235,6 @@ def _wait_server_ready(
     t0 = time.monotonic()
     deadline = t0 + timeout
     while time.monotonic() < deadline:
-        if cluster:
-            cluster.check_workers(label)
         if proc.poll() is not None:
             tail = (
                 log_path.read_text(encoding="utf-8", errors="replace")[-2500:]
@@ -246,6 +248,8 @@ def _wait_server_ready(
             text = log_path.read_text(encoding="utf-8", errors="replace")
             if FATAL_RE.search(text):
                 raise RuntimeError(f"fatal error in vllm serve log:\n{text[-2500:]}")
+        if cluster:
+            cluster.check_workers(label)
         if _probe_ready(port, expected_served_name):
             return round(time.monotonic() - t0, 3)
         time.sleep(3)
@@ -840,7 +844,17 @@ def _attempt_fast_sanity_once(
     log_path = results_dir / f"vllm_serve_{label}.log"
     proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
-    worker_failed = bool(cluster and cluster.rank)
+    # A worker may lose the result broadcast. Keep a complete local attempt
+    # so that it can still report a synchronization failure and exit cleanly.
+    attempt = {
+        "mode": label,
+        "layer_override": layer_override,
+        "status": "pass",
+        "cold_start_s": 0.0,
+        "eval_s": 0.0,
+        "config_digest": resolved["config_digest"],
+        "ppu_count": resolved["ppu_count"],
+    }
     with _sigterm_cleanup_guard() as sig_state:
         try:
             _record_phase("server_startup")
@@ -858,10 +872,8 @@ def _attempt_fast_sanity_once(
             if sig_state["terminated"]:
                 raise SystemExit(128 + signal.SIGTERM)
             if cluster and cluster.rank:
-                # Allow time for all three bounded probes after readiness.
-                cluster.serve_until_stop(label, proc, ready_timeout + 420)
-                worker_failed = False
-                return {"status": "pass"}
+                cluster.serve_until_stop(label, proc, ready_timeout + PROBE_BUDGET)
+                return attempt
             cold_start_s = _wait_server_ready(
                 proc,
                 log_path,
@@ -874,16 +886,11 @@ def _attempt_fast_sanity_once(
             _record_phase("chat_probe")
             t_eval0 = time.monotonic()
             probe_res = _send_chat_probe(port=port, served_name=base_name, probe=probe)
-            attempt = {
-                "mode": label,
-                "layer_override": layer_override,
-                "status": "pass",
-                "cold_start_s": cold_start_s,
-                "eval_s": round(time.monotonic() - t_eval0, 3),
-                "config_digest": resolved["config_digest"],
-                "ppu_count": resolved["ppu_count"],
-                "probe": probe_res,
-            }
+            attempt.update(
+                cold_start_s=cold_start_s,
+                eval_s=round(time.monotonic() - t_eval0, 3),
+                probe=probe_res,
+            )
             if "long_prefill_tokens" in probe:
                 attempt["long_prefill"] = _send_long_prefill_probe(
                     port=port,
@@ -911,24 +918,19 @@ def _attempt_fast_sanity_once(
                 raise RuntimeError("Primary server exited during Fast Sanity probes")
             return attempt
         except Exception as exc:
-            elapsed = round(time.monotonic() - t_start, 3)
-            return {
-                "mode": label,
-                "layer_override": layer_override,
-                "status": "fail",
-                "cold_start_s": elapsed,
-                "eval_s": 0.0,
-                "config_digest": resolved["config_digest"],
-                "ppu_count": resolved["ppu_count"],
-                "error": _sanitize_error_text(str(exc)),
-            }
+            if "probe" not in attempt:
+                attempt["cold_start_s"] = round(time.monotonic() - t_start, 3)
+            attempt.update(status="fail", error=_sanitize_error_text(str(exc)))
+            return attempt
         finally:
             try:
                 if cluster and not sig_state["terminated"]:
-                    cluster.stop(label, worker_failed)
+                    cluster.stop(label, attempt["status"] == "fail")
             finally:
                 sig_state["cleaning_up"] = True
-                _stop_server(proc, sig_state=sig_state)
+                stopped = _stop_server(proc, sig_state=sig_state)
+                if cluster and stopped is False:
+                    cluster.sync_error = "local server cleanup"
 
 
 def run_fast_sanity(
@@ -1042,7 +1044,7 @@ def run_fast_sanity(
         two_l = int(effective_layers if effective_layers is not None else 2)
         attempts.append(run_attempt("fast_2l", two_l, port))
     did_fallback = False
-    if not (attempts and attempts[-1].get("worker_failed")) and (
+    run_full = (
         layer_mode in {"full", "both"}
         or not attempts
         or (
@@ -1050,7 +1052,7 @@ def run_fast_sanity(
             and fallback_full
             and attempts[-1]["status"] != "pass"
             and (
-                "stream_probe" not in attempts[-1]
+                attempts[-1].get("stream_probe", {}).get("status") != "fail"
                 or (
                     dummy_weights
                     and attempts[-1].get("layer_override") is not None
@@ -1059,7 +1061,10 @@ def run_fast_sanity(
                 )
             )
         )
-    ):
+    )
+    if run_full and cluster and attempts:
+        run_full = cluster.confirm_retry(attempts[-1])
+    if run_full:
         did_fallback = bool(attempts) and layer_mode == "auto"
         attempts.append(run_attempt("fast_full", None, port + int(bool(attempts))))
 
@@ -1072,8 +1077,9 @@ def run_fast_sanity(
         ),
         None,
     )
-    worker_failure = next(
-        (item for item in terminal_attempts if item.get("worker_failed")), None
+    last = terminal_attempts[-1]
+    worker_failure = (
+        last if last.get("sync_failed") or last.get("worker_failed") else None
     )
     final_attempt = (
         worker_failure

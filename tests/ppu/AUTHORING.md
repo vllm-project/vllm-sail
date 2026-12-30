@@ -240,7 +240,10 @@ CI runners. Promotion follows three tiers:
    `NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT`. Reserve `MASTER_PORT + 1`
    for the coordination store. Rank 0 owns the probes and the single summary.
    Other ranks run headless and return bounded log tails in rank 0's
-   `vllm_serve_fast_*.log`. All ranks stop before a full-layer retry.
+   `vllm_serve_fast_*.log`. A server process can fail while its runner is
+   still healthy. A full-layer retry requires every runner to confirm cleanup
+   and receipt of the first result. If synchronization fails, rank 0 records
+   the failed attempt and retains available worker logs without retrying.
 
 3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
    Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
