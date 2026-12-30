@@ -28,6 +28,7 @@ def _deepgemm_hw_default() -> bool:
 
 
 BOOL_DEFAULTS = {
+    "DSV41_MHC_FP8": False,
     "DSV41_WV_O": False,
     "STRICT_COMPAT": False,
     "STEP5_MEGA_MOE_OVERLAP": True,

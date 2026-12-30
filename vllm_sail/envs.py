@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 # ---------------------------------------------------------------------------
 if TYPE_CHECKING:
     PPU_SDK: str = "/usr/local/PPU_SDK"
+    VLLM_SAIL_DSV41_MHC_FP8: bool = False
     VLLM_SAIL_DSV41_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
@@ -109,6 +110,7 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
+    VLLM_PPU_DSV41_MHC_FP8: bool = False
     VLLM_PPU_DSV41_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
@@ -452,6 +454,12 @@ def _sha1_commit_spec(
 
 
 ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
+    _bool_spec(
+        "VLLM_SAIL_DSV41_MHC_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Consume token FP8 outputs from the 1224 mHC ABI on verified target layers.",
+    ),
     _bool_spec(
         "VLLM_SAIL_DSV41_WV_O",
         section="DeepSeek V4.1",
