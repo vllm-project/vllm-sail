@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Allow sinks and FP8 for the PPU FA3 implementation."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from vllm.v1.attention.backends.flash_attn import (
+    FA4_SM90_FP8_HEAD_SIZES,
+    DeviceCapability,
+    FlashAttentionBackend,
+    flash_attn_supports_kv_cache_dtype,
+    get_flash_attn_version,
+    is_quantized_kv_cache,
+)
+
+if TYPE_CHECKING:
+    import torch
+    from vllm.config.cache import CacheDType
+
+
+class PPUFlashAttentionBackend(FlashAttentionBackend):
+    # Based on FlashAttentionBackend.supports_combination. Passing has_sink=False
+    # to super() would also disable sink-aware FP8 and mm_prefix validation.
+    @classmethod
+    def supports_combination(
+        cls,
+        head_size: int,
+        dtype: torch.dtype,
+        kv_cache_dtype: CacheDType | None,
+        block_size: int | None,
+        use_mla: bool,
+        has_sink: bool,
+        use_sparse: bool,
+        use_mm_prefix: bool,
+        device_capability: DeviceCapability,
+    ) -> str | None:
+        if (
+            device_capability == DeviceCapability(9, 0)
+            and kv_cache_dtype is not None
+            and is_quantized_kv_cache(kv_cache_dtype)
+            and head_size == 512
+        ):
+            if block_size is not None and block_size % 64 != 0:
+                return "SM90 d512 FP8 KV requires a block size divisible by 64"
+            if use_sparse:
+                return "SM90 d512 FP8 KV does not support block sparsity"
+        if has_sink and device_capability < DeviceCapability(9, 0):
+            # PPU MODIFICATION: begin
+            # PPU FA3 takes s_aux (sinks) through flash_attn_3.fwd; FA2 does not.
+            fa_version = get_flash_attn_version(
+                head_size=head_size, head_size_v=head_size, has_sinks=has_sink
+            )
+            if fa_version != 3:
+                return "sink not supported on compute capability < 9.0"
+            # PPU MODIFICATION: end
+        if (
+            use_mm_prefix
+            and kv_cache_dtype is not None
+            and is_quantized_kv_cache(kv_cache_dtype)
+            and device_capability == DeviceCapability(9, 0)
+        ):
+            return "SM90 FP8 KV with mm_prefix requires Triton"
+        if (
+            kv_cache_dtype is not None
+            and is_quantized_kv_cache(kv_cache_dtype)
+            and not flash_attn_supports_kv_cache_dtype(
+                kv_cache_dtype,
+                head_size=head_size,
+                head_size_v=getattr(cls, "head_size_v", None),
+                has_sinks=has_sink,
+            )
+        ):
+            head_sizes = ", ".join(map(str, FA4_SM90_FP8_HEAD_SIZES))
+            # PPU MODIFICATION: begin
+            return (
+                f"FP8 KV requires FA3 (SM90/PPU sm_89), FA4 with equal head sizes {head_sizes} "
+                "or 512 (SM90), or FA4 (SM100)."
+            )
+            # PPU MODIFICATION: end
+        if (
+            use_mm_prefix
+            and get_flash_attn_version(
+                head_size=head_size,
+                has_sinks=has_sink,
+            )
+            != 4
+        ):
+            return (
+                "mm_prefix (PrefixLM bidirectional attention) requires "
+                "FlashAttention v4, which does not resolve for this "
+                "head_size"
+            )
+        return None

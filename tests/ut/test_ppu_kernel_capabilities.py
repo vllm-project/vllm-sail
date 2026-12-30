@@ -1410,7 +1410,6 @@ def test_pla_prefill_preserves_dense_state_contract(
         (True, (8, 0), 3, False, None),
         (True, (8, 9), 3, True, None),
         (True, (8, 0), 2, False, "sink"),
-        (False, (8, 9), 3, False, "sink"),
         (True, (8, 0), 3, True, "FP8"),
     ],
 )
@@ -1434,8 +1433,8 @@ def test_fa_sink_combination_respects_ppu_fa3_and_fp8_gates(
         flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
         FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
-    load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
-    result = Backend.supports_combination(
+    plugin = load_patch("vllm_sail/attention/backends/flash_attn.py")
+    result = plugin.PPUFlashAttentionBackend.supports_combination(
         128, "bf16", "fp8" if fp8 else "auto", 16, False, True, False, False, arch
     )
     if expected is None:
@@ -1454,9 +1453,15 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
     """Full AST comparison normalizes only two declared PPU differences without refreshing the drift baseline."""
     combination = name == "supports_combination"
     module = "flash_attn" if combination else "fa_utils"
-    copied = definition(
-        ROOT / f"vllm_sail/patch/enhancement/attention/{module}.py", name
-    )
+    if combination:
+        copied = definition(
+            ROOT / "vllm_sail/attention/backends/flash_attn.py",
+            "PPUFlashAttentionBackend.supports_combination",
+        )
+    else:
+        copied = definition(
+            ROOT / f"vllm_sail/patch/enhancement/attention/{module}.py", name
+        )
     original = definition(
         upstream_source_root / f"vllm/v1/attention/backends/{module}.py",
         "FlashAttentionBackend." + name if combination else name,
@@ -1483,11 +1488,15 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
             assert len(local) == len(provider) == 1
             local[0].body = provider[0].body
     else:
+        assert (
+            ast.unparse(copied.body.pop(0))
+            == "from vllm_sail.platform_utils import is_ppu"
+        )
         ppu = [
             node
             for node in copied.body
             if isinstance(node, ast.If)
-            and ast.unparse(node.test) == "current_platform.is_ppu()"
+            and ast.unparse(node.test) == "is_ppu(current_platform)"
         ]
         assert len(ppu) == 1 and not ppu[0].orelse
         assert (
@@ -1582,7 +1591,7 @@ def test_real_fa_fp8_helper_preserves_q_and_v_dimensions_and_ppu_gate(
 def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
     modules, upstream_source_root, arch, q, v, kv, block, sparse, mm_prefix, expected
 ):
-    """Public call through real helper and bind_body; version selection is a boundary double and does not prove native FA support."""
+    """Exercise the subclass with the real FP8 helper and a fake FA version."""
     calls = []
     ppu = arch[0] == 8
 
@@ -1615,7 +1624,7 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         def supports_combination(cls, *args, **kwargs):
             return "original"
 
-    provider = modules(
+    modules(
         "vllm.v1.attention.backends.flash_attn",
         FlashAttentionBackend=Backend,
         current_platform=platform,
@@ -1625,8 +1634,8 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         flash_attn_supports_kv_cache_dtype=helper,
         FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
-    load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
-    result = Backend.supports_combination(
+    plugin = load_patch("vllm_sail/attention/backends/flash_attn.py")
+    result = plugin.PPUFlashAttentionBackend.supports_combination(
         q, "bf16", kv, block, False, False, sparse, mm_prefix, arch
     )
     if expected is None:
@@ -1638,7 +1647,7 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         assert calls == []
     elif kv == "fp8":
         assert calls[0]["head_size"] == q and calls[0]["head_size_v"] == v
-    assert Backend.supports_combination.__func__.__globals__ is provider.__dict__
+    assert Backend.supports_combination() == "original"
 
 
 @pytest.fixture

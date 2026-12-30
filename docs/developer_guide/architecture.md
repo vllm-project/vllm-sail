@@ -42,6 +42,12 @@ must be safe to call repeatedly within a process. Import caching alone does not
 provide this guarantee: registration has explicit guards, and incomplete work
 must not be marked successful.
 
+The general hook registers attention and MLA prefill backends by class path.
+This preserves the configured enum names and defers importing each backend
+until selection. For custom ops and pluggable layers, `register_oot` selects a
+SAIL subclass at construction. Keep the upstream dispatch method intact so
+it still honors disabled ops, compilation options and native fallbacks.
+
 Provider replacement must also account for consumers that imported a callable
 by value. When a patch changes a provider, test the final consumer path and any
 already-loaded aliases, including optional modules.
@@ -51,7 +57,8 @@ already-loaded aliases, including optional modules.
 | Path | Responsibility |
 | --- | --- |
 | [`vllm_sail/platform.py`](../../vllm_sail/platform.py) | PPU platform hooks and backend selection |
-| [`vllm_sail/registry`](../../vllm_sail/registry) | Kernel registration, quantization configs and MoE backend integration |
+| [`vllm_sail/registry`](../../vllm_sail/registry) | Custom ops, attention backends, linear kernels, quantization configs and MoE integration |
+| [`vllm_sail/triton_kernels`](../../vllm_sail/triton_kernels) | Triton kernel implementations and launch settings for the worker hook |
 | [`vllm_sail/attention`](../../vllm_sail/attention) | Attention adapters, FlashAttention shims and SDK integration |
 | [`vllm_sail/model_executor`](../../vllm_sail/model_executor) | PPU layers, online quantization, kernels and tuning data |
 | [`vllm_sail/models`](../../vllm_sail/models) | PPU model implementations, model-specific ops and registrations |

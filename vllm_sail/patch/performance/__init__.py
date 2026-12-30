@@ -6,11 +6,7 @@ Optimisations that PPU needs on top of upstream's code paths. Unlike the
 `enhancement` category, removing these does not break correctness — it costs
 performance.
 
-Contains `sparse_mla_fp8_prefill`: the model-independent opt-in
-flash_mla quantized (Q8/KV8 E4M3) sparse-MQA prefill kernel that replaces the
-FP8 mixed-batch decode call and the bf16 prefill kernel on the PPU
-FLASHMLA_SPARSE route;
-`mla_mqa_query_concat`: the absorbed MLA MQA query written straight into one
+Contains `mla_mqa_query_concat`: the absorbed MLA MQA query written straight into one
 token-major (B, N, L + R) bf16 buffer instead of a (nope, pe) tuple that every
 caller concatenates with `torch.cat`;
 `kimi_k3_dsa_front_end`: the Kimi K3.1 DSA front end passing the packed
@@ -24,7 +20,6 @@ Qwen4Exp/Qwen3.8-Flash-Next QSA sparse-attention split-K kernel;
 from vllm_sail.patch.performance import kimi_k3_dsa_front_end  # noqa: F401
 from vllm_sail.patch.performance import mla_mqa_query_concat  # noqa: F401
 from vllm_sail.patch.performance import qsa_select_config
-from vllm_sail.patch.performance import sparse_mla_fp8_prefill  # noqa: F401
 from vllm_sail.patch.performance import step5_dense_gemm
 from vllm_sail.patch.performance import step5_dsa  # noqa: F401
 from vllm_sail.patch.performance import step5_dsa_selector  # noqa: F401

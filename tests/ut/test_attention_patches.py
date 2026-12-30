@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Phase-4 attention and FLA patch modules.
 
-Runtime cases load vLLM through a fixture; the environment contract runs on CPU. Two vLLM targets are allowed to be unimportable in some test
-environments (``mla.prefill.flash_attn`` needs a GPU platform to pick an FA
-version; ``qwen_gdn_linear_attn`` needs ``compressed_tensors``). The patch
-modules skip themselves with a warning in that case, and
-:func:`test_unimportable_targets_are_skipped_not_faked` asserts that a skip is
-a skip — never a silent no-pass.
+Runtime cases load vLLM through a fixture. The environment contract runs on CPU.
+The optional qwen_gdn_linear_attn target requires compressed_tensors.
 """
 
 from __future__ import annotations
@@ -65,31 +61,6 @@ _ATTENTION_TARGETS = (
     ("vllm.v1.attention.ops.flashmla", "get_mla_metadata"),
     ("vllm.v1.attention.ops.flashmla", "get_mla_metadata_dense_fp8"),
     ("vllm.v1.attention.ops.flashmla", "flash_mla_with_kvcache_fp8"),
-    (
-        "vllm.v1.attention.backends.mla.flashmla",
-        "FlashMLABackend.supports_compute_capability",
-    ),
-    ("vllm.v1.attention.backends.mla.flashmla", "FlashMLAMetadataBuilder.__init__"),
-    (
-        "vllm.v1.attention.backends.mla.flashmla",
-        "FlashMLAMetadataBuilder._build_decode",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseBackend.supports_compute_capability",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseMetadataBuilder.__init__",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseImpl._fp8_flash_mla_kernel",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.prefill.flash_attn",
-        "FlashAttnPrefillBackend.__init__",
-    ),
     (
         "vllm.model_executor.layers.attention.mla_attention",
         "MLAAttention.reserve_profile_memory",
@@ -343,10 +314,7 @@ def test_unimportable_targets_are_skipped_not_faked(installed) -> None:
     registered or the target module genuinely fails to import here.
     """
     registry_targets = {record.target for record in installed}
-    for module_path in (
-        "vllm.v1.attention.backends.mla.prefill.flash_attn",
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    ):
+    for module_path in ("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",):
         patched = any(
             target.startswith(module_path + ".") for target in registry_targets
         )
@@ -576,9 +544,9 @@ def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
         "vllm_sail.patch.enhancement.attention",
         "vllm_sail.patch.enhancement.attention.fa_utils",
         "vllm_sail.patch.enhancement.attention.flashmla_ops",
-        "vllm_sail.patch.enhancement.attention.flashmla_backend",
-        "vllm_sail.patch.enhancement.attention.flashmla_sparse_backend",
-        "vllm_sail.patch.enhancement.attention.mla_prefill_flash_attn",
+        "vllm_sail.attention.backends.flashmla",
+        "vllm_sail.attention.backends.flashmla_sparse",
+        "vllm_sail.registry.attention_backends",
         "vllm_sail.patch.enhancement.attention.mla_attention",
         "vllm_sail.patch.enhancement.attention.mla_indexer",
         "vllm_sail.patch.enhancement.attention.sparse_attn_indexer",
@@ -604,23 +572,19 @@ def test_flash_attn_package_exports_the_ppu_api(installed) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_sparse_fp8_decode_patch_registration_contract(installed):
-    from vllm.v1.attention.backends.mla import flashmla_sparse as backend
+def test_sparse_fp8_decode_and_prefill_belong_to_the_subclass(installed):
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
 
-    from vllm_sail.patch.enhancement.attention import flashmla_sparse_backend as plugin
-    from vllm_sail.patch.utils import original_of, patch
+    from vllm_sail.attention.backends.flashmla_sparse import PPUFlashMLASparseBackend
 
-    target = "FlashMLASparseImpl._fp8_flash_mla_kernel"
-    full_target = f"{plugin._MODULE}.{target}"
-    replacement = backend.FlashMLASparseImpl._fp8_flash_mla_kernel
-    assert replacement is plugin.fp8_flash_mla_kernel
-    assert (
-        original_of(replacement, full_target) is plugin._upstream_fp8_flash_mla_kernel
+    impl = PPUFlashMLASparseBackend.get_impl_cls()
+    assert issubclass(impl, FlashMLASparseImpl)
+    assert impl._fp8_flash_mla_kernel is not FlashMLASparseImpl._fp8_flash_mla_kernel
+    assert impl._bf16_flash_mla_kernel is not FlashMLASparseImpl._bf16_flash_mla_kernel
+    assert impl.__init__ is not FlashMLASparseImpl.__init__
+    assert not any(
+        record.target.startswith(
+            "vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseImpl."
+        )
+        for record in installed
     )
-    with pytest.raises(RuntimeError, match="already patched"):
-        patch(
-            plugin._MODULE,
-            target,
-            reason="Exercise the sparse FP8 double-install guard.",
-            remove_when="This test completes.",
-        )(replacement)

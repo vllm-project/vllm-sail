@@ -20,6 +20,20 @@ INDEXER = "vllm.models.hy_v4_flash.nvidia.compressed_indexer"
 
 @pytest.fixture
 def installed_patch(modules):
+    class SinkBackend:
+        @classmethod
+        def supports_compute_capability(cls, capability):
+            return capability.major == 9
+
+        @staticmethod
+        def get_impl_cls():
+            return "sink kernel"
+
+    modules(
+        "vllm.models.hy_v4.nvidia.flashmla_sparse",
+        HYV4FlashMLASparseBackend=SinkBackend,
+    )
+
     class Attention:
         __init__ = Mock()
 
@@ -33,6 +47,25 @@ def installed_patch(modules):
     modules("vllm.platforms", current_platform=platform)
     plugin = load_patch(PATCH)
     return plugin, attention, indexer, original_init, original_forward, platform
+
+
+def test_hyv4_sink_backend_keeps_model_kernel(modules, installed_patch):
+    plugin, *_, platform = installed_patch
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+
+    assert HYV4FlashMLASparseBackend is plugin.PPUHYV4FlashMLASparseBackend
+    capability = NS(major=8)
+    assert not HYV4FlashMLASparseBackend.supports_compute_capability(capability)
+    platform.is_ppu = lambda: True
+    check = Mock(return_value=True)
+    modules(
+        "vllm_sail.attention.backends.flashmla_sparse",
+        PPUFlashMLASparseBackend=NS(supports_compute_capability=check),
+    )
+    assert HYV4FlashMLASparseBackend.supports_compute_capability(capability)
+    check.assert_called_once_with(capability)
+    assert HYV4FlashMLASparseBackend.get_impl_cls() == "sink kernel"
+    assert not plugin.HYV4FlashMLASparseBackend.supports_compute_capability(capability)
 
 
 def test_installation_preserves_provider_globals_and_originals(installed_patch):

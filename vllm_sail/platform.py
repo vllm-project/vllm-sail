@@ -51,7 +51,7 @@ def _retarget_dense_draft_backend(
 
     The dense FlashMLA now has an FP8 decode path on PPU -- the patched
     get_mla_metadata_dense_fp8 forwards to the sail get_mla_metadata, the
-    _build_decode patch attaches a lazy FlashMLASchedMeta, and
+    PPU metadata builder attaches a lazy FlashMLASchedMeta, and
     flash_mla_with_kvcache_fp8 folds the q/k scales into the sail dense kernel
     -- so the draft retargets to ``FLASHMLA``, the same native decoder the
     target model uses, instead of the previous ``TRITON_MLA`` fallback. Only the

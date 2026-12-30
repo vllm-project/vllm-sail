@@ -11,12 +11,11 @@ against explicit stubs, and no test imports torch, vllm or the real platform.
 
 from __future__ import annotations
 
-import sys
 import types
-from collections.abc import Callable
 
 import pytest
 
+from tests.support.modules import load_patch
 from tests.support.source import function
 
 CUTE_DSL = "vllm_sail/patch/enhancement/cute_dsl_router.py"
@@ -24,7 +23,7 @@ SAMPLER = "vllm_sail/patch/enhancement/flashinfer_sampler.py"
 ALLREDUCE = "vllm_sail/patch/enhancement/flashinfer_allreduce.py"
 KDA = "vllm_sail/patch/enhancement/attention/glm5next_kda.py"
 INDEXER = "vllm_sail/patch/enhancement/attention/indexer_topk.py"
-FLASHMLA = "vllm_sail/patch/enhancement/attention/flashmla_sparse_backend.py"
+FLASHMLA = "vllm_sail/attention/backends/flashmla_sparse.py"
 
 # Each case names itself after the platform the wrapper must distinguish.
 PLATFORMS = {
@@ -295,108 +294,63 @@ def _cap(major: int) -> types.SimpleNamespace:
     return types.SimpleNamespace(major=major, minor=0)
 
 
-def test_supports_compute_capability_ppu_majors() -> None:
-    for ppu, majors, majors_ok in (
-        (True, [8, 9, 10], True),
-        (True, [12], False),
-        (False, [8], False),
-        (False, [9], True),
-    ):
-        namespace = {
-            "current_platform": _Platform(ppu=ppu, capability=(8, 0)),
-            "_upstream_supports_compute_capability": (
-                lambda capability: capability.major == 9
-            ),
-        }
-        probe = function(FLASHMLA, "supports_compute_capability", namespace)
-        for major in majors:
-            assert probe(None, _cap(major)) is majors_ok, (ppu, major)
+@pytest.fixture
+def sparse_backend(modules):
+    class Backend:
+        @classmethod
+        def supports_combination(cls, *args):
+            return "upstream"
+
+    modules("torch")
+    modules("vllm.platforms.interface", DeviceCapability=tuple)
+    modules("vllm.utils.platform_utils", num_compute_units=lambda index: 1)
+    modules(
+        "vllm.v1.attention.backends.mla.flashmla_sparse",
+        FlashMLASparseBackend=Backend,
+        FlashMLASparseMetadataBuilder=object,
+        FlashMLASparseImpl=object,
+    )
+    return load_patch(FLASHMLA).PPUFlashMLASparseBackend
 
 
-def _combination(
-    platform: str, upstream: Callable[[object], str] = lambda *a: "upstream"
-):
-    namespace = {
-        "torch": types.SimpleNamespace(dtype=object()),
-        "current_platform": _platform(platform),
-        "_upstream_supports_combination": upstream,
-    }
-    method = function(FLASHMLA, "supports_combination", namespace)
-    return method
+def test_supports_compute_capability_ppu_majors(sparse_backend):
+    for major in (8, 9, 10):
+        assert sparse_backend.supports_compute_capability(_cap(major))
+    assert not sparse_backend.supports_compute_capability(_cap(12))
 
 
-def test_supports_combination_non_512_delegates() -> None:
-    for platform in PLATFORMS:
-        method = _combination(platform)
-        assert (
-            method(None, 256, "bf16", None, None, True, False, True, False, _cap(8))
-            == "upstream"
-        )
-
-
-def test_supports_combination_512_off_v900_major_delegates() -> None:
-    method = _combination("ppu-v900")
+@pytest.mark.parametrize("size,major", [(256, 8), (512, 9)])
+def test_supports_combination_delegates(sparse_backend, size, major):
     assert (
-        method(None, 512, "bf16", None, None, True, False, True, False, _cap(9))
+        sparse_backend.supports_combination(
+            size, "bf16", None, None, True, False, True, False, _cap(major)
+        )
         == "upstream"
     )
 
 
-def test_supports_combination_512_quantized_cache_rejected() -> None:
-    method = _combination("ppu-810e")
-    reason = method(None, 512, "bf16", "fp8", None, True, False, True, False, _cap(8))
+def test_supports_combination_512_quantized_cache_rejected(sparse_backend):
+    reason = sparse_backend.supports_combination(
+        512, "bf16", "fp8", None, True, False, True, False, _cap(8)
+    )
     assert reason is not None and "bf16 kv-cache" in reason
 
 
-def test_supports_combination_512_rope_free_gate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    method = _combination("ppu-810e")
-
-    def _config(rope_dim: int | None) -> types.ModuleType:
-        hf = (
-            types.SimpleNamespace(qk_rope_head_dim=rope_dim)
-            if rope_dim is not None
-            else object()
-        )
-        model_config = types.SimpleNamespace(hf_text_config=hf)
-        module = types.ModuleType("vllm.config")
-        module.get_current_vllm_config = lambda: types.SimpleNamespace(  # type: ignore[attr-defined]
-            model_config=model_config
-        )
-        return module
-
-    vllm_stub = types.ModuleType("vllm")
-    # Attribute-absent keeps the upstream default 64 (roped model) and is
-    # rejected: only an explicit qk_rope_head_dim == 0 marks a rope-free model.
-    for rope_dim, expect_none in ((0, True), (64, False), (None, False)):
-        module = _config(rope_dim)
-        monkeypatch.setitem(sys.modules, "vllm", vllm_stub)
-        monkeypatch.setitem(sys.modules, "vllm.config", module)
-        reason = method(
-            None, 512, "bf16", None, None, True, False, True, False, _cap(8)
-        )
-        assert (reason is None) is expect_none, rope_dim
+@pytest.mark.parametrize("rope_dim", [0, 64, None])
+def test_supports_combination_512_rope_free_gate(modules, sparse_backend, rope_dim):
+    # Missing qk_rope_head_dim defaults to 64. Only explicit zero is rope-free.
+    hf = types.SimpleNamespace()
+    if rope_dim is not None:
+        hf.qk_rope_head_dim = rope_dim
+    config = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(hf_text_config=hf)
+    )
+    modules("vllm.config", get_current_vllm_config=lambda: config)
+    reason = sparse_backend.supports_combination(
+        512, "bf16", None, None, True, False, True, False, _cap(8)
+    )
+    assert (reason is None) is (rope_dim == 0)
 
 
-def test_small_head_fast_path_off_on_ppu_everywhere() -> None:
-    upstream = lambda self, heads: heads == 8  # noqa: E731
-    for platform in PLATFORMS:
-        namespace = {
-            "current_platform": _platform(platform),
-            "_upstream_should_use_bf16_small_head_kernel": upstream,
-        }
-        method = function(FLASHMLA, "should_use_bf16_small_head_kernel", namespace)
-        if PLATFORMS[platform][0]:
-            assert method(None, 8) is False
-        else:
-            assert method(None, 8) is True
-
-
-def test_small_head_fast_path_none_upstream_stays_conservative() -> None:
-    namespace = {
-        "current_platform": _platform("cuda-sm90"),
-        "_upstream_should_use_bf16_small_head_kernel": None,
-    }
-    method = function(FLASHMLA, "should_use_bf16_small_head_kernel", namespace)
-    assert method(None, 8) is False
+def test_small_head_fast_path_off_on_ppu_everywhere(sparse_backend):
+    assert not sparse_backend.get_impl_cls()()._should_use_bf16_small_head_kernel(8)

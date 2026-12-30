@@ -179,6 +179,7 @@ def test_registry_registration_order_and_idempotency(monkeypatch):
     events = []
     names = (
         "tuned_configs",
+        "attention_backends",
         "custom_ops",
         "linear_kernels",
         "quant_config",
@@ -218,6 +219,10 @@ def test_registry_registration_fails_terminally_after_partial_failure(
             "vllm_sail.registry.tuned_configs",
             register=lambda: events.append("configs"),
         ),
+        "attention_backends": _module(
+            "vllm_sail.registry.attention_backends",
+            register=lambda: events.append("attention"),
+        ),
         "custom_ops": _module(
             "vllm_sail.registry.custom_ops",
             register=lambda: events.append("custom_ops"),
@@ -250,4 +255,4 @@ def test_registry_registration_fails_terminally_after_partial_failure(
     with pytest.raises(RuntimeError, match="previously failed"):
         registry_pkg.register()
 
-    assert events == ["configs", "custom_ops", "linear"]
+    assert events == ["configs", "attention", "custom_ops", "linear"]

@@ -12,7 +12,6 @@ import pytest
 from tests.support.modules import load_patch
 from tests.support.source import (
     ROOT,
-    assert_accepts_upstream_keywords,
     definition,
     function,
 )
@@ -96,10 +95,7 @@ def test_sparse_encoding_adapter_is_wired_only_inside_ppu_branch():
 
 @pytest.mark.parametrize(
     "patch_module,upstream_module",
-    (
-        ("flashmla_backend", "vllm.v1.attention.backends.mla.flashmla"),
-        ("flashmla_ops", "vllm.v1.attention.ops.flashmla"),
-    ),
+    (("flashmla_ops", "vllm.v1.attention.ops.flashmla"),),
 )
 def test_flashmla_expected_patch_targets_match_declarations(
     patch_module, upstream_module
@@ -163,52 +159,32 @@ def test_flashmla_consumer_inventory_against_source_without_vllm_imports(
     assert discovered == expected
 
 
-_SPARSE_PATCH = "vllm_sail/patch/enhancement/attention/flashmla_sparse_backend.py"
+_SPARSE = "vllm_sail/attention/backends/flashmla_sparse.py"
+_FP8_METHOD = "PPUFlashMLASparseImpl._fp8_flash_mla_kernel"
 
 
-def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
-    """Exercise decorators too: extracting function bodies misses startup errors."""
-
-    class Backend:
-        @classmethod
-        def supports_compute_capability(cls, capability):
-            return True
-
-        @classmethod
-        def supports_combination(cls, *args):
-            return None
-
-    class Builder:
-        def __init__(self, *args):
-            pass
-
+def test_sparse_backend_keeps_upstream_class_and_hooks(modules):
     class Impl:
         def _fp8_flash_mla_kernel(self, *args, **kwargs):
             pass
-
-        # The strict (no allow_missing) BF16 small-head patch binds this
-        # pinned-upstream hook at install; the stub models the pinned
-        # mainline where it exists.
-        def _should_use_bf16_small_head_kernel(self, *args, **kwargs):
-            return False
 
     original = Impl._fp8_flash_mla_kernel
     modules("torch")
     modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: True))
     modules("vllm.platforms.interface", DeviceCapability=SimpleNamespace)
     modules("vllm.utils.platform_utils", num_compute_units=lambda index: 1)
-    backend = modules(
+    modules(
         "vllm.v1.attention.backends.mla.flashmla_sparse",
-        FlashMLASparseBackend=Backend,
-        FlashMLASparseMetadataBuilder=Builder,
+        FlashMLASparseBackend=object,
+        FlashMLASparseMetadataBuilder=object,
         FlashMLASparseImpl=Impl,
     )
-    plugin = load_patch(_SPARSE_PATCH)
-    target = f"{backend.__name__}.FlashMLASparseImpl._fp8_flash_mla_kernel"
-    replacement = Impl._fp8_flash_mla_kernel
-    assert replacement is plugin.fp8_flash_mla_kernel
-    assert patch_utils_module.original_of(replacement, target) is original
-    assert target in {record.target for record in patch_utils_module.PATCH_REGISTRY}
+    plugin = load_patch(_SPARSE)
+    impl = plugin.PPUFlashMLASparseBackend.get_impl_cls()
+    assert impl is plugin.PPUFlashMLASparseImpl
+    assert issubclass(impl, Impl)
+    assert impl._fp8_flash_mla_kernel is not original
+    assert Impl._fp8_flash_mla_kernel is original
 
 
 @pytest.mark.parametrize("heads", [1, 8, 16, 32, 48, 64, 96, 128])
@@ -221,7 +197,6 @@ def test_ppu_sparse_fp8_decode_forwards_native_query_without_padding(heads, quer
     lse = SimpleNamespace(shape=(2, heads, query_len))
     result = (output, lse)
     provider = Mock(return_value=result)
-    upstream = Mock(side_effect=AssertionError("PPU must bypass GPU head padding"))
     uint8 = object()
     cache_view = object()
     cache = Mock()
@@ -235,15 +210,11 @@ def test_ppu_sparse_fp8_decode_forwards_native_query_without_padding(heads, quer
     impl = SimpleNamespace(softmax_scale=0.125, fp8_decode_padded_heads=64)
     state = vars(impl).copy()
     forward = function(
-        _SPARSE_PATCH,
-        "fp8_flash_mla_kernel",
+        _SPARSE,
+        _FP8_METHOD,
         {
-            "current_platform": SimpleNamespace(is_ppu=lambda: True),
             "torch": SimpleNamespace(uint8=uint8),
-            "_flashmla_sparse_backend": SimpleNamespace(
-                flash_mla_with_kvcache=provider
-            ),
-            "_upstream_fp8_flash_mla_kernel": upstream,
+            "sparse": SimpleNamespace(flash_mla_with_kvcache=provider),
         },
     )
     assert forward(impl, query, cache, indices, metadata) is result
@@ -262,41 +233,18 @@ def test_ppu_sparse_fp8_decode_forwards_native_query_without_padding(heads, quer
         softmax_scale=0.125,
         topk_length=None,
     )
-    upstream.assert_not_called()
-
-
-@pytest.mark.parametrize("has_topk_length", [False, True])
-def test_non_ppu_sparse_fp8_decode_delegates_unchanged(has_topk_length):
-    result = object()
-    upstream = Mock(return_value=result)
-    forward = function(
-        _SPARSE_PATCH,
-        "fp8_flash_mla_kernel",
-        {
-            "current_platform": SimpleNamespace(is_ppu=lambda: False),
-            "_upstream_fp8_flash_mla_kernel": upstream,
-        },
-    )
-    args = tuple(object() for _ in range(5))
-    lengths = object() if has_topk_length else None
-    assert forward(*args, topk_length=lengths) is result
-    upstream.assert_called_once_with(*args, topk_length=lengths)
 
 
 @pytest.mark.upstream_source
-def test_sparse_fp8_decode_patch_preserves_upstream_call_contract(upstream_source_root):
-    assert_accepts_upstream_keywords(
-        "attention/flashmla_sparse_backend",
-        "fp8_flash_mla_kernel",
-        upstream_source_root,
-        "v1/attention/backends/mla/flashmla_sparse",
-        "FlashMLASparseImpl._fp8_flash_mla_kernel",
-    )
+def test_sparse_fp8_decode_preserves_upstream_call_contract(upstream_source_root):
     upstream = definition(
         upstream_source_root / "vllm/v1/attention/backends/mla/flashmla_sparse.py",
         "FlashMLASparseImpl._fp8_flash_mla_kernel",
     )
-    replacement = definition(ROOT / _SPARSE_PATCH, "fp8_flash_mla_kernel")
+    replacement = definition(ROOT / _SPARSE, _FP8_METHOD)
+    assert ast.unparse(replacement.args) == ast.unparse(upstream.args).replace(
+        "FlashMLASparseMetadata.", "sparse.FlashMLASparseMetadata."
+    )
     original_call = next(
         node
         for node in ast.walk(upstream)
@@ -316,9 +264,9 @@ def test_sparse_fp8_decode_patch_preserves_upstream_call_contract(upstream_sourc
     assert not original_call.args and not replacement_call.args
     # PPU resolves both providers on the backend module so lazy op rebinding
     # remains effective. Ignore only that namespace qualification.
-    assert ast.unparse(replacement_call).replace(
-        "_flashmla_sparse_backend.", ""
-    ) == ast.unparse(original_call)
+    assert ast.unparse(replacement_call).replace("sparse.", "") == ast.unparse(
+        original_call
+    )
 
 
 def test_ppu_sparse_fp8_decode_refreshes_length_dependent_schedule():
@@ -326,12 +274,11 @@ def test_ppu_sparse_fp8_decode_refreshes_length_dependent_schedule():
     get_metadata = Mock(side_effect=[(schedule, None) for schedule in schedules])
     provider = Mock(return_value=(object(), object()))
     forward = function(
-        _SPARSE_PATCH,
-        "fp8_flash_mla_kernel",
+        _SPARSE,
+        _FP8_METHOD,
         {
-            "current_platform": SimpleNamespace(is_ppu=lambda: True),
             "torch": SimpleNamespace(uint8=object()),
-            "_flashmla_sparse_backend": SimpleNamespace(
+            "sparse": SimpleNamespace(
                 flash_mla_with_kvcache=provider, get_mla_metadata=get_metadata
             ),
         },
