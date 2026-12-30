@@ -191,10 +191,11 @@ are required even when `tokenizer-compat/tokenizer.json` is present.
 | --- | --- | ---: | ---: |
 | Prefill | One fresh prompt of 2K, 4K, 16K, 32K, 64K or 100K | 102400 | 1 |
 | Decode, mixed, cached and chunked | BS 1, 8 or 32 for decode. Mixed adds a 2K prompt. Cached and chunked add 256 and 1,024 tokens respectively at BS1. | 4096 | 33 |
-| Verify | BS 1, 8 or 32 with four target tokens per request | 256 | 32 |
+| Verify | BS 1, 8 or 32 at 32K and BS 1 or 8 at 128K, with four target tokens per request | 256 | 32 |
 
-Qualify 32K and 128K histories separately. For example, `8*4@32772:3`
-verifies three drafts and one current token on each of eight requests.
+One TP1 job runs 27 cases across three launches (6, 16 and 5 cases).
+At 128K, MTP3 verification at BS32 required 3,841 KV blocks and the engine
+had 3,416 available. Decode and mixed both fit at BS32 with the same history.
 Check the single worker's `graph_events` timings before promoting baselines.
 
 ## Measure capacity and promote baselines

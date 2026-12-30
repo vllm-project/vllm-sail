@@ -57,6 +57,8 @@ def test_qwen4_tp1_matrix(monkeypatch):
         expected = standard_shapes(
             scenario, dp=1, drafts=3, cached=256, dep_budget=None, tp_prefill=PREFILL
         )
+        if verify:
+            del expected["verify_bs32_ctx128k"]
         actual = recipe.light_perf_cases(resolved)
         assert actual == {key: f"{key}={shape}" for key, shape in expected.items()}
         cases[name] = list(actual)
@@ -75,6 +77,7 @@ def test_qwen4_tp1_matrix(monkeypatch):
     assert json.loads(job["preset_cases"]) == cases
     launches = runner._group_commands(plans)
     assert [g["presets"] for g in launches] == [names[:1], names[1:-1], names[-1:]]
+    assert [g["argv"].count("--case") for g in launches] == [6, 16, 5]
     assert all("--nproc-per-node=1" in g["argv"] for g in launches)
 
 

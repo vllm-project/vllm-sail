@@ -173,6 +173,7 @@ presets:
       --output-json, forward.json
     ]
   # MTP3 verifies one current token and three draft tokens per request.
+  # At 128K history, BS32 exceeds the single M890 KV block budget.
   TP_verify:
     <<: *tp_decode_only
     select:
@@ -195,6 +196,5 @@ presets:
       --case, "verify_bs32_ctx32k=32*4@32772:3",
       --case, "verify_bs1_ctx128k=4@131076:3",
       --case, "verify_bs8_ctx128k=8*4@131076:3",
-      --case, "verify_bs32_ctx128k=32*4@131076:3",
       --output-json, forward.json
     ]
