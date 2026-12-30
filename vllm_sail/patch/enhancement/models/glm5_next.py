@@ -33,6 +33,7 @@ import torch
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _PROVIDER = "vllm.models.glm5next.nvidia.ops.kpool_compress"
 # ``common.attention`` is the live consumer. The legacy
@@ -92,7 +93,7 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     original = getattr(fwht128_quant_fp8, PATCH_MARKER)[
         f"{_PROVIDER}.fwht128_quant_fp8"
     ]
-    if current_platform.is_ppu() and not current_platform.supports_fp8():
+    if is_ppu(current_platform) and not current_platform.supports_fp8():
         from vllm_sail.models.glm5_next.ops.kpool_quant import (
             fwht128_quant_int8,
         )
@@ -107,7 +108,7 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def init_mega_moe_experts(self, vllm_config, config, quant_config, prefix):
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         if not vllm_config.parallel_config.enable_expert_parallel:
             raise NotImplementedError("GLM PPU MegaMoE requires expert parallel.")
         from vllm_sail.models.glm_mega_moe import initialize_mega_moe
@@ -121,7 +122,7 @@ def init_mega_moe_experts(self, vllm_config, config, quant_config, prefix):
 
 def moe_forward(self, hidden_states, already_sequence_parallel=False):
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu() and self.use_mega_moe:
+    if is_ppu(current_platform) and self.use_mega_moe:
         from vllm_sail.models.glm_mega_moe import forward_mega_moe
 
         return forward_mega_moe(

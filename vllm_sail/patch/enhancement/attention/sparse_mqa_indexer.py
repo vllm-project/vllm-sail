@@ -20,6 +20,7 @@ from vllm.v1.attention.backends.mla import sparse_indexer as _metadata
 from vllm_sail.attention.ops import sparse_mqa as _sail
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _REASON = "PPU M890 uses SAIL sparse MXFP4 logits and DeepSelect through the upstream interface."
 _REMOVE_WHEN = "The sparse indexer exposes platform capability and DeepGEMM provider hooks."
@@ -53,8 +54,10 @@ def sparse_mqa_indexer_init(
     candidate_block_size: int,
 ):
     # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+
     super(SparseMQAIndexer, self).__init__()
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from vllm_sail.attention.ops.sparse_mqa import check_sparse_indexer_support
 
         check_sparse_indexer_support(get_current_vllm_config())
@@ -100,6 +103,8 @@ def sparse_metadata_builder_init(
     **kwargs,
 ) -> None:
     # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+
     super(DeepseekV41SparseIndexerMetadataBuilder, self).__init__(
         kv_cache_spec, layer_names, vllm_config, device, **kwargs
     )
@@ -115,7 +120,7 @@ def sparse_metadata_builder_init(
             "such as DeepSeek-V4.1."
         )
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from vllm_sail.attention.ops.sparse_mqa import check_sparse_indexer_support
 
         check_sparse_indexer_support(vllm_config)
@@ -168,7 +173,7 @@ def sparse_metadata_builder_init(
     # row were this wide.
     self.min_split_seq_len = (num_sparse_cols * 2 + 3) // 4
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # SAIL returns a logical-width view over 512-column-aligned BF16
         # rows. Budget the physical stride, including for narrow candidates.
         padded_cols = (num_sparse_cols + 511) // 512 * 512
@@ -215,7 +220,7 @@ _REDIRECTED = {
 def _dispatch(original, replacement):
     @functools.wraps(original)
     def wrapped(*args, **kwargs):
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return replacement(*args, **kwargs)
         return original(*args, **kwargs)
 

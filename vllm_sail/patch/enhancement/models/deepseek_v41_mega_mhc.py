@@ -25,6 +25,7 @@ from vllm.platforms import current_platform
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 from vllm_sail.utils import deep_gemm as ppu_deep_gemm
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger("vllm.vllm_sail.deepseek_v41_mega_mhc")
 # The logger name is deliberately under vLLM's ``vllm.*`` namespace: vLLM only
@@ -101,7 +102,7 @@ def _ppu_mega_mhc_supported(hidden_size: int, hc_mult: int) -> bool:
     ),
 )
 def is_mega_mhc_supported(hidden_size: int, hc_mult: int) -> bool:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _ppu_mega_mhc_supported(hidden_size, hc_mult)
     original = getattr(is_mega_mhc_supported, PATCH_MARKER)[
         f"{_MODULE}.is_mega_mhc_supported"
@@ -123,7 +124,7 @@ def is_mega_mhc_supported(hidden_size: int, hc_mult: int) -> bool:
     ),
 )
 def mega_mhc(*args: Any, **kwargs: Any) -> None:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         logger.info_once(
             "DSV4.1 mHC: running the PPU Mega mHC kernel.",
             scope="global",
@@ -157,7 +158,7 @@ def can_use_mega_mhc(
     norm_weight: torch.Tensor | None,
     capture_aux: bool,
 ) -> bool:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # Resolved lazily: the dispatcher module holds this symbol by value,
         # so the lookup has to happen after the gate patch is installed.
         from vllm.models.deepseek_v41.nvidia.ops.mega_mhc import (

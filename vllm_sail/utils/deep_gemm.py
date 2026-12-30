@@ -25,6 +25,7 @@ from vllm.utils.import_utils import has_deep_gemm as _has_deep_gemm
 from vllm.utils.math_utils import cdiv
 
 import vllm_sail.envs as ppu_envs
+from vllm_sail.platform_utils import is_ppu
 
 
 @torch.compiler.assume_constant_result
@@ -181,7 +182,7 @@ def is_deep_gemm_supported() -> bool:
     """Return `True` if DeepGEMM is supported on the current platform.
     Currently, only Hopper and Blackwell GPUs are supported.
     """
-    is_supported_arch = current_platform.is_ppu()
+    is_supported_arch = is_ppu(current_platform)
     return envs.VLLM_USE_DEEP_GEMM and has_deep_gemm() and is_supported_arch
 
 
@@ -1619,7 +1620,7 @@ def should_use_deepgemm_for_fp8_linear(
 
 @functools.cache
 def _is_ppu_15() -> bool:
-    return current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+    return is_ppu(current_platform) and current_platform.is_device_capability((8, 9))
 
 
 @torch.compiler.assume_constant_result
@@ -1639,7 +1640,7 @@ def is_ppu_15() -> bool:
 # probes fail closed so an early import (platform not yet PPU-aware, no
 # device) only disables the DeepGEMM path, never breaks eager execution.
 try:
-    _BF16_DENSE_DEEPGEMM_AVAILABLE = bool(current_platform.is_ppu() and has_deep_gemm())
+    _BF16_DENSE_DEEPGEMM_AVAILABLE = bool(is_ppu(current_platform) and has_deep_gemm())
 except Exception:
     _BF16_DENSE_DEEPGEMM_AVAILABLE = False
 
@@ -1656,7 +1657,7 @@ def is_ppu_17() -> bool:
     Exact match: NVIDIA SM90 and the other PPU generations must not hit the
     1.7-only branches.
     """
-    return current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+    return is_ppu(current_platform) and current_platform.is_device_capability((9, 0))
 
 
 @functools.cache
@@ -1701,7 +1702,7 @@ def bf16_dense_deepgemm_available() -> bool:
     """Platform + API half of the BF16 dense DeepGEMM gate."""
     if not bf16_dense_deepgemm_enabled():
         return False
-    if not (current_platform.is_ppu() and has_deep_gemm()):
+    if not (is_ppu(current_platform) and has_deep_gemm()):
         return False
     if is_ppu_15():
         return True
@@ -1734,7 +1735,7 @@ def bf16_dense_deepgemm_weight_ok(weight: torch.Tensor) -> bool:
 # probes above: an early import only disables the V900 DeepGEMM path.
 try:
     _IS_PPU_17 = bool(
-        current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+        is_ppu(current_platform) and current_platform.is_device_capability((9, 0))
     )
 except Exception:
     _IS_PPU_17 = False

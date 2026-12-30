@@ -16,6 +16,7 @@ import pytest
 from tests.support.modules import load_patch
 from tests.support.source import ROOT, definition, function
 from vllm_sail.native import hgml
+from vllm_sail.platform_utils import is_ppu
 
 
 @pytest.mark.upstream_source
@@ -96,6 +97,9 @@ def platform_classes(monkeypatch):
         def is_cuda(self):
             return self._enum is cuda_enum
 
+        def is_sleep_mode_available(self):
+            return False
+
     modules = {
         "torch": types.SimpleNamespace(
             cuda=types.SimpleNamespace(
@@ -125,6 +129,7 @@ def platform_classes(monkeypatch):
     spec = importlib.util.spec_from_file_location("_ppu_identity_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    assert module.is_ppu is is_ppu
 
     return module.PPUPlatform, CudaPlatformBase
 
@@ -152,9 +157,58 @@ def test_ppu_identity_exists_before_general_patches(platform_classes):
     assert CudaPlatformBase.get_hisparse_backend_cls() is not None
     assert platform.get_hisparse_backend_cls() is None
     assert PPUPlatform.get_hisparse_backend_cls() is None
-    # The upstream predicate may be installed later in the plugin lifecycle.
-    CudaPlatformBase.is_ppu = lambda self: False
-    assert platform.is_ppu() is True
+    assert is_ppu(platform) is True
+    assert "is_ppu" not in vars(CudaPlatformBase)
+    assert is_ppu(CudaPlatformBase()) is False
+    assert platform.is_sleep_mode_available() is True
+    assert CudaPlatformBase().is_sleep_mode_available() is False
+
+
+def test_platform_helper_resolves_current_platform_lazily(platform_classes, modules):
+    class CUDA:
+        device_name = "cuda"
+
+        def __getattr__(self, name):
+            pytest.fail(f"Unexpected platform fallback for {name}")
+
+    platforms = modules("vllm.platforms", current_platform=CUDA())
+    assert is_ppu() is False
+    platforms.current_platform = platform_classes[0]()
+    assert is_ppu() is True
+    assert is_ppu(CUDA()) is False
+
+
+def test_platform_helper_checks_explicit_predicates(platform_classes, monkeypatch):
+    from unittest.mock import Mock
+
+    predicate = Mock(return_value=True)
+    platform = types.SimpleNamespace(device_name="cuda", is_ppu=predicate)
+    assert is_ppu(platform) is False
+    predicate.assert_not_called()
+    platform.device_name = "ppu"
+    assert is_ppu(platform) is True
+    predicate.assert_called_once_with()
+    ppu, _ = platform_classes
+    monkeypatch.setattr(ppu, "is_ppu", classmethod(lambda cls: False))
+    assert is_ppu(ppu()) is False
+
+
+def test_sail_does_not_require_a_base_platform_predicate():
+    import ast
+
+    direct_calls = []
+    for path in (ROOT / "vllm_sail").rglob("*.py"):
+        source = path.read_text()
+        if ".is_ppu" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "is_ppu"
+            ):
+                direct_calls.append(f"{path.relative_to(ROOT)}:{node.lineno}")
+    assert not direct_calls
 
 
 def test_management_queries_are_lazy(platform_classes, monkeypatch):

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.source import platform_imports
 from vllm_sail import envs
 
 PATH = (
@@ -24,9 +25,10 @@ def _load_gate(
     cap80=False,
     main_supported=True,
 ):
+    tree = ast.parse(PATH.read_text())
     functions = [
         node
-        for node in ast.parse(PATH.read_text()).body
+        for node in tree.body
         if isinstance(node, ast.FunctionDef)
         and node.name in ("_split_supported", "_split_supported_sm80")
     ]
@@ -56,10 +58,8 @@ def _load_gate(
         ),
         "_main_supported": lambda *args: main_supported,
     }
-    exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(PATH), "exec"),
-        namespace,
-    )
+    module = ast.Module(body=[*platform_imports(tree), *functions], type_ignores=[])
+    exec(compile(module, str(PATH), "exec"), namespace)
     name = "_split_supported_sm80" if cap80 else "_split_supported"
     return namespace[name], dtypes
 

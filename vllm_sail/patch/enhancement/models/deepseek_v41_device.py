@@ -7,6 +7,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere, hopper
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _REASON = "PPU reuses CUDA capability numbers but cannot run DSv4.1 NVIDIA-specific decode kernels."
 _REMOVE_WHEN = "The upstream specialized decode predicates distinguish PPU from NVIDIA devices."
@@ -21,7 +22,7 @@ _hopper = hopper.is_hopper
     remove_when=_REMOVE_WHEN,
 )
 def is_ampere() -> bool:
-    return not current_platform.is_ppu() and _ampere()
+    return not is_ppu(current_platform) and _ampere()
 
 
 @patch(
@@ -31,7 +32,7 @@ def is_ampere() -> bool:
     remove_when=_REMOVE_WHEN,
 )
 def is_hopper() -> bool:
-    return not current_platform.is_ppu() and _hopper()
+    return not is_ppu(current_platform) and _hopper()
 
 
 for _name, _original, _guarded in (

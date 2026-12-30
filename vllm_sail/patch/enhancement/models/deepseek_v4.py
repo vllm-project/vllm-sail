@@ -17,6 +17,7 @@ from vllm_sail.models.deepseek_v4.flashmla import (
     DeepseekV4FlashMLAAttention as PPUDeepseekV4FlashMLAAttention,
 )
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _SELECTOR_TARGET = "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls"
 
@@ -38,7 +39,7 @@ _SELECTOR_TARGET = "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls"
 def _select_dsv4_attn_cls(vllm_config):
     original = getattr(_select_dsv4_attn_cls, PATCH_MARKER)[_SELECTOR_TARGET]
     selected = original(vllm_config)
-    if current_platform.is_ppu() and selected is NvidiaDeepseekV4FlashMLAAttention:
+    if is_ppu(current_platform) and selected is NvidiaDeepseekV4FlashMLAAttention:
         return PPUDeepseekV4FlashMLAAttention
     return selected
 
@@ -57,7 +58,7 @@ _INDEXER_Q_TARGET = f"{_INDEXER_MODULE}.DeepseekV4Indexer._q_rope_quant"
     remove_when="The V4 indexer selects its scoring weights dtype through a platform hook.",
 )
 def indexer_q_rope_quant(self, positions, q, rotary_emb, indexer_weights):
-    if current_platform.is_ppu() and self.use_fp4_kv:
+    if is_ppu(current_platform) and self.use_fp4_kv:
         from vllm.models.deepseek_v4.attention import fused_indexer_q_rope_quant
 
         return fused_indexer_q_rope_quant(
@@ -104,7 +105,7 @@ def _indexer_weights_out_dtypes(vllm_config):
     ]
     dtypes = original(vllm_config)
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability((8, 9))
         and torch.bfloat16 not in dtypes
     ):
@@ -139,7 +140,7 @@ def fused_indexer_q_rope_quant(
         f"{_Q_MODULE}.fused_indexer_q_rope_quant"
     ]
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability((8, 0))
         and not use_fp4
     ):
@@ -211,7 +212,7 @@ def compress_norm_rope_store_triton(
         f"{_K_MODULE}.compress_norm_rope_store_triton"
     ]
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability((8, 0))
         and head_dim == 128
         and not use_fp4_cache
@@ -222,7 +223,7 @@ def compress_norm_rope_store_triton(
 
         implementation = compress_indexer_rope_store_int8
     elif (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability((8, 0))
         and head_dim == 512
     ):
@@ -354,7 +355,7 @@ def _expert_dtype_override(vllm_config, expert_dtype: str):
 def _deepseek_v4_moe_init(self, vllm_config, *args, **kwargs):
     original = getattr(_deepseek_v4_moe_init, PATCH_MARKER)[_MOE_INIT_TARGET]
     if (
-        not current_platform.is_ppu()
+        not is_ppu(current_platform)
         or vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe"
     ):
         return original(self, vllm_config, *args, **kwargs)
@@ -387,7 +388,7 @@ def shared_expert_forward(self, x):
     original = getattr(shared_expert_forward, PATCH_MARKER)[
         "vllm.models.deepseek_v4.nvidia.model.DeepseekV4MLP.forward"
     ]
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_FUSE_SHARED_SILU_FP8:
         return original(self, x)
 
     from vllm.model_executor.layers.activation import SiluAndMulWithClamp

@@ -28,6 +28,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 if TYPE_CHECKING:
     import torch
@@ -245,7 +246,7 @@ def install() -> None:
     ):
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return _int8_w8a8_moe_quant_config(
                 w1_scale=w1_scale,
                 w2_scale=w2_scale,
@@ -288,7 +289,7 @@ def install() -> None:
     ):
         from vllm.platforms import current_platform
 
-        if quant_dtype == "mxfp4" and current_platform.is_ppu():
+        if quant_dtype == "mxfp4" and is_ppu(current_platform):
             from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (  # noqa: E501
                 ScaleFormat,
                 downcast_to_mxfp4,
@@ -341,7 +342,7 @@ def install() -> None:
             a1, quant_config, defer_input_quant
         )
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and quant_config.quant_dtype == "mxfp4"
             and scales is not None
             and len(scales) == 1
@@ -369,7 +370,7 @@ def install() -> None:
         from vllm.platforms import current_platform
 
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and quant_config.quant_dtype == "mxfp4"
             and scales is not None
             and len(scales) == 1
@@ -399,7 +400,7 @@ def install() -> None:
     ) -> None:
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu() and input.shape[0] > 1024 and expert_map is None:
+        if is_ppu(current_platform) and input.shape[0] > 1024 and expert_map is None:
             from vllm_sail.model_executor.layers.fused_moe.triton_kernels import (
                 moe_sum_reduce_triton,
             )

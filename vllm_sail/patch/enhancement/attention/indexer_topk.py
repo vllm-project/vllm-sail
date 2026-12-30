@@ -12,6 +12,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
 from vllm_sail.utils import deep_select as _sail
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.indexer_topk"
 _SPARSE_MODULE = "vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits"
@@ -47,7 +48,7 @@ _original_cooperative_constraints = getattr(
     remove_when=_REMOVE_WHEN,
 )
 def has_deep_select() -> bool:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _sail.is_deep_select_available()
     return _original_has()
 
@@ -59,7 +60,7 @@ def has_deep_select() -> bool:
     remove_when=_REMOVE_WHEN,
 )
 def get_deep_select_stride_requirement() -> tuple[int, int]:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         if not _sail.is_deep_select_available():
             raise RuntimeError("SAIL DeepSelect wheel is unavailable or disabled")
         return _sail._wheel().get_stride_requirement()
@@ -73,7 +74,7 @@ def get_deep_select_stride_requirement() -> tuple[int, int]:
     remove_when=_REMOVE_WHEN,
 )
 def is_deep_select_supported(input: torch.Tensor, topk: int) -> bool:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _sail.can_use_deep_select(input, topk)
     return _original_supported(input, topk)
 
@@ -92,7 +93,7 @@ def deep_select_topk(
     indices_dtype: torch.dtype = torch.int32,
     mask_out_of_range: bool = False,
 ) -> torch.Tensor:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _original_topk(
             input, topk, end, output_idx, indices_dtype, mask_out_of_range
         )
@@ -132,7 +133,7 @@ def takes_bf16_logits(self, logits, topk_tokens, num_rows) -> bool:
     # cooperative BF16 path must stay reachable instead of being cut off by
     # an unconditional False from the SAIL check.
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and self._backend in ("auto", "deep_select")
         and logits.dtype == torch.bfloat16
         and logits.stride(1) == 1
@@ -149,7 +150,7 @@ def takes_bf16_logits(self, logits, topk_tokens, num_rows) -> bool:
     remove_when=_REMOVE_WHEN,
 )
 def prefill_takes_bf16_logits(self, logits, topk_tokens, dcp_world_size):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # SM100's auto-prefill default does not describe the SAIL wheel.
         return (
             self._backend == "deep_select"
@@ -167,7 +168,7 @@ def prefill_takes_bf16_logits(self, logits, topk_tokens, dcp_world_size):
     remove_when=_REMOVE_WHEN,
 )
 def resolve_backend(self, logits, topk_tokens, num_rows):
-    if current_platform.is_ppu() and self._backend in ("auto", "deep_select"):
+    if is_ppu(current_platform) and self._backend in ("auto", "deep_select"):
         # Resolve at call time, including for objects cached before patch install.
         # CUDA's cached SM100/_HAS_DEEP_SELECT_C flags do not describe SAIL.
         if _sail.can_use_deep_select(logits, topk_tokens):
@@ -256,7 +257,7 @@ def _cooperative_constraints(self, logits, topk_tokens, num_rows):
         else []
     )
     # PPU MODIFICATION: end
-    if current_platform.is_ppu() and current_platform.is_device_capability((9, 0)):
+    if is_ppu(current_platform) and current_platform.is_device_capability((9, 0)):
         # PPU 1.7 reports capability (9, 0), so upstream's SM90+ probe enables a
         # kernel the SAIL wheel does not implement. Mark it unmet so the auto
         # chain falls through to persistent_topk, which PPU does implement.

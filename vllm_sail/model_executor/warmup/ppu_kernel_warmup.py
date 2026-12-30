@@ -53,6 +53,10 @@ if TYPE_CHECKING:
 def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     enable_jit_warmup = worker.vllm_config.kernel_config.enable_jit_warmup
     if enable_jit_warmup:
         logger.info("JIT kernel warmup starting.")
@@ -108,7 +112,7 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
         # https://github.com/vllm-project/vllm/pull/47451
         # PPU MODIFICATION: begin
         # PPU inherits CUDA identity, but must not import NVIDIA's CuTeDSL skinny GEMM implementation.
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             _warmup_skinny_gemm(worker.get_model())
         # PPU MODIFICATION: end
         cutedsl_warmup()
@@ -161,7 +165,7 @@ def kernel_warmup(worker: Worker, *, process_local_only: bool = False):
     if (
         current_platform.is_cuda()
         and "vllm.models.minimax_m3" in sys.modules
-        and not current_platform.is_ppu()
+        and not is_ppu(current_platform)
     ):
         # PPU MODIFICATION: end
         from vllm.model_executor.warmup.minimax_m3_msa_warmup import (

@@ -37,6 +37,7 @@ from vllm_sail.models.step5.ops import soft_fp8
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 from vllm_sail.utils import deep_select
+from vllm_sail.platform_utils import is_ppu
 
 _TARGET = "vllm.models.step5.nvidia.flashinfer_sparse"
 _REASON_SCORES = (
@@ -75,7 +76,7 @@ _upstream_select_regions = Step5FlashInferSparse.select_regions
 def supports_compute_capability(cls, capability) -> bool:
     # PPU MODIFICATION: begin — SM 8.9 PPU has native E4M3; PPU 1.0 (SM 8.0)
     # runs the software E4M3 kernels installed by step5_soft_fp8.
-    if current_platform.is_ppu() and capability.major == 8:
+    if is_ppu(current_platform) and capability.major == 8:
         return True
     # PPU MODIFICATION: end
     return _upstream_supports_compute_capability(cls, capability)
@@ -183,7 +184,7 @@ _ppu_prefill_pair_inputs = bind_body(prefill_pair_inputs, _sparse)
 
 
 def _use_triton_scorer() -> bool:
-    return current_platform.is_ppu() or soft_fp8.indexer_fp16()
+    return is_ppu(current_platform) or soft_fp8.indexer_fp16()
 
 
 @patch(
@@ -252,7 +253,7 @@ def _prefill_pair_inputs(self, indexer):
 def _select_regions(
     self, scores, current, topk, *, topk_lengths=None, paged_prefill=None, sort=True, out=None, history_only=False
 ):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_select_regions(
             self,
             scores,

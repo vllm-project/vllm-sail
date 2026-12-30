@@ -26,6 +26,7 @@ from vllm_sail import envs
 from vllm_sail.models.step5.ops import score_pipeline
 from vllm_sail.patch.utils import patch
 from vllm_sail.step5_sparse_cases import profiled
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.step5.common.ops.sparse_indexer_scores"
 _CONSUMERS = ("vllm.models.step5.nvidia.flashinfer_sparse",)
@@ -67,7 +68,7 @@ def _wrap_decode_scores(module, original):
 
         # PPU MODIFICATION: begin — dispatch only the measured FP8 verification buckets.
         if not (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and envs.VLLM_SAIL_STEP5_DSA_SCORES in ("v1", "v2")
             and envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v0"
             and num_sms == 39
@@ -152,7 +153,7 @@ def _wrap_decode_scores(module, original):
 
 # PPU MODIFICATION: begin — SM80 packed-storage compatibility entry.
 def _paged_baseline(original, *args, **kwargs):
-    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+    if is_ppu(current_platform) and current_platform.is_device_capability(80):
         from vllm_sail.models.step5.ops.soft_fp8 import paged_mqa_logits_sm90
 
         return paged_mqa_logits_sm90(*args, **kwargs)
@@ -181,7 +182,7 @@ def install() -> None:
         # Read the switch per call to keep envs lazy; non-PPU stays upstream.
         # The SM80 packed launcher accepts E4M3 bytes and quantized FP16 storage.
         if not (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and envs.VLLM_SAIL_STEP5_DSA_SCORES in ("v1", "v2", "v3")
             and current_platform.has_device_capability(89)
         ):

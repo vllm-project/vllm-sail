@@ -8,6 +8,7 @@ from vllm.platforms import current_platform
 from vllm_sail.models.minimax_m3_mlp import init_mlp as _mlp_body
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _original_init = MiniMaxM3Model._init_fused_moe_finalize
 _original_gate_linear = _model.GateLinear
@@ -27,7 +28,7 @@ _ppu_mlp_init = bind_body(_mlp_body, _model)
 )
 def make_gate_linear(*args, **kwargs):
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and not _model.envs.VLLM_BATCH_INVARIANT
         and _model.torch.get_default_dtype() == _model.torch.bfloat16
         and len(args) <= 2
@@ -48,7 +49,7 @@ def make_gate_linear(*args, **kwargs):
     remove_when="MiniMax checks platform capability before importing the NVIDIA-only QKV fused-epilogue providers.",
 )
 def supports_qkv_fused_epilogue(attn):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _original_supports_qkv_fused_epilogue(attn)
 
@@ -70,7 +71,7 @@ def init_mlp(
     run_gemm_rs=False,
     prefix="",
 ):
-    function = _ppu_mlp_init if current_platform.is_ppu() else _original_mlp_init
+    function = _ppu_mlp_init if is_ppu(current_platform) else _original_mlp_init
     return function(
         self,
         config,
@@ -91,7 +92,7 @@ def init_mlp(
     remove_when="MiniMax resolves GEMM-RS through a platform capability before importing CuTeDSL.",
 )
 def maybe_init_gemm_rs(vllm_config, use_sequence_parallel):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _original_maybe_init_gemm_rs(vllm_config, use_sequence_parallel)
 
@@ -103,7 +104,7 @@ def maybe_init_gemm_rs(vllm_config, use_sequence_parallel):
     remove_when="The GEMM-RS binding is platform-aware before importing NVIDIA dependencies.",
 )
 def bind_gemm_rs(linear):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return None
     return _original_bind_gemm_rs(linear)
 
@@ -115,7 +116,7 @@ def bind_gemm_rs(linear):
     remove_when="The Triton norm can be imported without NVIDIA-only package initialization and is verified on PPU.",
 )
 def norm_forward(self, x, residual=None, mxfp8=False):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _original_norm_forward(self, x, residual=residual, mxfp8=mxfp8)
     if mxfp8:
         raise ValueError("PPU Gemma norm does not emit FlashInfer 128x4 MXFP8 scales")
@@ -134,7 +135,7 @@ def norm_forward(self, x, residual=None, mxfp8=False):
     remove_when="MiniMax gates fused finalize through a platform implementation capability or PPU implements and verifies that collective kernel.",
 )
 def init_fused_moe_finalize(self, vllm_config):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return None
     return _original_init(self, vllm_config)
 
@@ -153,7 +154,7 @@ def use_mega_moe(vllm_config):
     quant_config = vllm_config.quant_config
 
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         and quant_config is not None
         and getattr(quant_config, "moe_quant_algo", None) != "NVFP4"
@@ -185,7 +186,7 @@ def init_mega_moe_experts(self, config, quant_config, prefix):
     )
 
     if (
-        not current_platform.is_ppu()
+        not is_ppu(current_platform)
         or getattr(quant_config, "moe_quant_algo", None) == "NVFP4"
         or quant_config is None
         or quant_config.get_name() != "compressed-tensors"

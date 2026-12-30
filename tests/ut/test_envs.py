@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.support.source import platform_imports
 from vllm_sail import envs
 
 
@@ -546,7 +547,9 @@ def _load_gdn_functions(relative_path, names, namespace):
     for node in functions:
         node.decorator_list = []
     future = ast.parse("from __future__ import annotations").body
-    module = ast.Module(body=[*future, *functions], type_ignores=[])
+    module = ast.Module(
+        body=[*future, *platform_imports(tree), *functions], type_ignores=[]
+    )
     exec(compile(module, str(path), "exec"), namespace)
 
 

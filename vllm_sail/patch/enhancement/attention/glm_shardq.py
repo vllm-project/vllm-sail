@@ -12,6 +12,7 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _init = mla.MLAAttention.__init__
 
@@ -96,7 +97,7 @@ def _eligible(layer, config, shardq_eligible: bool) -> bool:
 def init_mla(self, *args, **kwargs):
     _init(self, *args, **kwargs)
     if (
-        not current_platform.is_ppu()
+        not is_ppu(current_platform)
         or self.use_shardq
         or not self.use_sparse
         or not (

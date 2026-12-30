@@ -6,6 +6,8 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_sail.platform_utils import is_ppu
+
 
 @triton.jit
 def _partial_rope(
@@ -559,7 +561,7 @@ def register_ops() -> None:
     from vllm.platforms import current_platform
 
     prepare = _fused_prepare
-    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+    if is_ppu(current_platform) and current_platform.is_device_capability(80):
         prepare = _fused_prepare_sm80
     direct_register_custom_op(
         op_name="ppu_step5_qknorm_rope_cache",

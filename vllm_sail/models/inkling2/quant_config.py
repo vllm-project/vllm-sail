@@ -22,6 +22,7 @@ from vllm_sail.models.inkling2.contracts import (
     parse_mixed_quant_config,
     projection_is_quantized,
 )
+from vllm_sail.platform_utils import is_ppu
 
 
 class PPUInkling2MixedConfig(Mxfp4Config):
@@ -48,7 +49,7 @@ class PPUInkling2MixedConfig(Mxfp4Config):
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
-        if not current_platform.is_ppu() or not isinstance(hf_quant_cfg, Mapping):
+        if not is_ppu(current_platform) or not isinstance(hf_quant_cfg, Mapping):
             return None
         if (
             getattr(hf_config, "model_type", None) in ("inkling2", "inkling2_loop")

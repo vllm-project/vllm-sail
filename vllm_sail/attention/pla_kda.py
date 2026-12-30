@@ -9,12 +9,13 @@ from types import ModuleType, SimpleNamespace
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 _REPLAY_MODULE = "pla.decode.kda_replayssm_vllm"
 
 
 def get_pla_kda_kernel(mode):
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_USE_PLA:
         return None
     module, name = {
         "decode": ("pla.decode.kda", "fused_kda_decode_mega_forward"),
@@ -35,7 +36,7 @@ def get_pla_kda_replay() -> ModuleType | None:
     Unlike prefill and decode, replay is optional: an SDK built without it
     still serves RecoverSSM through upstream's Triton verify and commit.
     """
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_USE_PLA:
         return None
     try:
         return import_module(_REPLAY_MODULE)

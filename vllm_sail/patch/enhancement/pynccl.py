@@ -19,6 +19,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _WRAPPER = "vllm.distributed.device_communicators.pynccl_wrapper"
 _COMMUNICATOR = "vllm.distributed.device_communicators.pynccl"
@@ -44,6 +45,10 @@ def _with_target_globals(fn):
 )
 @_with_target_globals
 def __init__(self, so_file: str | None = None):
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     so_file = so_file or find_nccl_library()
 
     try:
@@ -103,7 +108,7 @@ def __init__(self, so_file: str | None = None):
                     # PyNcclCommunicator checks has_symbol() before
                     # calling either.
                     # PPU MODIFICATION: begin
-                    if current_platform.is_rocm() or current_platform.is_ppu():
+                    if current_platform.is_rocm() or is_ppu(current_platform):
                         continue
                     # PPU MODIFICATION: end
                 raise
@@ -124,7 +129,7 @@ def __init__(self, so_file: str | None = None):
     ),
 )
 def suspend(self):
-    if current_platform.is_ppu() and not self.disabled and not self._suspended:
+    if is_ppu(current_platform) and not self.disabled and not self._suspended:
         if not all(
             self.nccl.has_symbol(name) for name in ("ncclCommSuspend", "ncclCommResume")
         ):
@@ -162,6 +167,10 @@ def all_gather(
     input_tensor: torch.Tensor,
     stream: torch.Stream | None = None,
 ):
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if self.disabled:
         return
     # nccl communicator created on a specific device
@@ -177,7 +186,7 @@ def all_gather(
 
     count = input_tensor.numel()
     dtype = input_tensor.dtype
-    if dtype == torch.uint16 and current_platform.is_ppu():
+    if dtype == torch.uint16 and is_ppu(current_platform):
         count *= 2
         dtype = torch.uint8
     # PPU MODIFICATION: end
@@ -207,6 +216,10 @@ def all_gatherv(
     sizes: list[int],
     stream: torch.Stream | None = None,
 ):
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if self.disabled:
         return
     # nccl communicator created on a specific device
@@ -223,7 +236,7 @@ def all_gatherv(
 
     dtype = input_tensor.dtype
     count_multiplier = 1
-    if dtype == torch.uint16 and current_platform.is_ppu():
+    if dtype == torch.uint16 and is_ppu(current_platform):
         count_multiplier = 2
         dtype = torch.uint8
     # PPU MODIFICATION: end

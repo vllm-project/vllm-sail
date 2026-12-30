@@ -15,6 +15,7 @@ from vllm.model_executor.layers.attention import mla_attention as _mla_attention
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.attention.mla_attention"
 
@@ -41,7 +42,7 @@ _upstream_reserve_profile_memory = _mla_attention.MLAAttention.reserve_profile_m
 def reserve_profile_memory(self, like: torch.Tensor) -> None:
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_reserve_profile_memory(self, like)
 
     self.impl.reserve_workspace()
@@ -297,6 +298,6 @@ def _get_kv_b_proj_input_dtype(kv_b_proj, use_fp8_prefill):
     from vllm.platforms import current_platform
 
     weight = getattr(kv_b_proj, "weight", None)
-    if current_platform.is_ppu() and weight is not None and weight.dtype == torch.int8:
+    if is_ppu(current_platform) and weight is not None and weight.dtype == torch.int8:
         return None
     return _upstream_kv_b_proj_input_dtype(kv_b_proj, use_fp8_prefill)

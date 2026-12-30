@@ -111,10 +111,10 @@ def register_model() -> None:
 
     from vllm.platforms import current_platform
 
+    from vllm_sail.platform_utils import is_ppu
+
     required_models = dict(_REQUIRED_PPU_MODELS)
-    # Public registration can precede the PPU predicate patches.
-    is_ppu = getattr(current_platform, "is_ppu", None)
-    if is_ppu is not None and is_ppu():
+    if is_ppu(current_platform):
         required_models.update(_INKLING2_PPU_MODELS)
 
     registry_models = getattr(ModelRegistry, "models", None)

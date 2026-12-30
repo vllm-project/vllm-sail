@@ -36,6 +36,7 @@ from vllm_sail.models.minimax_m3_msa.gating import (
 )
 from vllm_sail.models.minimax_m3_msa.indexer import MiniMaxM3IndexerSailMSAImpl
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 _original_select_indexer_impl = _indexer_module.select_indexer_impl_cls
@@ -44,7 +45,7 @@ _original_resolve_indexer_kv_dtype = AttentionConfig.resolve_indexer_kv_dtype
 
 
 def _select_sail_indexer(indexer_kv_dtype: str, fallback: str) -> bool:
-    if not current_platform.is_ppu() or envs.VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON:
+    if not is_ppu(current_platform) or envs.VLLM_SAIL_MINIMAX_M3_MSA_INDEXER_TRITON:
         return False
     selection = decide_from_current_config(indexer_kv_dtype=indexer_kv_dtype)
     if not selection.enable:
@@ -63,7 +64,7 @@ def _select_sail_indexer(indexer_kv_dtype: str, fallback: str) -> bool:
 
 
 def _select_sail_attend(topk_blocks: int, kv_cache_dtype: str, fallback: str) -> bool:
-    if not current_platform.is_ppu() or envs.VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON:
+    if not is_ppu(current_platform) or envs.VLLM_SAIL_MINIMAX_M3_MSA_ATTEND_TRITON:
         return False
     selection = decide_from_current_config()
     if not selection.enable:
@@ -177,7 +178,7 @@ _RUNNER = "vllm.v1.worker.gpu.model_runner"
 def _profile_buffers(runner):
     """Mirror the persistent MSA allocations skipped by V2's attention-free profile."""
     config = runner.vllm_config
-    if not current_platform.is_ppu() or not is_minimax_m3(config):
+    if not is_ppu(current_platform) or not is_minimax_m3(config):
         return []
     cache = config.cache_config
     if cache.kv_cache_memory_bytes or cache.enable_extensible_kv_cache:
@@ -238,7 +239,7 @@ def _capacity_limit(owner):
         return cached
     config = owner.vllm_config
     enabled = (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and is_minimax_m3(config)
         and decide_from_config(config).enable
     )

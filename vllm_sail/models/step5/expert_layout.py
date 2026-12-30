@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 
 def build_ep64_layout() -> tuple[int, ...]:
@@ -104,7 +105,7 @@ def remap_topk_ids(topk_ids, replica_table, source_ep_rank: int):
     ):
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             from vllm_sail.models.step5.ops.route_padding import remap_static_ids
 
             with torch.cuda.device(topk_ids.device):

@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.attention.mla_attention"
 
@@ -147,7 +148,7 @@ def _prepare_mqa_query(
     fused_q_heads: int | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Absorb the MQA query. The caller handles any DCP communication."""
-    if not current_platform.is_ppu() or not _in_place_concat_applies(
+    if not is_ppu(current_platform) or not _in_place_concat_applies(
         self, fused_q_heads
     ):
         return _upstream_prepare_mqa_query(

@@ -4,7 +4,7 @@
 Upstream ``Worker.load_model`` scopes
 ``self._scoped_allocator_max_split(max_split_size_mb=20)`` — 20 MiB is the
 minimum stock PyTorch allows. The fork computes ``32`` instead when
-``current_platform.is_ppu()`` because PPU's torch raises the CachingAllocator
+``is_ppu(current_platform)`` because PPU's torch raises the CachingAllocator
 minimum for ``max_split_size_mb`` from 20 to 32; passing 20 errors out during
 weight loading.
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.v1.worker.gpu_worker"
 _TARGET = "Worker._scoped_allocator_max_split"
@@ -62,7 +63,7 @@ def install() -> None:
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu() and max_split_size_mb < PPU_MIN_MAX_SPLIT_MB:
+        if is_ppu(current_platform) and max_split_size_mb < PPU_MIN_MAX_SPLIT_MB:
             max_split_size_mb = PPU_MIN_MAX_SPLIT_MB
         with _upstream_scoped_max_split(self, max_split_size_mb):
             yield

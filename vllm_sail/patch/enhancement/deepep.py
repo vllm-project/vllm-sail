@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.fused_moe.all2all_utils"
 _META = dict(
@@ -116,7 +117,9 @@ def _maybe_make_prepare_finalize_body(
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
         # PPU MODIFICATION: begin
-        if current_platform.is_ppu():
+        from vllm_sail.platform_utils import is_ppu
+
+        if is_ppu(current_platform):
             use_fp8_dispatch = (
                 quant_config.quant_dtype == current_platform.fp8_dtype()
                 and (
@@ -436,7 +439,7 @@ _ppu_factory = bind_body(_maybe_make_prepare_finalize_body, _all2all)
 
 @patch(_MODULE, "maybe_make_prepare_finalize", **_META)
 def maybe_make_prepare_finalize(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         moe = args[0] if args else kwargs["moe"]
         # vLLM owns the DeepEP v2 layout, including the constructor ABI.
         if not moe.use_deepep_v2_kernels:
@@ -446,7 +449,7 @@ def maybe_make_prepare_finalize(*args, **kwargs):
 
 @patch(_MODULE, "maybe_roundup_layer_hidden_size", **_META)
 def maybe_roundup_layer_hidden_size(hidden_size, act_dtype, moe_parallel_config):
-    if current_platform.is_ppu() and moe_parallel_config.use_deepep_ll_kernels:
+    if is_ppu(current_platform) and moe_parallel_config.use_deepep_ll_kernels:
         from vllm_sail.model_executor.layers.fused_moe.prepare_finalize.deepep_ll import (
             DeepEPLLPrepareAndFinalize,
         )

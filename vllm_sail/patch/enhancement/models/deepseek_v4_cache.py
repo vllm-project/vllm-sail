@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.models.deepseek_v4.ops.cache import register_ops
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 register_ops()
 _upstream = cache_utils.dequantize_and_gather_k_cache
@@ -30,7 +31,7 @@ def dequantize_and_gather_k_cache(
     offset,
     use_fnuz=False,
 ):
-    if current_platform.is_ppu() and current_platform.is_device_capability((8, 0)):
+    if is_ppu(current_platform) and current_platform.is_device_capability((8, 0)):
         assert not use_fnuz, "PPU packed MLA cache uses E4M3FN, not FNUZ"
         return torch.ops.vllm.ppu_deepseek_v4_dequant_gather(
             out,
@@ -41,7 +42,7 @@ def dequantize_and_gather_k_cache(
             block_size,
             offset,
         )
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return cache_utils._DEQUANTIZE_AND_GATHER_K_CACHE_KERNEL(
             out,
             k_cache,

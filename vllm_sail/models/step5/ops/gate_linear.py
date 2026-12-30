@@ -5,6 +5,7 @@ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.platforms import current_platform
 
 from vllm_sail.models.step5.ops.exact_cast import exact_bf16_to_fp32
+from vllm_sail.platform_utils import is_ppu
 
 
 class PPUStep5GateLinear(GateLinear):
@@ -12,7 +13,7 @@ class PPUStep5GateLinear(GateLinear):
         super().__init__(*args, **kwargs)
         model_config = get_current_vllm_config().model_config
         self._step5_exact_cast = (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and model_config is not None
             and model_config.hf_text_config.model_type == "step5"
             and self.is_unquantized

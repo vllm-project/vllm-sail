@@ -159,6 +159,7 @@ from vllm_sail.models.deepseek_v41.kv_mode import (
     direct_int_kv_enabled,
     nvfp4_kv_enabled,
 )
+from vllm_sail.platform_utils import is_ppu
 
 # vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
 # has no handler and drops INFO records, which would hide the fused-gate and
@@ -599,7 +600,7 @@ def fused_gate(vllm_config) -> tuple[bool, str]:
                 False,
                 "gate-direct-int-connector: direct does not support external KV connectors",
             )
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return False, "gate-platform: not PPU"
     if getattr(vllm_config, "lora_config", None) is not None:
         return (
@@ -732,7 +733,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         here, mirroring PR#355 for the QuantizedActivation layout.
         """
         super().forward_mqa(q, kv, positions, output)
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return
 
         from vllm.forward_context import get_forward_context

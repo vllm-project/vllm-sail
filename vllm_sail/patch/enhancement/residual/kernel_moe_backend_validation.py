@@ -2,6 +2,7 @@
 """Accept names whose PPU experts depend on quantization and activation layout."""
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.config.kernel"
 PPU_MOE_BACKENDS = ("ppu_deep_gemm", "ppu_acext", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8")
@@ -25,7 +26,7 @@ def install() -> None:
 
     @patch(_MODULE, "validate_moe_backend", reason=REASON, remove_when=REMOVE_WHEN)
     def validate_moe_backend(moe_backend: str) -> None:
-        if moe_backend in PPU_MOE_BACKENDS and current_platform.is_ppu():
+        if moe_backend in PPU_MOE_BACKENDS and is_ppu(current_platform):
             return
         original(moe_backend)
 

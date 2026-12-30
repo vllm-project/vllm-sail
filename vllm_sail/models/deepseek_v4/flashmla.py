@@ -16,6 +16,7 @@ from vllm_sail.models.deepseek_v4.ops.o_proj import (
     deep_gemm_fp8_o_proj,
     deep_gemm_int8_o_proj,
 )
+from vllm_sail.platform_utils import is_ppu
 
 
 class DeepseekV4FlashMLAAttention(NvidiaDeepseekV4FlashMLAAttention):
@@ -78,6 +79,6 @@ class DeepseekV4FlashMLAAttention(NvidiaDeepseekV4FlashMLAAttention):
                 f"DeepseekV4 FlashMLA does not support {num_heads} heads "
                 "(FP8 decode kernel requires h_q in {64, 128})."
             )
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return num_heads
         return super().get_padded_num_q_heads(num_heads)

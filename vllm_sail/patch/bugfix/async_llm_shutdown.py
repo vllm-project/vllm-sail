@@ -7,6 +7,7 @@ import functools
 from collections.abc import Callable
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.v1.engine.async_llm"
 _TARGET = "AsyncLLM.shutdown"
@@ -19,7 +20,7 @@ def _wrap_shutdown(original: Callable[..., None]) -> Callable[..., None]:
         from vllm.platforms import current_platform
 
         # A positive timeout drains requests and still needs the output loop.
-        if current_platform.is_ppu() and timeout == 0:
+        if is_ppu(current_platform) and timeout == 0:
             from vllm.utils.async_utils import cancel_task_threadsafe
 
             handler = getattr(self, "output_handler", None)

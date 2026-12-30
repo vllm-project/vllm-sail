@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _cache_spec = attention.DeepseekV4IndexerCache.get_kv_cache_config
 _kernel_sizes = DeepseekV41IndexerBackend.get_supported_kernel_block_sizes
@@ -27,7 +28,7 @@ _indexer_init = attention.DeepseekV4Indexer.__init__
 )
 def indexer_init(self, *args, **kwargs):
     _indexer_init(self, *args, **kwargs)
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         self.k_cache.n_head = self.n_head
         self.k_cache.q_head_dim = self.head_dim
         # Keep upstream's selected operator authoritative: SparseAttnIndexer
@@ -49,7 +50,7 @@ def indexer_init(self, *args, **kwargs):
 def get_kv_cache_config(self, vllm_config):
     layer = _cache_spec(self, vllm_config)
     spec = layer.spec
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # Size the indexer's own manager blocks before cache grouping. Virtual
         # splitting cannot represent the shared, padded BLHNC allocation.
         # Reset the old padding so MLAAttentionSpec recomputes its alignment.
@@ -80,6 +81,6 @@ def get_kv_cache_config(self, vllm_config):
     remove_when="The indexer backend obtains supported page sizes from the PPU kernel contract.",
 )
 def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return [64, 128]
     return _kernel_sizes(kv_cache_spec=kv_cache_spec)

@@ -93,6 +93,7 @@ from vllm.v1.worker.gpu.attn_utils import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_sail.patch.utils import original_of, patch
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -261,7 +262,7 @@ def _force_split_token_cache(self, kv_cache: torch.Tensor) -> torch.Tensor | Non
 )
 def build_slot_mappings_by_layer(slot_mappings, kv_cache_config):
     by_layer = _upstream_build_slot_mappings_by_layer(slot_mappings, kv_cache_config)
-    if not _slot_remaps or not current_platform.is_ppu():
+    if not _slot_remaps or not is_ppu(current_platform):
         return by_layer
     # Layers of one KV cache group alias the same row of the persistent
     # slot-mappings buffer; recompute each distinct storage once per step.
@@ -336,7 +337,7 @@ def _remapped_private_row(
 )
 def _with_kernel_block_table(self, common_attn_metadata, ubatch_idx=0):
     metadata = _upstream_with_kernel_block_table(self, common_attn_metadata, ubatch_idx)
-    if not _slot_remaps or not current_platform.is_ppu():
+    if not _slot_remaps or not is_ppu(current_platform):
         return metadata
     geometry = _group_geometry(self.layer_names)
     if self.kernel_block_size is None or geometry is None:
@@ -384,7 +385,7 @@ def _precompute_context_kv(self, start: int, end: int, dummy_run: bool = False):
     if upstream is None:
         upstream = original_of(_precompute_context_kv, _DFLASH_CONTEXT_KV_TARGET)
         _dflash_precompute_upstream = upstream
-    if dummy_run or not _slot_remaps or not current_platform.is_ppu():
+    if dummy_run or not _slot_remaps or not is_ppu(current_platform):
         return upstream(self, start, end, dummy_run)
     geometry = _unique_geometry()
     if geometry is None:
@@ -412,7 +413,7 @@ def _install_precompute_context_kv_patch() -> None:
     cannot load must not fail this patch module (and with it the plugin) for
     every model — only DSpark loses the remap.
     """
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
     try:
         from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
@@ -482,7 +483,7 @@ def map_kv_cache_to_kernel_blocks(self, kv_cache):
     # path only covers slot-mapping-written token caches sharing the forced
     # kernel block size, which need the force-split (plus the slot-mapping
     # rewrites it registers) to bind.
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_map_kv_cache_to_kernel_blocks(self, kv_cache)
     if self.kv_cache_spec.uses_slot_mapping:
         force_split = _force_split_token_cache(self, kv_cache)

@@ -10,6 +10,7 @@ from importlib.machinery import ModuleSpec
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_REGISTRY, PatchRecord
+from vllm_sail.platform_utils import is_ppu
 
 _KERNEL = "vllm.models.minimax_m3.nvidia.ops.index_decode_score"
 _EXPORT = "minimax_m3_index_decode_score_cutedsl"
@@ -31,7 +32,7 @@ def minimax_m3_index_decode_score_cutedsl(*args, **kwargs):
 
 
 def install() -> None:
-    if not current_platform.is_ppu() or _KERNEL in sys.modules:
+    if not is_ppu(current_platform) or _KERNEL in sys.modules:
         return
 
     # Satisfy the eager export without importing quack, CUTLASS, or CUDA bindings.

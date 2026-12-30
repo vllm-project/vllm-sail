@@ -36,6 +36,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.attention.gdn_decode import pla_decode_enabled
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -54,7 +55,7 @@ def _resolve_sail_cuda_pla() -> None:
     Raises ``ImportError`` for an explicit PLA request with a missing package.
     """
     global _resolved, _k_last_fn, _k_last_packed_fn
-    if not current_platform.is_ppu() or not pla_decode_enabled():
+    if not is_ppu(current_platform) or not pla_decode_enabled():
         return
     # Fast path: after the first resolution, skip the lock entirely.
     if _resolved:
@@ -65,7 +66,7 @@ def _resolve_sail_cuda_pla() -> None:
 
         if not pla_decode_enabled():
             return
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return
 
         try:
@@ -101,7 +102,7 @@ def _resolve_sail_cuda_pla() -> None:
 
 def get_sail_cuda_pla_k_last() -> Callable[..., Any] | None:
     """Return ``fused_sigmoid_gating_delta_rule_forward_k_last`` if usable."""
-    if not current_platform.is_ppu() or not pla_decode_enabled():
+    if not is_ppu(current_platform) or not pla_decode_enabled():
         return None
     _resolve_sail_cuda_pla()
     return _k_last_fn
@@ -109,7 +110,7 @@ def get_sail_cuda_pla_k_last() -> Callable[..., Any] | None:
 
 def get_sail_cuda_pla_k_last_packed() -> Callable[..., Any] | None:
     """Return ``fused_sigmoid_gating_delta_rule_forward_k_last_packed``."""
-    if not current_platform.is_ppu() or not pla_decode_enabled():
+    if not is_ppu(current_platform) or not pla_decode_enabled():
         return None
     _resolve_sail_cuda_pla()
     return _k_last_packed_fn

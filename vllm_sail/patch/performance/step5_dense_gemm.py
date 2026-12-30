@@ -2,6 +2,7 @@
 """Opt-in TP weight construction for sequence-parallel Step5 dense FFNs."""
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 _installed = False
 
@@ -13,7 +14,7 @@ def install() -> None:
 
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
 
     import functools
@@ -34,7 +35,7 @@ def install() -> None:
     )
     @functools.wraps(original)
     def __init__(self, *args, **kwargs):
-        if not current_platform.is_ppu() or not envs.VLLM_SAIL_STEP5_TP_DENSE_FFN:
+        if not is_ppu(current_platform) or not envs.VLLM_SAIL_STEP5_TP_DENSE_FFN:
             return original(self, *args, **kwargs)
         bound = signature.bind(self, *args, **kwargs)
         bound.apply_defaults()

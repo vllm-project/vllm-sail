@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.utils.deep_select import (
     can_use_deep_select,
     deep_select_topk,
@@ -27,7 +28,7 @@ from vllm_sail.utils.deep_select import (
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
 
-if current_platform.is_ppu():
+if is_ppu(current_platform):
     # PPU-private ops live in torch.ops._ppu_C, which only exists once
     # vllm_sail._C has been imported. The wrapper below performs that import;
     # reaching into torch.ops._ppu_C directly would race the lazy load.
@@ -87,7 +88,7 @@ def indexer_k_quant_and_cache_int8(
     slot_mapping: torch.Tensor,
     quant_block_size: int,
 ) -> None:
-    assert current_platform.is_ppu()
+    assert is_ppu(current_platform)
     assert k.ndim == 2 and k.shape[1] == 128 and k.dtype == torch.bfloat16
     assert quant_block_size == 128
     assert kv_cache.ndim == 3 and kv_cache.dtype == torch.uint8
@@ -668,7 +669,7 @@ def _paged_decode_inputs(
         and seq_lens.is_contiguous()
         and tables.shape[0] == rows
         and tables.is_contiguous()
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
     ):
         if not fp4 and q_dtype == torch.int8:
             if current_platform.is_device_capability((8, 0)):

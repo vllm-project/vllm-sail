@@ -34,9 +34,9 @@ from vllm_sail.patch.utils import patch
 def target_function(arg: int) -> int:
     # If delegating, call the captured upstream implementation and adjust:
     #
-    #   from vllm.platforms import current_platform   # lazy: inside the body
+    #   from vllm_sail.platform_utils import is_ppu
     #   result = _upstream_target_function(arg)
-    #   return _ppu_adjust(result) if current_platform.is_ppu() else result
+    #   return _ppu_adjust(result) if is_ppu() else result
     #
     # If you must copy the upstream body, copy it VERBATIM — same signature,
     # decorators, comments and unchanged lines — and mark only your changes:

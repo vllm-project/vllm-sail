@@ -10,12 +10,13 @@ from vllm.model_executor.models import qwen3 as _qwen
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 
 def _setup_fused_rmsnorm_on_linear(linear, residual, weight, epsilon):
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.has_device_capability(89):
         return False
     method = getattr(linear, "quant_method", None)
     kernel = getattr(method, "fp8_linear", None)
@@ -46,6 +47,8 @@ def forward(
     residual: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+
     from vllm.platforms import current_platform
 
     from vllm_sail import envs as ppu_envs
@@ -56,7 +59,7 @@ def forward(
     # Fused RMSNorm+quant is only beneficial when we have a previous
     # residual (i.e., not the first layer).
     use_fused = (
-        ppu_envs.VLLM_SAIL_FUSED_RMSNORM_QUANT and current_platform.is_ppu() and residual is not None
+        ppu_envs.VLLM_SAIL_FUSED_RMSNORM_QUANT and is_ppu(current_platform) and residual is not None
     )
 
     # PPU MODIFICATION: end

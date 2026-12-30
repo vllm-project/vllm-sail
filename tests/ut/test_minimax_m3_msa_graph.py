@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, Mock
 import numpy as np
 import pytest
 
-from tests.support.source import PACKAGE_ROOT, definition, function
+from tests.support.source import PACKAGE_ROOT, definition, function, platform_imports
 
 MSA = PACKAGE_ROOT / "vllm_sail/models/minimax_m3_msa"
 PATCH_SOURCE = PACKAGE_ROOT / "vllm_sail/patch/enhancement/models/minimax_m3_msa.py"
@@ -86,7 +86,8 @@ def runtime(monkeypatch):
         "gather_batch_req_state",
         "sync_cudagraph_and_dp_padding",
     ]
-    nodes = [definition(PATCH_SOURCE, n) for n in names]
+    nodes = platform_imports(ast.parse(PATCH_SOURCE.read_text()))
+    nodes.extend(definition(PATCH_SOURCE, n) for n in names)
     for node in nodes:
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []

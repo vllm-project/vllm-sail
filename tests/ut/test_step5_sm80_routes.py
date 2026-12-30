@@ -3,12 +3,12 @@
 
 import ast
 import functools
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from tests.support.source import ROOT, function, platform_imports
+
 QK_PATCH = ROOT / "vllm_sail/patch/performance/step5_qknorm_rope_cache.py"
 QK_OPS = ROOT / "vllm_sail/models/step5/ops/qknorm_rope_cache.py"
 ROUTER_PATCH = ROOT / "vllm_sail/patch/performance/step5_fused_router.py"
@@ -20,10 +20,13 @@ def _load(path, name, namespace):
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name
     )
     node.decorator_list = []
-    node.body = [n for n in node.body if not isinstance(n, ast.ImportFrom)]
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
+    node.body = [
+        n
+        for n in node.body
+        if not isinstance(n, ast.ImportFrom) or n.module == "vllm_sail.platform_utils"
+    ]
+    module = ast.Module(body=[*platform_imports(tree), node], type_ignores=[])
+    exec(compile(module, str(path), "exec"), namespace)
     return namespace[name]
 
 
@@ -409,15 +412,8 @@ def _indexer_fixture(monkeypatch, *, tokens=2048, heads=4, capability=80, enable
         "envs": SimpleNamespace(VLLM_SAIL_STEP5_INDEXER_PER_TOKEN=enabled),
     }
     path = ROOT / "vllm_sail/models/step5/ops/soft_fp8.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "ByteFP8Launch"
-    )
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    launcher = namespace["ByteFP8Launch"](
+    launch = function(path, "ByteFP8Launch", namespace)
+    launcher = launch(
         Kernel("upstream"), Kernel("baseline"), (8,), optimize_indexer=True
     )
     args = [
@@ -704,13 +700,11 @@ def _prefill_protocol_fixture(batch, capability=(8, 0)):
         empty=lambda shape, dtype, device: Tensor(shape, dtype),
     )
     path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
-    nodes = [
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef | ast.ClassDef)
-    ]
+    tree = ast.parse(path.read_text())
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef | ast.ClassDef)]
     namespace = {"torch": torch, "math": math, "_INT_MAX": 2147483647}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    module = ast.Module(body=[*platform_imports(tree), *nodes], type_ignores=[])
+    exec(compile(module, str(path), "exec"), namespace)
     calls = []
 
     def op(*args):

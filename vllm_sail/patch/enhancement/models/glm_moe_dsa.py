@@ -6,6 +6,7 @@ from vllm.model_executor.models import deepseek_v2
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _original = deepseek_v2.FusedMoEFactory
 
@@ -36,7 +37,7 @@ def _glm_dsa_config(vllm_config):
 )
 def glm_moe_factory(*args, **kwargs):
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         vllm_config = get_current_vllm_config_or_none()
         config = _glm_dsa_config(vllm_config)
         if config is not None:

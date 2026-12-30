@@ -33,6 +33,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 if TYPE_CHECKING:
     import torch
@@ -222,7 +223,7 @@ def install() -> None:
             scheme = config.get("ple_quant_scheme")
             if scheme is not None:
                 instance.ple_quant_scheme = scheme
-            if current_platform.is_ppu():
+            if is_ppu(current_platform):
                 instance.fp8_channelwise_layers = (
                     config.get("fp8_channelwise_layers") or []
                 )
@@ -253,7 +254,7 @@ def install() -> None:
                 return UnquantizedFusedMoEMethod(layer.moe_config)
         elif (
             isinstance(layer, LinearBase)
-            and current_platform.is_ppu()
+            and is_ppu(current_platform)
             and self.fp8_channelwise_layers
             and is_layer_skipped(
                 prefix=prefix,
@@ -298,7 +299,7 @@ def install() -> None:
         _upstream_apply_mapper(self, hf_to_vllm_mapper)
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu() and self.fp8_channelwise_layers:
+        if is_ppu(current_platform) and self.fp8_channelwise_layers:
             self.fp8_channelwise_layers = hf_to_vllm_mapper.apply_list(
                 self.fp8_channelwise_layers
             )
@@ -334,7 +335,7 @@ def install() -> None:
         _upstream_gptoss_init(self, moe)
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             self.mxfp4_backend, self.experts_cls = _ppu_select(moe)
 
     @patch(

@@ -10,6 +10,7 @@ import torch
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.kernels.mhc.tilelang"
 _REASON = "Delayed mHC bypasses the PPU prenorm helper and its zeroed single-split SAIL accumulators."
@@ -112,7 +113,7 @@ def mhc_pre_delayed_tilelang(
         return outputs
 
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from vllm_sail.patch.enhancement.attention.mhc_tilelang import (
             _hc_prenorm_gemm_outputs,
         )
@@ -346,7 +347,7 @@ def mhc_fused_post_pre_delayed_tilelang(
             hidden_size,
         )
         # PPU MODIFICATION: begin
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             from vllm_sail.patch.enhancement.attention.mhc_tilelang import (
                 _hc_prenorm_gemm_outputs,
             )

@@ -24,6 +24,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 if TYPE_CHECKING:
     import torch
@@ -206,7 +207,7 @@ def install() -> None:
         from vllm.platforms import current_platform
 
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and self.fp8_channelwise_layers
             and layer_name is not None
             and self._is_fp8_channelwise_layer(layer_name)
@@ -255,7 +256,7 @@ def install() -> None:
         method = _upstream_get_moe_method(quant_config, layer, layer_name)
         from vllm.platforms import current_platform
 
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return method
         from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4 import (  # noqa: E501
             CompressedTensorsW4A4Mxfp4MoEMethod,
@@ -279,7 +280,7 @@ def install() -> None:
         config = _upstream_int8_gfqc(self, layer)
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu() and config is not None:
+        if is_ppu(current_platform) and config is not None:
             config.gemm1_clamp_limit = getattr(layer, "swiglu_limit", None)
             config.gemm1_alpha = getattr(layer, "swiglu_alpha", None)
             config.gemm1_beta = getattr(layer, "swiglu_beta", None)
@@ -303,7 +304,7 @@ def install() -> None:
         from vllm.platforms import current_platform
 
         config = _upstream_fp8_gfqc(self, layer)
-        if current_platform.is_ppu() and config is not None:
+        if is_ppu(current_platform) and config is not None:
             config.gemm1_alpha = getattr(layer, "swiglu_alpha", None)
             config.gemm1_beta = getattr(layer, "swiglu_beta", None)
         return config

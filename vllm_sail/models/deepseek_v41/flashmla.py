@@ -23,6 +23,7 @@ from vllm_sail.models.deepseek_v4.flashmla import (
     DeepseekV4FlashMLAAttention as PPUV4FlashMLAAttention,
 )
 from vllm_sail.models.deepseek_v41.config import int8_w8a8_enabled
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(f"vllm.ppu.{__name__}")
 
@@ -38,7 +39,7 @@ def _query_only_swa(swa):
 class PPUDeepseekV41FlashMLABackend(DeepseekV4FlashMLABackend):
     @classmethod
     def supports_compute_capability(cls, capability):
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return True
         return super().supports_compute_capability(capability)
 
@@ -60,7 +61,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
         if (
             chunk
             and self._ppu_int8
-            and current_platform.is_ppu()
+            and is_ppu(current_platform)
             and not self.kv_mxfp8
             and not self.use_pcp
             and self.n_local_heads == self.n_heads
@@ -71,13 +72,13 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return PPUV4FlashMLAAttention.get_padded_num_q_heads(num_heads)
         return super().get_padded_num_q_heads(num_heads)
 
     def forward_mqa(self, q, kv, positions, output) -> None:
         super().forward_mqa(q, kv, positions, output)
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return
 
         metadata = get_forward_context().attn_metadata
@@ -92,7 +93,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
                 output[num_tokens:].zero_()
 
     def _o_proj(self, o, positions):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return super()._o_proj(o, positions)
         if self._ppu_int8 and self.wo_a.weight.dtype == torch.int8:
             from vllm_sail.models.deepseek_v4.ops.o_proj import deep_gemm_int8_o_proj

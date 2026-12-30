@@ -58,7 +58,8 @@ making hardware or model-support claims.
 ## Routes
 
 - Module and dependency boundaries: [Architecture](docs/developer_guide/architecture.md).
-  PPU reuses CUDA paths; use `current_platform.is_ppu()` for PPU-only behavior.
+  PPU reuses CUDA paths. Use `is_ppu(current_platform)` from
+  `vllm_sail.platform_utils` for PPU-only behavior.
 - Patches: [Runtime patch guide](vllm_sail/patch/README.md). Try registration APIs,
   platform hooks and attention extensions first. Every patch requires `reason`
   and `remove_when`.

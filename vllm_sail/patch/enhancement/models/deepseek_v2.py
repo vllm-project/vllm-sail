@@ -16,6 +16,7 @@ from vllm.model_executor.models import deepseek_v2 as upstream
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _upstream_init = upstream.init_indexer_wk_weights_proj
 _upstream_finish = upstream.Indexer.process_weights_after_loading
@@ -29,7 +30,7 @@ _upstream_indexer_init = upstream.Indexer.__init__
     remove_when="The upstream projection helper supports separate PPU quantized wk and BF16 scoring.",
 )
 def init_projections(indexer, hidden_size, quant_config, prefix, **kwargs):
-    indexer.use_ppu_split_indexer = current_platform.is_ppu() and not (
+    indexer.use_ppu_split_indexer = is_ppu(current_platform) and not (
         quant_config is not None and quant_config.get_name() == "modelopt_fp4"
     )
     if not indexer.use_ppu_split_indexer:
@@ -61,7 +62,7 @@ def process_weights_after_loading(self):
 )
 def indexer_init(self, *args, **kwargs):
     _upstream_indexer_init(self, *args, **kwargs)
-    self.use_ppu_int8_indexer = current_platform.is_ppu() and not current_platform.supports_fp8()
+    self.use_ppu_int8_indexer = is_ppu(current_platform) and not current_platform.supports_fp8()
     if self.use_ppu_split_indexer or self.use_ppu_int8_indexer:
         self.use_fused_indexer_q = False
 

@@ -64,11 +64,13 @@ def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_sourc
     assert ast.unparse(copied.args.args[0].annotation) == "Worker"
     assert ast.literal_eval(original.args.args[0].annotation) == "Worker"
     copied.args.args[0].annotation = original.args.args[0].annotation
+    helper_import = copied.body.pop(1)
+    assert ast.unparse(helper_import) == "from vllm_sail.platform_utils import is_ppu"
     for node in ast.walk(copied):
         if isinstance(node, ast.If):
             if (
                 ast.unparse(node.test)
-                == "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules and (not current_platform.is_ppu())"
+                == "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules and (not is_ppu(current_platform))"
             ):
                 node.test = ast.parse(
                     "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules",
@@ -80,7 +82,7 @@ def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_sourc
                 for child in (
                     statement.body
                     if isinstance(statement, ast.If)
-                    and ast.unparse(statement.test) == "not current_platform.is_ppu()"
+                    and ast.unparse(statement.test) == "not is_ppu(current_platform)"
                     else [statement]
                 )
             ]

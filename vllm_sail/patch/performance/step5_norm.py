@@ -13,6 +13,7 @@ import math
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.step5.nvidia.layernorm"
 _NAME = "_step5_rms_norm"
@@ -39,7 +40,7 @@ def install() -> bool:
 
     @functools.wraps(original)
     def _step5_rms_norm(x, weight, variance_epsilon, zero_centered, out_dtype=None):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return original(x, weight, variance_epsilon, zero_centered, out_dtype)
         nonlocal candidate
         if candidate is None:

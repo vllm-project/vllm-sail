@@ -2,6 +2,7 @@
 """Admit MooncakeConnector to the Step5 DSA KV-transfer whitelist on PPU."""
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _TARGET = "vllm.models.step5.nvidia.model"
 _installed = False
@@ -29,7 +30,7 @@ def install() -> None:
         remove_when="Upstream whitelists MooncakeConnector for Step5 DSA.",
     )
     def _verify_step5_dsa_kv_transfer_compatibility(vllm_config):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return original(vllm_config)
         config = vllm_config.kv_transfer_config
         if config is None or not config.is_kv_transfer_instance:

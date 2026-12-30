@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 
 def install() -> None:
@@ -39,7 +40,7 @@ def install() -> None:
     def compile_many(self, compile_keys) -> None:
         from vllm.platforms import current_platform
 
-        if not current_platform.is_ppu() or current_platform.has_device_capability(89):
+        if not is_ppu(current_platform) or current_platform.has_device_capability(89):
             return original(self, compile_keys)
 
         import torch

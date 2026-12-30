@@ -74,11 +74,12 @@ from vllm_sail.attention.ops.mla_sparse import (
     kv_cache_as_quant_view,
 )
 from vllm_sail.models.glm5_next.ops.kpool_quant import rotate128
+from vllm_sail.platform_utils import is_ppu
 
 if current_platform.is_cuda_alike():
     from vllm import _custom_ops as ops
 
-if current_platform.is_ppu():
+if is_ppu(current_platform):
     from vllm_sail.utils.deep_gemm import (
         get_num_sms,
         get_paged_mqa_logits_metadata,

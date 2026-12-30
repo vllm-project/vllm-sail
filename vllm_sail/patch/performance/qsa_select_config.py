@@ -118,6 +118,8 @@ from __future__ import annotations
 import importlib
 from functools import lru_cache
 
+from vllm_sail.platform_utils import is_ppu
+
 _QSA_OPS_MODULE = "vllm.models.qwen4_exp.nvidia.ops.qsa"
 
 REASON = (
@@ -156,7 +158,7 @@ _installed = False
 def _on_ppu() -> bool:
     from vllm.platforms import current_platform
 
-    return current_platform.is_ppu()
+    return is_ppu(current_platform)
 
 
 def ppu_select_config(

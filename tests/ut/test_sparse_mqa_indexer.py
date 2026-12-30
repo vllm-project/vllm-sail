@@ -377,7 +377,7 @@ def test_sparse_constructors_preserve_selected_upstream_state(
 ):
     class WithoutPPU(ast.NodeTransformer):
         def visit_If(self, node):
-            if ast.unparse(node.test) == "current_platform.is_ppu()":
+            if ast.unparse(node.test) == "is_ppu(current_platform)":
                 return node.orelse
             return self.generic_visit(node)
 
@@ -388,6 +388,10 @@ def test_sparse_constructors_preserve_selected_upstream_state(
     patched = WithoutPPU().visit(patched)
     patched.name = original.name
     patched.decorator_list = []
+    assert (
+        ast.unparse(patched.body.pop(0))
+        == "from vllm_sail.platform_utils import is_ppu"
+    )
     # bind_body requires an explicit class in super(); all remaining statements
     # must retain the selected pin's initialization and non-PPU behavior.
     patched.body[0] = original.body[0]

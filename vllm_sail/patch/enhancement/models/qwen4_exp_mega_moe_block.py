@@ -93,6 +93,7 @@ from vllm.platforms import current_platform
 from vllm_sail import envs
 from vllm_sail.patch.utils import patch
 from vllm_sail.utils.deep_gemm_mega import resolve_expert_dtype
+from vllm_sail.platform_utils import is_ppu
 
 _MEGA_MODULE = "vllm.models.qwen4_exp.nvidia.mega_moe"
 _MODEL_MODULE = "vllm.models.qwen4_exp.nvidia.model"
@@ -188,7 +189,7 @@ class PPUQwen4ExpMegaMoeBlock(Qwen4ExpSparseMoeBlock):
     """
 
     def __init__(self, vllm_config, prefix: str = "") -> None:
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             # Non-PPU runs keep the upstream block: never constructed here.
             # (The symbol replacement below is PPU-gated at install time,
             # but a direct import on CUDA should still fail loudly.)
@@ -544,7 +545,7 @@ def install() -> None:
     v0.35.0, ``974bded893`` and the v0.36.0 branch point (``86057816a9``).
     vLLM 0.34 has no native block. This hook skips a missing provider.
     """
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
 
     try:
