@@ -11,6 +11,7 @@ model's fp8 Triton kpool kernels unconditionally.
 The OOT subclass binds both enabled and disabled custom-op paths to
 the helpers below. It keeps upstream FP8 on M890 and uses the dedicated
 INT8 op on 810E.
+PCP writes pooled keys in causal order before scoring local queries.
 
 Do not import ``vllm.model_executor.layers.sparse_attn_indexer_kpool`` (or the
 legacy ``vllm.models.glm5next.nvidia.attention`` that uses it): it registers the
@@ -174,8 +175,17 @@ def forward_ppu(
         }
         if "topk_backend" in _UPSTREAM_FORWARD_CUDA_KEYS:
             upstream_kwargs["topk_backend"] = topk_backend
+        scorer = self
+        parallel = getattr(self, "_parallel_config", None)
+        if (
+            is_ppu(current_platform)
+            and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        ):
+            from vllm_sail.models.glm5_next.pcp import kpool_scorer
+
+            scorer = kpool_scorer(self, k, gate_score, compress_ape, index_kpool)
         return _upstream_forward_cuda(
-            self, hidden_states, q_quant, k, weights, **upstream_kwargs
+            scorer, hidden_states, q_quant, k, weights, **upstream_kwargs
         )
 
     if getattr(self, "dcp_world_size", 1) != 1:
@@ -183,15 +193,6 @@ def forward_ppu(
             "PPU INT8 kpool indexer requires decode context parallel size 1; "
             "distributed cache mapping and global top-k merge are not implemented"
         )
-    # PCP uses rank-local K/gate while supplying a rank-major expanded slot mapping;
-    # INT8 pool and tail writes lack a matching gather, so prefill cu_seq_lens cannot simply be swapped.
-    parallel = getattr(self, "_parallel_config", None)
-    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
-        raise NotImplementedError(
-            "PPU INT8 kpool indexer requires prefill context parallel size 1; "
-            "PCP pool/tail cache input gathering is not implemented"
-        )
-
     # ``topk_backend`` selects among the CUDA top-k dispatches
     # (cooperative/persistent). The PPU op always uses the ``torch.ops._C``
     # top-k kernels exercised by the DSA INT8 path, so the flag is accepted for
@@ -202,6 +203,11 @@ def forward_ppu(
         raise ValueError(
             "SAIL GLM INT8 indexer_logits_dtype must match the producer weights dtype"
         )
+    parallel = getattr(self, "_parallel_config", None)
+    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
+        from vllm_sail.models.glm5_next.pcp import kpool_scorer
+
+        self = kpool_scorer(self, k, gate_score, compress_ape, index_kpool, int8=True)
     if isinstance(q_quant, tuple):
         q_values, q_scale = q_quant
     else:
@@ -245,7 +251,11 @@ def forward_native(
     positions: torch.Tensor | None = None,
     topk_backend: str = "auto",
 ):
-    if is_ppu(current_platform) and not current_platform.supports_fp8():
+    parallel = getattr(self, "_parallel_config", None)
+    if is_ppu(current_platform) and (
+        not current_platform.supports_fp8()
+        or getattr(parallel, "prefill_context_parallel_size", 1) > 1
+    ):
         return self.forward_cuda(
             hidden_states,
             q_quant,
