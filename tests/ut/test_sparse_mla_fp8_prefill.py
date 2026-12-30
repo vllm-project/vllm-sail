@@ -9,6 +9,7 @@ a fake ``flash_mla`` wheel that records the quantized kernel call.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -214,8 +215,10 @@ def fp8_prefill(monkeypatch, modules):
     add("vllm_sail", envs=envs)
     add("vllm.platforms.interface", DeviceCapability=tuple)
     add("vllm.utils.platform_utils", num_compute_units=lambda device: 1)
-    module = add("vllm_sail.attention.backends.sparse_mla_fp8_prefill")
-    exec(compile(MODULE.read_text(), str(MODULE), "exec"), vars(module))
+    module = load_patch(MODULE)
+    monkeypatch.setitem(
+        sys.modules, "vllm_sail.attention.backends.sparse_mla_fp8_prefill", module
+    )
     backend = load_patch(BACKEND)
     return NS(
         backend=backend,
