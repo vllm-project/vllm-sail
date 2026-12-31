@@ -42,6 +42,23 @@ Modules, and why each is import-on-install like the rest of the framework:
   were checked in v0.35.0, ``974bded893`` and the v0.36.0 branch point
   (``86057816a9``). Installation uses the upstream symbol,
   independent of the version string. Deploy SAIL with its pinned vLLM build.
+* ``qwen4_exp_pcp_worker`` — Qwen4Exp prefill context parallel worker infra:
+  manager selection, rank-local dummy-run budget and dual metadata builders
+  (upstream PR #70326). Installs before the QSA patches so their captures see
+  the PCP-aware bodies.
+* ``qwen4_exp_pcp`` — Qwen4Exp model/state PCP flow (upstream PR #70326):
+  GDN/PLE run on the gathered global batch with PCP-sharded GDN weights,
+  PLE n-gram context comes from the global batch, and the model state merges
+  local (builder 0) and global (builder 1) attention metadata.
+* ``qwen4_exp_pcp_qsa`` — Qwen4Exp QSA owner/indexer PCP (upstream PR #70326):
+  local Q rows attend over KV gathered and written at global slots; the
+  indexer selects locally but updates its caches from global rows. Installs
+  before the FA3/fp4 QSA patches so their module-level captures see the
+  PCP-aware bodies.
+* ``qwen4_exp_pcp_qsa_prepare`` — Qwen4Exp QSA fused pre-indexer PCP kernel
+  (upstream PR #70326): local Q / global K in one launch with an optional
+  main prepare. Installs before the fp4 patch so its ``qsa_prepare`` capture
+  sees the PCP-aware wrapper; fp4 falls back to it under PCP.
 * ``qwen4_exp_qsa`` — route Qwen4Exp QSA through PPU FA3's CUDA kernel where it
   can run the shape; upstream hard-wires the Triton one.
 * ``qwen4_exp_qsa_fp4`` — QSA indexer compressed key cache as MXFP4, scored by
@@ -95,6 +112,10 @@ from vllm_sail.patch.enhancement.models import (
     qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
     qwen4_exp_mega_moe_block,  # noqa: F401
+    qwen4_exp_pcp_worker,  # noqa: F401
+    qwen4_exp_pcp,  # noqa: F401
+    qwen4_exp_pcp_qsa,  # noqa: F401 (before the FA3/fp4 module-level captures)
+    qwen4_exp_pcp_qsa_prepare,  # noqa: F401 (before the fp4 qsa_prepare capture)
     qwen4_exp_qsa,  # noqa: F401
     qwen4_exp_qsa_fp4,  # noqa: F401
     step5_dsa_backend,  # noqa: F401
