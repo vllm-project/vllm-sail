@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
-from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
-from vllm.models.hy_v4_flash.nvidia import attention as _attention
-from vllm.models.hy_v4_flash.nvidia import compressed_indexer as _indexer
+from importlib import import_module
+
+from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+    HYV4FlashMLASparseBackend,
+    HYV4FlashMLASparseImpl,
+)
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
@@ -17,8 +20,11 @@ from vllm_sail.platform_utils import is_ppu
 _ATTENTION_MODULE = "vllm.models.hy_v4_flash.nvidia.attention"
 _INDEXER_MODULE = "vllm.models.hy_v4_flash.nvidia.compressed_indexer"
 
-_upstream_attention_init = _attention.HYV4FlashAttention.__init__
-_upstream_indexer_forward = _indexer.FlashCompressedIndexer.forward
+
+class PPUHYV4FlashMLASparseImpl(HYV4FlashMLASparseImpl):
+    def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
+        # Keep HYV4's learnable sink, but pad to the SAIL kernel's 64/128 heads.
+        return False
 
 
 @patch(
@@ -37,6 +43,12 @@ _upstream_indexer_forward = _indexer.FlashCompressedIndexer.forward
 class PPUHYV4FlashMLASparseBackend(HYV4FlashMLASparseBackend):
     """Keep HYV4's sink kernels, metadata builder and cache identity."""
 
+    @staticmethod
+    def get_impl_cls():
+        if not is_ppu(current_platform):
+            return HYV4FlashMLASparseBackend.get_impl_cls()
+        return PPUHYV4FlashMLASparseImpl
+
     @classmethod
     def supports_compute_capability(cls, capability):
         if not is_ppu(current_platform):
@@ -47,6 +59,14 @@ class PPUHYV4FlashMLASparseBackend(HYV4FlashMLASparseBackend):
         )
 
         return PPUFlashMLASparseBackend.supports_compute_capability(capability)
+
+
+# Importing attention defines both SWA subclasses in swa.py. They must see
+# the sink backend above when Python builds their method resolution order.
+_attention = import_module(_ATTENTION_MODULE)
+_indexer = import_module(_INDEXER_MODULE)
+_upstream_attention_init = _attention.HYV4FlashAttention.__init__
+_upstream_indexer_forward = _indexer.FlashCompressedIndexer.forward
 
 
 # Borrowed from vLLM 7f302bd2a97bb2d2ad904207a5729c855963070f.
