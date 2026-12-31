@@ -200,6 +200,10 @@ def _recipe_entries(
 
     if tier not in ppu_recipe.POLICY_TIERS:
         raise ValueError(f"unknown recipe tier {tier!r}")
+    check_compatibility = {
+        "fast_sanity": ppu_recipe.check_fast_sanity_compatibility,
+        "model_sanity": ppu_recipe.check_model_sanity_compatibility,
+    }.get(tier, ppu_recipe.check_single_node_sanity_compatibility)
     policy_rel_dir = Path("tests") / "ppu" / "policy" / "models"
     policy_dir = active_root / policy_rel_dir
     if policy_dir.is_symlink():
@@ -269,11 +273,6 @@ def _recipe_entries(
                 if max_devices is not None
                 else SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(resolved["hardware"])
             )
-            check_compatibility = (
-                ppu_recipe.check_fast_sanity_compatibility
-                if tier == "fast_sanity"
-                else ppu_recipe.check_single_node_sanity_compatibility
-            )
             incompat_reason = check_compatibility(
                 resolved, hardware=hardware, max_devices=eff_max_devices
             )
@@ -281,13 +280,16 @@ def _recipe_entries(
                 if requested:
                     raise ValueError(f"recipe policy {slug!r} {incompat_reason}")
                 continue
-            if tier == "fast_sanity" and resolved["topology"]["nodes"] > 1:
-                schedule = {
-                    "nodes": resolved["topology"]["nodes"],
-                    "devices_per_node": resolved["topology"]["devices_per_node"],
-                }
-                if resolved.get("draft_hf_model_id"):
-                    schedule["draft_model_id"] = resolved["draft_hf_model_id"]
+            dispatch = schedule.copy()
+            multi_node = resolved["topology"]["nodes"] > 1
+            if multi_node:
+                dispatch.update(
+                    nodes=resolved["topology"]["nodes"],
+                    devices_per_node=resolved["topology"]["devices_per_node"],
+                )
+            draft = resolved.get("draft_hf_model_id")
+            if draft and (tier == "model_sanity" or multi_node):
+                dispatch["draft_model_id"] = draft
             key = slug
             if (
                 tier == "light_perf"
@@ -305,7 +307,7 @@ def _recipe_entries(
                     "golden_model_key": resolved["golden_model_key"],
                     "ppu_count": int(resolved["ppu_count"]),
                     "config_digest": resolved["config_digest"],
-                    **schedule,
+                    **dispatch,
                     **(
                         {"preset": resolved["preset"]}
                         if resolved["preset"] is not None

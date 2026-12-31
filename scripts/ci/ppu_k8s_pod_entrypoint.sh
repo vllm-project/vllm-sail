@@ -6,6 +6,16 @@ set -Eeuo pipefail
 mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts|recipe-fast-mounts}
 dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
+
+# Require a complete allocation before enabling multi-node Model Sanity,
+# both on the trusted host (device mounts) and inside each worker pod.
+valid_model_sanity_layout() {
+    case "${TIER:-}:${PPU_CI_RECIPE_HARDWARE:-}:${PPU_CI_RECIPE_NODES:-1}:${PPU_CI_DEVICE_COUNT:-}" in
+        model_sanity:zhenwu_m890:[24]:8|model_sanity:zhenwu_810e:2:16) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == recipe-fast-mounts ]]; then
     hf_home="${dataset_root}/hf_cache"
     gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
@@ -24,9 +34,12 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
     }
 
     draft_cache=''
-    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
+    if [[ "$mode" == recipe-mount-probe ||
+          ( "${PR_CANDIDATE:-}" == true && ( "$mode" == recipe-fast-mounts || -n "${DRAFT_MODEL_ID:-}" ) ) ]]; then
         model_cache=$(cache_for_model "${MODEL_ID:-}")
         if [[ -n "${DRAFT_MODEL_ID:-}" ]]; then
+            [[ "$mode" == recipe-fast-mounts || "${TIER:-}" == model_sanity ||
+               ( "$mode" == recipe-mount-probe && "${TIER:-}" == fast_sanity ) ]] || exit 2
             draft_cache=$(cache_for_model "$DRAFT_MODEL_ID")
             [[ "$draft_cache" != "$model_cache" ]] || exit 2
         fi
@@ -46,7 +59,7 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
         if [[ "$valid_revision" == true ]] &&
             snapshot=$(realpath "$model_cache/snapshots/$rev" 2>/dev/null) &&
             [[ -d "$snapshot" ]]; then
-            if [[ "${TIER:-}" == fast_sanity ]]; then
+            if [[ "${TIER:-}" == fast_sanity || -n "$draft_cache" ]]; then
                 # Never bind a model directory that aliases a broader NAS tree.
                 if [[ "$(realpath "$model_cache" 2>/dev/null)" != "$model_cache" ]]; then
                     echo 'Mount probe refused an aliased model cache' >&2
@@ -107,7 +120,7 @@ PY
             exit 2
         fi
         if [[ "$snapshot" == "$hf_home/"* ]]; then
-            if [[ "${TIER:-}" == fast_sanity && "$snapshot" != "$model_cache/"* ]]; then
+            if [[ ( "${TIER:-}" == fast_sanity || -n "$draft_cache" ) && "$snapshot" != "$model_cache/"* ]]; then
                 echo 'Snapshot points outside the selected model cache' >&2
                 exit 2
             fi
@@ -135,7 +148,6 @@ PY
         fi
         snapshot=$(probe_snapshot "$model_cache")
         if [[ -n "$draft_cache" ]]; then
-            [[ "${TIER:-}" == fast_sanity ]] || exit 2
             draft_snapshot=$(probe_snapshot "$draft_cache")
             printf 'PPU_RECIPE_DRAFT_MOUNT %s %s\n' "$ART_NONCE" "$draft_snapshot"
         fi
@@ -178,7 +190,10 @@ PY
         if [[ -n "$draft_cache" ]]; then
             draft_snapshot=$(read_mount PPU_RECIPE_DRAFT_MOUNT)
             [[ "$draft_snapshot" != catalog:* ]] || exit 2
-            volumes+=",${draft_cache}:${draft_cache}:ro"
+            # Model Sanity already mounts the complete read-only Hub cache.
+            if [[ "$mode" == recipe-fast-mounts ]]; then
+                volumes+=",${draft_cache}:${draft_cache}:ro"
+            fi
             if [[ "$draft_snapshot" != - && "$draft_snapshot" != "$snapshot" ]]; then
                 volumes+=",${draft_snapshot}:${draft_snapshot}:ro"
             fi
@@ -186,7 +201,11 @@ PY
     fi
     # Only M890 multi-node workers require the IMEX and RDMA device directories.
     # A missing read-only hostPath would prevent the pod from starting on 810E.
-    if [[ "$mode" == recipe-fast-mounts && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+    if [[ "$mode" == recipe-mounts && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]] && ! valid_model_sanity_layout; then
+        echo 'Invalid multi-node Model Sanity allocation' >&2
+        exit 2
+    fi
+    if [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
           "${PPU_CI_RECIPE_NODES:-1}" =~ ^[2-4]$ ]]; then
         for device_dir in /dev/alixpu-caps-imex-channels /dev/infiniband; do
             volumes+=",${device_dir}:${device_dir}:ro"
@@ -242,16 +261,28 @@ if [[ ! "${PPU_CI_DEVICE_COUNT}" =~ ^[1-9][0-9]?$ ]] ||
     exit 2
 fi
 if [[ "$mode" == recipe-sanity && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
-    [[ "${TIER:-}" == fast_sanity && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
-       "$PPU_CI_RECIPE_NODES" =~ ^[2-4]$ && "${NNODES:-}" == "$PPU_CI_RECIPE_NODES" &&
+    if [[ "${TIER:-}" == fast_sanity && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+          "$PPU_CI_RECIPE_NODES" =~ ^[2-4]$ ]]; then
+        sanity_name='Fast Sanity'
+    elif valid_model_sanity_layout; then
+        sanity_name='Model Sanity'
+    else
+        echo 'Invalid multi-node recipe allocation' >&2
+        exit 2
+    fi
+    [[ "${NNODES:-}" == "$PPU_CI_RECIPE_NODES" &&
        "${NPROC_PER_NODE:-}" == "$PPU_CI_DEVICE_COUNT" &&
        "${NODE_RANK:-}" =~ ^[0-3]$ && "$NODE_RANK" -lt "$NNODES" &&
        -n "${MASTER_ADDR:-}" && -n "${MASTER_PORT:-}" ]] || {
-        echo 'Invalid multi-node Fast Sanity allocation' >&2
+        echo "Invalid multi-node $sanity_name allocation" >&2
         exit 2
     }
-    export PCCL_MNNVL_ENABLE=1
-    printf 'Fast Sanity worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$NODE_RANK" "$NNODES" "$PCCL_MNNVL_ENABLE"
+    if [[ "$PPU_CI_RECIPE_HARDWARE" == zhenwu_m890 ]]; then
+        export PCCL_MNNVL_ENABLE=1
+    else
+        unset PCCL_MNNVL_ENABLE
+    fi
+    printf '%s worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$sanity_name" "$NODE_RANK" "$NNODES" "${PCCL_MNNVL_ENABLE:-unset}"
 fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
@@ -691,6 +722,10 @@ if not actual or any(capability != expected for capability in actual):
 PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
+    if [[ "${TIER:-}" == model_sanity && ( "${PPU_CI_RECIPE_NODES:-1}" != 1 || -n "${DRAFT_MODEL_ID:-}" ) ]]; then
+        # Use the mounted snapshots for both the offline checks and vLLM on every rank.
+        export HF_HUB_CACHE="${HF_HOME}/hub" HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
+    fi
     if [[ "$mode" == recipe-sanity && "${TIER:-fast_sanity}" == fast_sanity &&
           "$PPU_CI_REQUIRE_PR_ARTIFACT" == true ]]; then
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
