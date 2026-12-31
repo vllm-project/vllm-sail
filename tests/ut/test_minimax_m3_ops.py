@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bare-CPU behavioural regression for the MiniMax M3 ops quack-stub preload.
 
-``patch/enhancement/models/minimax_m3_ops.py`` registers a module-style
+``patch/enhancement/minimax_m3_ops.py`` registers a module-style
 ``PatchRecord`` (not ``@patch``) because the CuTeDSL kernel cannot be imported
 without a temporary ``quack`` stub. These tests exercise the preload mechanism
 against stubs: the kernel imports under the stub, the stub is removed afterwards,
@@ -21,9 +21,7 @@ import pytest
 
 from vllm_sail.patch.utils import PATCH_REGISTRY
 
-MODELS_DIR = (
-    Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement" / "models"
-)
+ENHANCEMENT_DIR = Path(__file__).parents[2] / "vllm_sail" / "patch" / "enhancement"
 _KERNEL = "vllm.models.minimax_m3.nvidia.ops.index_decode_score"
 _STUB_KEYS = (_KERNEL, "quack", "quack.compile_utils")
 
@@ -72,7 +70,9 @@ def _register_chain(monkeypatch: pytest.MonkeyPatch, dotted: str, leaf) -> None:
     modules[dotted] = leaf
     monkeypatch.setitem(sys.modules, dotted, leaf)
     for parent_name, child_name in zip(chain, chain[1:], strict=False):
-        setattr(modules[parent_name], child_name.rpartition(".")[2], modules[child_name])
+        setattr(
+            modules[parent_name], child_name.rpartition(".")[2], modules[child_name]
+        )
 
 
 def _load(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
@@ -80,7 +80,9 @@ def _load(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
     platforms.current_platform = _Platform  # type: ignore[attr-defined]
     _register_chain(monkeypatch, "vllm.platforms", platforms)
     name = f"_minimax_ops_test_{id(object())}"
-    spec = importlib.util.spec_from_file_location(name, MODELS_DIR / "minimax_m3_ops.py")
+    spec = importlib.util.spec_from_file_location(
+        name, ENHANCEMENT_DIR / "minimax_m3_ops.py"
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -149,3 +151,29 @@ def test_install_is_noop_on_non_ppu(monkeypatch) -> None:
     assert len(PATCH_REGISTRY) == before
     assert "quack" not in sys.modules
     _Platform.ppu = True
+
+
+def test_failed_preload_restores_existing_modules(monkeypatch):
+    module = _load(monkeypatch)
+    sys.modules.pop(_KERNEL, None)
+    saved = {key: types.ModuleType(key) for key in _STUB_KEYS[1:]}
+    sys.modules.update(saved)
+    before = len(PATCH_REGISTRY)
+
+    def fail(name):
+        assert name == _KERNEL
+        assert sys.modules["quack"] is not saved["quack"]
+        raise ImportError("kernel dependency")
+
+    monkeypatch.setattr(importlib, "import_module", fail)
+    with pytest.raises(ImportError, match="kernel dependency"):
+        module.install()
+    assert all(sys.modules[key] is obj for key, obj in saved.items())
+    assert len(PATCH_REGISTRY) == before
+
+
+def test_guard_precedes_attention_registration():
+    source = (ENHANCEMENT_DIR / "__init__.py").read_text()
+    assert source.index("minimax_m3_ops.install()") < source.index(
+        "from vllm_sail.patch.enhancement import attention"
+    )

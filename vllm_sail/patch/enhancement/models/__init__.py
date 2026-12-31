@@ -82,7 +82,6 @@ from vllm_sail.patch.enhancement.models import (
     llama4,  # noqa: F401
     minimax_m3,  # noqa: F401
     minimax_m3_msa,  # noqa: F401
-    minimax_m3_ops,  # noqa: F401
     moe_marlin_gate,  # noqa: F401
     qwen3_moe,  # noqa: F401
     qwen3_next,  # noqa: F401
@@ -95,6 +94,3 @@ from vllm_sail.patch.enhancement.models import (
     step5_norm,  # noqa: F401
     step5_soft_fp8,  # noqa: F401
 )
-
-# Leaf-style: preload the MiniMax ops package without quack on PPU.
-minimax_m3_ops.install()
