@@ -23,6 +23,7 @@ GEMM's strided query column slice straight through, instead of copying it
 contiguous on every prefill step;
 `qsa_select_config`: a PPU-measured launch-config table for the
 Qwen4Exp/Qwen3.8-Flash-Next QSA sparse-attention split-K kernel;
+`qwen4_exp_hc`: a separate up projection for large Qwen4Exp HC batches on M890;
 `step5_dsa`: the opt-in resident-block Step5 DSA indexer scoring kernel; and
 `topk_topp_sparse_histogram`: the M890-only Triton sampler histogram counting
 occupied bins with direct global atomics and reducing the open last bin once
@@ -34,6 +35,7 @@ from vllm_sail.patch.performance import kimi_k3_attn_res  # noqa: F401
 from vllm_sail.patch.performance import kimi_k3_dsa_front_end  # noqa: F401
 from vllm_sail.patch.performance import mla_mqa_query_concat  # noqa: F401
 from vllm_sail.patch.performance import qsa_select_config
+from vllm_sail.patch.performance import qwen4_exp_hc  # noqa: F401
 from vllm_sail.patch.performance import sparse_mla_fp8_prefill  # noqa: F401
 from vllm_sail.patch.performance import step5_dense_gemm
 from vllm_sail.patch.performance import step5_dsa  # noqa: F401
