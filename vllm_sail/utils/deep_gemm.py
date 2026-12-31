@@ -713,6 +713,16 @@ def _mxfp4_e8m0_scales_to_fp32(scales: torch.Tensor) -> torch.Tensor:
     return bits.view(torch.float32)
 
 
+def _decode_mxfp4_scale_pairs(scales, k_packed):
+    # Each uint16 pair holds two E8M0 bytes. With an odd number of K
+    # groups, the last high byte is padding, not another scale.
+    raw = scales.contiguous().view(torch.uint8)
+    groups = (k_packed * 2 + 31) // 32
+    if scales.dtype == torch.uint16 and groups % 2 and raw.shape[-1] == groups + 1:
+        raw = raw[..., :groups].contiguous()
+    return _mxfp4_e8m0_scales_to_fp32(raw)
+
+
 def _ppu17_unified_fp4_operands(a, b):
     """Adapt (packed-uint8, raw-uint8-scale) MXFP4 operands to the unified
     contiguous contract: int8-viewed packed FP4 plus float32 gran-32 scales
@@ -726,13 +736,13 @@ def _ppu17_unified_fp4_operands(a, b):
     if a_sf.dtype == torch.uint8:
         a_sf = _mxfp4_e8m0_scales_to_fp32(a_sf)
     elif a_sf.dtype == torch.uint16:
-        a_sf = _mxfp4_e8m0_scales_to_fp32(a_sf.contiguous().view(torch.uint8))
+        a_sf = _decode_mxfp4_scale_pairs(a_sf, a_q.shape[-1])
     if b_sf.dtype == torch.uint8:
         b_sf = _mxfp4_e8m0_scales_to_fp32(b_sf)
     elif b_sf.dtype == torch.uint16:
         # Legacy col-major E8M0 pairs (preprocess_mxfp4_scales output):
         # decode to row-major float32; the library packs it per call.
-        b_sf = _mxfp4_e8m0_scales_to_fp32(b_sf.contiguous().view(torch.uint8))
+        b_sf = _decode_mxfp4_scale_pairs(b_sf, b_q.shape[-1])
     return (a_q, a_sf), (b_q, b_sf)
 
 
@@ -755,8 +765,8 @@ def mxfp4_scales_to_ppu17_packed(
     )
     if not callable(transform):
         return _missing()
-    sf = _mxfp4_e8m0_scales_to_fp32(scales.contiguous().view(torch.uint8))
     num_groups, n, k_packed = weight.shape
+    sf = _decode_mxfp4_scale_pairs(scales, k_packed)
     return transform(sf, n, k_packed * 2, (1, 32), num_groups=num_groups)
 
 
