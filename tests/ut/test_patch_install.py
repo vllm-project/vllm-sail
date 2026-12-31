@@ -206,10 +206,11 @@ def test_mega_gate_uses_upstream_wrapper(installed_patches) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_auto_numa_binding_is_disabled(installed_patches) -> None:
-    from vllm.utils import numa_utils
-
-    assert numa_utils._can_auto_bind(None, 0) is False
+def test_numa_policy_leaves_upstream_binding_intact(installed_patches) -> None:
+    assert not any(
+        record.target.startswith("vllm.utils.numa_utils.")
+        for record in installed_patches
+    )
 
 
 @pytest.mark.requires_runtime

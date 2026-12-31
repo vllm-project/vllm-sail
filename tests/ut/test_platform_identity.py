@@ -148,6 +148,48 @@ def test_platform_preserves_flashinfer_sampler_setting(
     assert os.getenv(key) == setting
 
 
+@pytest.mark.parametrize(
+    ("requested", "nodes", "cpus", "expected"),
+    [
+        (None, None, None, False),
+        (True, None, None, True),
+        (False, None, None, False),
+        # ParallelConfig promotes explicit lists to numa_bind=True.
+        (True, [0, 1], None, True),
+        (True, None, ["0-3", "4-7"], True),
+        (True, [0, 1], ["0-3", "4-7"], True),
+        # Even before normalization, lists must never imply an opt-out.
+        (None, [0, 1], None, None),
+        (None, None, ["0-3", "4-7"], None),
+    ],
+)
+def test_ppu_numa_binding_is_opt_in(
+    platform_classes, modules, monkeypatch, requested, nodes, cpus, expected
+):
+    platform, _ = platform_classes
+    modules("vllm_sail.ops")
+    monkeypatch.setenv("VLLM_SAIL_STEP5_STATIC_REDUNDANT_EXPERTS", "0")
+    parallel = types.SimpleNamespace(
+        use_ubatching=False,
+        numa_bind=requested,
+        numa_bind_nodes=nodes,
+        numa_bind_cpus=cpus,
+    )
+    config = types.SimpleNamespace(
+        parallel_config=parallel,
+        model_config=None,
+        kernel_config=types.SimpleNamespace(moe_backend="auto"),
+        compilation_config=types.SimpleNamespace(custom_ops=[]),
+        attention_config=types.SimpleNamespace(),
+        speculative_config=None,
+    )
+    for _ in range(2):
+        platform.apply_config_platform_defaults(config)
+        assert parallel.numa_bind is expected
+        assert parallel.numa_bind_nodes is nodes
+        assert parallel.numa_bind_cpus is cpus
+
+
 def test_ppu_identity_exists_before_general_patches(platform_classes):
     PPUPlatform, CudaPlatformBase = platform_classes
     platform = PPUPlatform()

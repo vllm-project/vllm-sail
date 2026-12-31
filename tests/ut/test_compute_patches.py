@@ -5,7 +5,6 @@ Covers the patch modules that wire the compute core into stock vLLM:
 
 * ``deep_gemm_redirect``  — fp8_utils / fp8 / input_quant_fp8 helper rebinding
 * ``kernel_warmup``       — PPU DeepGEMM warmup appended to kernel_warmup
-* ``quant_keys``          — int8 QuantKey constants for the Acext path
 * ``tuned_config_lookup`` — block-quant configs found in the plugin directory
 * ``int8_quant``          — Triton int8 quant with rounding + forced-Triton knobs
 
@@ -13,8 +12,7 @@ Covers the patch modules that wire the compute core into stock vLLM:
 ``patch/enhancement/models/moe_marlin_gate.py`` and tested in
 ``test_model_patches.py``.)
 
-Every test asserts the patch *landed* (marker present) before asserting
-behaviour, mirroring ``test_patch_install.py``.
+Also verify that the Acext path can use upstream's INT8 constants unchanged.
 """
 
 from __future__ import annotations
@@ -367,20 +365,19 @@ def test_register_ppu_sampler_warmups_gating(monkeypatch, installed):
 
 
 # ---------------------------------------------------------------------------
-# quant_keys
+# Upstream INT8 quantization
 # ---------------------------------------------------------------------------
 
 
-def test_int8_quant_keys_constants_exist(installed) -> None:
+def test_acext_uses_upstream_int8_constants(installed) -> None:
     import torch
     from vllm.model_executor.layers.quantization.utils import quant_utils
 
-    assert (
-        quant_utils.kStaticChannelScale.group_shape
-        is quant_utils.GroupShape.PER_CHANNEL
+    assert quant_utils.kStaticChannelScale == quant_utils.ScaleDesc(
+        torch.float32, True, quant_utils.GroupShape.PER_CHANNEL
     )
-    assert (
-        quant_utils.kDynamicTokenScale.group_shape is quant_utils.GroupShape.PER_TOKEN
+    assert quant_utils.kDynamicTokenScale == quant_utils.ScaleDesc(
+        torch.float32, False, quant_utils.GroupShape.PER_TOKEN
     )
     assert quant_utils.kInt8StaticChannelSym == quant_utils.QuantKey(
         torch.int8, quant_utils.kStaticChannelScale, symmetric=True
@@ -388,6 +385,14 @@ def test_int8_quant_keys_constants_exist(installed) -> None:
     assert quant_utils.kInt8DynamicTokenSym == quant_utils.QuantKey(
         torch.int8, quant_utils.kDynamicTokenScale, symmetric=True
     )
+    targets = {record.target for record in installed.PATCH_REGISTRY}
+    for name in (
+        "kStaticChannelScale",
+        "kDynamicTokenScale",
+        "kInt8StaticChannelSym",
+        "kInt8DynamicTokenSym",
+    ):
+        assert f"{quant_utils.__name__}.{name}" not in targets
 
 
 # ---------------------------------------------------------------------------
