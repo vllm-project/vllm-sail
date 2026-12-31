@@ -692,8 +692,15 @@ if not actual or any(capability != expected for capability in actual):
 PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
+    local dg_access=writable dg_selector
     if [[ "$mode" == recipe-sanity && "${TIER:-fast_sanity}" == fast_sanity &&
           "$PPU_CI_REQUIRE_PR_ARTIFACT" == true ]]; then
+        dg_access=read-only
+    fi
+    # Inspect the image's installed package metadata from the trusted entrypoint.
+    dg_selector="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache_path.py"
+    dg_cache_root="$(python -I -B "$dg_selector" "$dg_access" "$dg_cache_root")"
+    if [[ "$dg_access" == read-only ]]; then
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
