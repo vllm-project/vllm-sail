@@ -59,6 +59,7 @@ def _reason(**overrides) -> str | None:
         min_tokens=4096,
         pcp_world=1,
         dcp_world=1,
+        dp_world=1,
         pp_world=1,
         capturing=False,
     )
@@ -78,6 +79,7 @@ def test_gate_fails_closed() -> None:
     assert _reason(world=4, replicas=3) is not None
     assert _reason(pcp_world=2) is not None
     assert _reason(dcp_world=4) is not None
+    assert _reason(dp_world=2) is not None
     assert _reason(pp_world=2) is not None
     assert _reason(capturing=True) is not None
     assert _reason(rows=4095) is not None
