@@ -210,6 +210,7 @@ def prefill(gate, modules, monkeypatch):
         )
         return data.values(), scale.values()
 
+    state.layer_cls = mod.PPUDeepseekV4MegaAttnAttention
     state.run = run
     state.compressed = lambda: [g for g in state.gathers if g[0] == "compressed"]
     return state
@@ -311,7 +312,14 @@ def test_invalidation_never_reuses_stale_kv(prefill, invalidate):
     assert prefill.inputs[-1][0] == [99] * 8 + [20] * 4
 
 
-def test_multichunk_prefill_regathers_evicted_chunks_with_bounded_storage(prefill):
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_multichunk_prefill_reuses_only_intact_tail(
+    prefill, monkeypatch, wide, piecewise
+):
+    monkeypatch.setattr(prefill.layer_cls, "_wide_prefill", lambda *_: wide)
+    prefill.piecewise = piecewise
+    reverse = wide and not piecewise
     prefill.plan = [(0, 1, 4, 6), (1, 2, 6, 8)]
     prefill.metadata.num_prefill_tokens = 4
     prefill.metadata.prefill_seq_lens = Ints([4, 6])
@@ -321,10 +329,25 @@ def test_multichunk_prefill_regathers_evicted_chunks_with_bounded_storage(prefil
     prefill.metadata.block_table = prefill.flash.block_table = Ints([0, 1])
     prefill.run(source=True)
     prefill.run(swa=30)
-    assert len(prefill.compressed()) == 4
-    assert prefill.inputs[-2][0] == [10] * 8 + [30] * 4
-    assert prefill.inputs[-1][0] == [10] * 12 + [30] * 4
-    assert len(prefill.workspace.slots) == 1
+    assert len(prefill.compressed()) == (3 if reverse else 4)
+    expected = [[10] * n + [30] * 4 for n in (8, 12)]
+    assert [kv for kv, _ in prefill.inputs[-2:]] == (
+        expected[::-1] if reverse else expected
+    )
+    prefill.run(swa=40)
+    assert len(prefill.compressed()) == (4 if reverse else 6)
+    assert prefill.inputs[-2][0] == [10] * 8 + [40] * 4
+    assert prefill.inputs[-1][0] == [10] * 12 + [40] * 4
+    assert prefill.plan == [(0, 1, 4, 6), (1, 2, 6, 8)]
+    prefill.workspace.evict()
+    prefill.cache.value = 99
+    prefill.run(swa=50)
+    assert all(kv[0] == 99 for kv, _ in prefill.inputs[-2:])
+    if piecewise:
+        assert prefill.workspace.retained_calls == 0
+        assert "vllm_sail.dsv41.prefill_tail" not in prefill.context.additional_kwargs
+    else:
+        assert len(prefill.workspace.slots) == 1
 
 
 def test_swa_only_never_retains_another_layers_local_cache(prefill):
@@ -354,3 +377,56 @@ def test_mixed_decode_prefill_offsets_and_actual_sequence_lengths(prefill):
     prefill.run(swa=30)
     assert len(prefill.compressed()) == 1
     assert prefill.inputs[-1][0] == [10] * 8 + [30] * 4
+
+
+def test_wide_prefill_contract(prefill):
+    layer = object.__new__(prefill.layer_cls)
+    layer._sail_flash_target = True
+    layer._sail_replay_start = 20
+    layer._uses_channelwise_o_proj = True
+    layer.layer_id = 19
+    swa = NS(
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_prefills=16,
+        num_prefill_tokens=67584,
+        pcp_partitioned=False,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        query_start_loc_cpu=[i * 4224 for i in range(17)],
+    )
+    assert layer._wide_prefill(swa)
+    for changes in (
+        dict(num_decodes=1),
+        dict(num_prefills=15),
+        dict(num_prefill_tokens=65536),
+        dict(pcp_partitioned=True),
+        dict(prefill_left_visible=1),
+    ):
+        assert not layer._wide_prefill(NS(**(vars(swa) | changes)))
+    swa.query_start_loc_cpu[5] += 1
+    assert not layer._wide_prefill(swa)
+    swa.query_start_loc_cpu[5] -= 1
+    layer.layer_id = 20
+    assert not layer._wide_prefill(swa)
+    layer.layer_id = 1
+    layer._sail_flash_target = False
+    assert not layer._wide_prefill(swa)
+
+
+@pytest.mark.parametrize("count,width", [(1, 8192), (3, 4224), (7, 1024)])
+def test_uniform_prefill_is_not_a_benchmark_case(prefill, count, width):
+    layer = prefill.layer_cls.__new__(prefill.layer_cls)
+    layer._sail_flash_target = layer._uses_channelwise_o_proj = True
+    layer.layer_id, layer._sail_replay_start = 1, 11
+    swa = NS(
+        num_prefills=count,
+        num_prefill_tokens=count * width,
+        num_decodes=0,
+        num_decode_tokens=0,
+        pcp_partitioned=False,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        query_start_loc_cpu=[i * width for i in range(count + 1)],
+    )
+    assert layer._wide_prefill(swa)
