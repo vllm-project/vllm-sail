@@ -16,7 +16,10 @@ ENGRAM_PATCH = "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py"
 
 @pytest.mark.parametrize("offload", [False, True])
 @pytest.mark.parametrize("use_thp", [False, True])
-def test_engram_channelwise_storage_keeps_real_fp32_scales(modules, offload, use_thp):
+@pytest.mark.parametrize("ppu", [False, True])
+def test_engram_channelwise_storage_keeps_real_fp32_scales(
+    modules, offload, use_thp, ppu
+):
     allocations = []
 
     def allocate(*shape, **kwargs):
@@ -66,10 +69,22 @@ def test_engram_channelwise_storage_keeps_real_fp32_scales(modules, offload, use
         DPSharedEngramStorage=type("Storage", (), {}),
         _allocate_huge_page_storage=lambda *args: None,
     )
+    register = Mock()
+    modules(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: ppu, register_triton_kernel_overrides=register
+        ),
+    )
     cls = load_patch(
         "vllm_sail/models/deepseek_v41/engram.py"
     ).ChannelwiseEngramEmbedding
+    register.assert_not_called()
     embedding = cls(10, 256, (10,), cpu_offload=offload, use_thp=use_thp)
+    if ppu:
+        register.assert_called_once_with()
+    else:
+        register.assert_not_called()
     assert [item[0] for item in allocations] == [(10, 256), (10, 1)]
     assert [item[1]["dtype"] for item in allocations] == ["fp8", "fp32"]
     assert all((item[1].get("device") == "cpu") is offload for item in allocations)
@@ -105,7 +120,6 @@ def patched_engram(modules):
         current_platform=SimpleNamespace(
             is_ppu=lambda: platform.ppu,
             is_device_capability=lambda cap: False,
-            register_triton_kernel_overrides=Mock(),
         ),
     )
     cuda = SimpleNamespace(
@@ -190,12 +204,7 @@ def test_engram_factory_keeps_offload_and_original_layouts(patched_engram, modul
     )
     embedding = kernel.Engram()
     assert embedding._create_embedding(layout, 0) is original
-    register = modules(
-        "vllm.platforms"
-    ).current_platform.register_triton_kernel_overrides
-    register.assert_not_called()
     embedding._create_embedding(layout, 1)
-    register.assert_called_once_with()
     assert calls == [
         ((20, 256, (8, 12)), {"cpu_offload": True, "dp_shared_memory": False})
     ]
@@ -330,6 +339,12 @@ def int8_storage(modules):
         DPSharedEngramStorage=Shared,
         _allocate_huge_page_storage=lambda size: None,
     )
+    modules(
+        "vllm.platforms",
+        current_platform=SimpleNamespace(
+            is_ppu=lambda: True, register_triton_kernel_overrides=Mock()
+        ),
+    )
     module = load_patch("vllm_sail/models/deepseek_v41/engram.py")
     return SimpleNamespace(
         module=module,
@@ -348,6 +363,7 @@ def test_int8_embedding_reuses_constructor_storage_and_loader(int8_storage, offl
     embedding = state.module.ChannelwiseEngramEmbedding(
         10, 256, (4, 6), cpu_offload=offload, weight_dtype="int8"
     )
+    state.module.current_platform.register_triton_kernel_overrides.assert_not_called()
     assert state.constructors == [
         (
             10,
