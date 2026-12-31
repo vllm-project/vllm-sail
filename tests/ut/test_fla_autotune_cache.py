@@ -30,6 +30,8 @@ def test_fla_overrides_only_target_autotuners(upstream_source_root, modules):
 
 
 class Autotuner:
+    arg_names = ("N",)
+
     def __init__(self, fn, configs, key, cache_results=False):
         self.fn = fn
         self.configs = configs
@@ -39,8 +41,12 @@ class Autotuner:
     def run(self, **kwargs):
         return self.fn(**kwargs)
 
+    __call__ = run
+
 
 class Heuristics:
+    arg_names = ("N",)
+
     def __init__(self, fn, values):
         self.fn = fn
         self.values = values
@@ -49,6 +55,8 @@ class Heuristics:
         for name, value in self.values.items():
             kwargs[name] = value(kwargs)
         return self.fn.run(**kwargs)
+
+    __call__ = run
 
 
 @pytest.fixture
@@ -99,6 +107,27 @@ def test_override_preserves_heuristics_and_enables_inner_cache(
     assert "skipping the cache_results patch" not in caplog.text
     assert target.kernel is original
     assert tuner.cache_results is False
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("arg_names", [None, ["N"]])
+def test_non_callable_fla_chain_preserves_aliases_and_heuristics(
+    cache_patch, upstream_source_root, arg_names
+):
+    module, target, _ = cache_patch
+    path = upstream_source_root / "vllm/triton_utils/dispatcher.py"
+    core = types.ModuleType("vllm.triton_utils.dispatcher")
+    exec(compile(path.read_text(), str(path), "exec"), vars(core))
+    tuner = Autotuner(lambda **kw: kw, [object()], ["N"])
+    target.kernel = alias = types.SimpleNamespace(
+        fn=tuner, values={"EVEN": lambda _: False}
+    )
+    if arg_names:
+        alias.arg_names = arg_names
+    core.register_kernels(module.get_fla_overrides())
+    core.override_kernel_heuristics({"_test_fla_ops.kernel": {"EVEN": True}})
+    assert target.kernel is alias and alias.fn is tuner
+    assert alias.values["EVEN"]({}) and tuner.cache_results
 
 
 def test_rebuild_preserves_pruning_benchmark_and_user_hooks(cache_patch):

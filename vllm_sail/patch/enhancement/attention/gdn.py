@@ -952,7 +952,8 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
         dtype = qkv_or_qkvz.dtype
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
-        _, state_dtype = self.get_state_dtype()
+        # get_state_dtype() is (conv, ssm[, d, k, g]); we only need the ssm dtype.
+        state_dtype = self.get_state_dtype()[1]
 
         # PPU MODIFICATION: begin
         # T = FLA_CHUNK_SIZE (64) is sufficient only for the non-PLA backends,
@@ -1012,6 +1013,7 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             head_v_dim=self.head_v_dim,
             apply_l2norm=True,
             output_g_exp=False,
+            beta_scale=self.beta_scale,
         )
         q = q.unsqueeze(0)
         k = k.unsqueeze(0)
@@ -1070,6 +1072,24 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            elif self._exports_checkpoints:
+                # Storing checkpoints is a kernel variant of its own.
+                (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+                    self._checkpoint_buffer_spec
+                )
+                fla_chunk_gated_delta_rule(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=False,
+                    checkpoint_state=checkpoint_state[:1],
+                    checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+                )
             # PPU MODIFICATION: begin
             if pla_sized:
                 pla_sized_warmup_done[0] = True

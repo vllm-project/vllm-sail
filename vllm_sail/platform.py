@@ -398,20 +398,36 @@ class PPUPlatform(CudaPlatformBase):
         sail_ops.ensure_lora_ops_initialized()
         super().import_kernels()
 
+    _triton_common_registered = False
+    _triton_device_registered = False
+
     @classmethod
-    @cache
     def register_triton_kernel_overrides(cls) -> None:
         """Install PPU kernels once, before the worker can warm up any JITs."""
         from vllm.triton_utils import HAS_TRITON
 
-        if not HAS_TRITON:
+        if not HAS_TRITON or cls._triton_device_registered:
             return
 
         from vllm.triton_utils.dispatcher import register_kernels
 
         from vllm_sail.triton_kernels import get_kernel_overrides
 
-        register_kernels(get_kernel_overrides(cls.get_device_capability()))
+        capability = cls.get_device_capability()
+        if capability is None:
+            logger.warning_once(
+                "PPU capability unavailable. Deferring FLA and sampler overrides "
+                "until registration with a visible device."
+            )
+            if cls._triton_common_registered:
+                return
+        overrides = get_kernel_overrides(
+            capability, include_common=not cls._triton_common_registered
+        )
+        if overrides:
+            register_kernels(overrides)
+        cls._triton_common_registered = True
+        cls._triton_device_registered = capability is not None
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:

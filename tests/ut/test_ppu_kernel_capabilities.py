@@ -1081,6 +1081,11 @@ def test_fa_selection_and_fp8_contract(
         get_flash_attn_version=old,
         flash_attn_supports_kv_cache_dtype=old,
     )
+    diffkv = modules(
+        "vllm.v1.attention.backends.flash_attn_diffkv",
+        get_flash_attn_version=old,
+        flash_attn_supports_kv_cache_dtype=old,
+    )
     modules(
         "vllm.config",
         get_current_vllm_config_or_none=lambda: types.SimpleNamespace(
@@ -1094,6 +1099,11 @@ def test_fa_selection_and_fp8_contract(
     )
     load_patch("vllm_sail/patch/enhancement/attention/fa_utils.py")
     assert consumer.get_flash_attn_version is provider.get_flash_attn_version
+    assert diffkv.get_flash_attn_version is provider.get_flash_attn_version
+    assert (
+        diffkv.flash_attn_supports_kv_cache_dtype
+        is provider.flash_attn_supports_kv_cache_dtype
+    )
     assert consumer.get_flash_attn_version(requires_alibi=alibi) == expected
     assert consumer.flash_attn_supports_kv_cache_dtype(requires_alibi=alibi) == (
         expected == 3 and arch >= 89
@@ -1416,12 +1426,19 @@ def test_fa_sink_combination_respects_ppu_fa3_and_fp8_gates(
         FlashAttentionBackend=Backend,
         current_platform=types.SimpleNamespace(is_ppu=lambda: ppu),
         DeviceCapability=lambda major, minor: (major, minor),
-        get_flash_attn_version=lambda **kw: version,
+        get_flash_attn_version=lambda **kw: pytest.fail("stale FA version"),
         is_quantized_kv_cache=lambda dtype: dtype == "fp8",
-        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: pytest.fail(
+            "stale FP8 check"
+        ),
         FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
     plugin = load_patch("vllm_sail/attention/backends/flash_attn.py")
+    modules(
+        "vllm.v1.attention.backends.flash_attn",
+        get_flash_attn_version=lambda **kw: version,
+        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+    )
     result = plugin.PPUFlashAttentionBackend.supports_combination(
         128, "bf16", "fp8" if fp8 else "auto", 16, False, True, False, False, arch
     )
@@ -1457,6 +1474,9 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
     copied.decorator_list = original.decorator_list = []
     if combination:
         # Aside from relaxed sinks and PPU error wording, all existing and new gating conditions must match.
+        helpers = copied.body.pop(0)
+        assert isinstance(helpers, ast.ImportFrom)
+        assert helpers.module == "vllm.v1.attention.backends.flash_attn"
         for test in (
             "has_sink and device_capability < DeviceCapability(9, 0)",
             "kv_cache_dtype is not None and is_quantized_kv_cache(kv_cache_dtype) and not flash_attn_supports_kv_cache_dtype(kv_cache_dtype, head_size=head_size, head_size_v=getattr(cls, 'head_size_v', None), has_sinks=has_sink)",
