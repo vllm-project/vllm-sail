@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -35,6 +36,25 @@ def _clean_host_device_env() -> dict[str, str]:
         for k, v in os.environ.items()
         if k not in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
     }
+
+
+def _install_dg_stack(bin_dir):
+    # Provide image metadata to the version probe without installing the wheel.
+    site = bin_dir / "image"
+    dist = site / "deep_gemm-1.1.0+v1.2.0.ppu2.2.2.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text("Name: deep-gemm\nVersion: 1.1.0+v1.2.0.ppu2.2.2\n")
+    _write_exec(site / "bin/hgcc", "#!/bin/sh\necho PPU_VERSION 2 2 2\n")
+    _write_exec(
+        bin_dir / "python",
+        "#!/usr/bin/env bash\n"
+        'if [[ "${3:-}" == */ppu_k8s_dgcache_path.py ]]; then\n'
+        '  [[ "$1 $2" == "-I -B" ]] || exit 2\n'
+        f'  export PPU_SDK="{site}" PYTHONPATH="{site}"\n'
+        "  shift\n"
+        "fi\n"
+        'exec python3 "$@"\n',
+    )
 
 
 def _setup_staged_workspace(tmp_path: Path, mode: str) -> tuple[Path, Path, Path]:
@@ -151,6 +171,7 @@ def test_k8s_bisect_stages_fetched_objects_and_packs_only_result(tmp_path, case)
     elif case == "symlink-cursor":
         cursor.symlink_to(upstream)
     _install_fake_torch(tmp_path, bin_dir, host_device_count=1)
+    _install_dg_stack(bin_dir)
     env = {
         **_clean_host_device_env(),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -208,7 +229,9 @@ else:
     assert arg("--sail-root") == e["SAIL_ROOT"] and arg("--sail-wheels-dir") == e["SAIL_WHEELS_DIR"]
     assert e["CUDA_VISIBLE_DEVICES"] == "0" and e["NVIDIA_VISIBLE_DEVICES"] == "void"
     assert e["HF_HOME"] == e["PPU_CI_HF_HOME"] and e["HF_HUB_OFFLINE"] == e["TRANSFORMERS_OFFLINE"] == "1"
-    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == e["PPU_CI_DG_CACHE_DIR"]
+    expected = Path(e["PPU_CI_DG_CACHE_DIR"]) / "sdk-2.2.2/dg-1.1.0+v1.2.0.ppu2.2.2"
+    assert e["DG_JIT_CACHE_DIR"] == e["DG_CACHE_DIR"] == str(expected)
+    assert expected.is_dir()
     out.write_text(json.dumps({"tested": arg("--candidate-sha")}))
 """)
     proc = subprocess.run(
@@ -445,6 +468,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'if [[ "${TIER:-}" == fast_sanity ]]; then\n'
         '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
         '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
+        '  test ! -e "$DG_CACHE_DIR/legacy"\n'
         '  test ! -e "$(dirname "$DG_CACHE_DIR")/pending_dir"\n'
         '  if [[ "$TEST_CACHE" == warm ]]; then\n'
         '    test "$(cat "$DG_CACHE_DIR/warm")" = shared\n'
@@ -463,6 +487,12 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'ln -s /etc/passwd "${out_dir}/ignored-symlink.log"\n',
     )
 
+    _install_dg_stack(bin_dir)
+    dg_root = tmp_path / "nas"
+    dg_cache = shutil.copytree(
+        dg_cache, dg_root / "sdk-2.2.2/dg-1.1.0+v1.2.0.ppu2.2.2", symlinks=True
+    )
+    (dg_root / "legacy").write_text("do not seed")
     env = {
         **_clean_host_device_env(),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -478,7 +508,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         "HF_HOME": str(hf_home),
         "PPU_CI_HF_HOME": str(hf_home),
         "PPU_CI_REUSE_CHECKPOINT_ROOT": str(ckpt_root),
-        "PPU_CI_DG_CACHE_DIR": str(dg_cache),
+        "PPU_CI_DG_CACHE_DIR": str(dg_root),
         "TMPDIR": str(tmp_path),
         **extra_env,
     }
@@ -528,6 +558,7 @@ def test_nightly_worker_install_mode_dataset_and_collector(
     tmp_path, tier, skip, timeout_minutes
 ):
     staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
+    _install_dg_stack(bin_dir)
     dataset = tmp_path / "data"
     gsm = dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
     gsm.mkdir(parents=True)
@@ -545,6 +576,9 @@ def test_nightly_worker_install_mode_dataset_and_collector(
 set -eu
 test "$EXPECTED_VLLM_COMMIT" = "$PPU_CI_CANDIDATE_UPSTREAM_COMMIT"
 test "$PRESET" = test-preset
+test "$DG_JIT_CACHE_DIR" = "$DG_CACHE_DIR"
+test "$DG_CACHE_DIR" = "$PPU_CI_DG_CACHE_DIR/sdk-2.2.2/dg-1.1.0+v1.2.0.ppu2.2.2"
+touch "$DG_CACHE_DIR/nightly"
 test -d "$HF_HOME/hub"
 if [[ "$PPU_CI_SKIP_WHEEL_INSTALL" == true ]]; then test -z "$WHEELS_DIR"; else test -f "$WHEELS_DIR/wheel-manifest.json"; fi
 mkdir -p "$RESULTS_DIR/results"
@@ -826,9 +860,11 @@ def test_fast_sanity_device_mounts_only_for_m890_multinode(tmp_path, hardware, n
 def test_fast_sanity_checks_each_worker_and_packs_only_rank_zero(tmp_path, rank):
     staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
     _install_fake_torch(tmp_path, bin_dir, host_device_count=8)
+    _install_dg_stack(bin_dir)
     src = staged / ".ppu-test-source-100-1"
     _write_exec(
         src / "scripts/ci/ppu_e2e_recipe_sanity.sh",
+        'test "$DG_JIT_CACHE_DIR" = "$PPU_CI_DG_CACHE_DIR/sdk-2.2.2/dg-1.1.0+v1.2.0.ppu2.2.2" || exit 1\n'
         'echo "$NODE_RANK $CUDA_VISIBLE_DEVICES $PCCL_MNNVL_ENABLE" > "$RESULTS_DIR/rank.txt"\n',
     )
     env = {
