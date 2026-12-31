@@ -172,6 +172,21 @@ def test_fast_sanity_and_preview_readers_are_opt_in_per_topology(event):
     policy = find_step(steps, id="triton-cache")
     worker = find_step(steps, id="recipe")
     mounts = find_step(steps, id="mounts")
+    ctx = {
+        "github.event_name": event,
+        "inputs.pr_mode": True,
+        "vars.PPU_TRITON_FAST_READERS": "",
+        "vars.PPU_TRITON_MULTINODE_READERS": "",
+    }
+    assert not expression(policy["if"], ctx)
+    for readers in (
+        "vars.PPU_TRITON_FAST_READERS",
+        "vars.PPU_TRITON_MULTINODE_READERS",
+    ):
+        assert expression(policy["if"], {**ctx, readers: "zhenwu_m890"})
+        assert not expression(
+            policy["if"], {**ctx, readers: "zhenwu_m890", "inputs.pr_mode": False}
+        )
     assert steps.index(find_step(steps, id="verify-trusted")) < steps.index(policy)
     assert steps.index(policy) < steps.index(mounts)
     assert policy["env"]["TRUSTED_DIR"] == mounts["env"]["TRUSTED_DIR"]

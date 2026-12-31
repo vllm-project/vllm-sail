@@ -127,6 +127,24 @@ def test_invalid_metadata(tmp_path, field):
 
 
 @pytest.mark.parametrize(
+    "field, value",
+    [
+        ("shared", None),
+        ("shared", -1),
+        ("num_warps", "4"),
+        ("num_ctas", 0),
+        ("num_warps", True),
+        ("invalid-field", 0),
+    ],
+)
+def test_malformed_launch_metadata_skips_only_that_group(tmp_path, field, value):
+    group = _group(tmp_path / "nas", tmp_path / "local")
+    meta = group / "add.json"
+    meta.write_text(json.dumps({**json.loads(meta.read_text()), field: value}))
+    _assert_only_valid_sibling(tmp_path)
+
+
+@pytest.mark.parametrize(
     "extra", ["add.so", "add.autotune.json", "../target", "add.xyz"]
 )
 def test_reject_unexpected_group_members(tmp_path, extra):

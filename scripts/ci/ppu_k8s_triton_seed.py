@@ -4,6 +4,7 @@
 import base64
 import errno
 import json
+import keyword
 import os
 import re
 import shutil
@@ -20,9 +21,6 @@ _INDEX = re.compile(r"__grp__(@?[A-Za-z_][A-Za-z0-9_]{0,149})\.json")
 _STAGES = {"source", "ttir", "ttgir", "llir", "hgbin", "json"}
 # Consumed by CompiledKernel, PPUBackend.pack_metadata and HggcLauncher.
 _LAUNCH_FIELDS = {
-    "num_warps",
-    "num_ctas",
-    "shared",
     "global_scratch_size",
     "global_scratch_align",
     "profile_scratch_size",
@@ -109,6 +107,17 @@ def _members(directory, final, target, stack):
     if meta["target"] != {"backend": backend, "arch": arch, "warp_size": warp_size}:
         raise _OtherTarget
     digest = meta.get("hash")
+    # CompiledKernel builds a namedtuple and uses these launch limits
+    # directly. Reject malformed values before publishing the group.
+    if any(
+        not field.isidentifier() or field.startswith("_") or keyword.iskeyword(field)
+        for field in meta
+    ):
+        raise _InvalidGroup
+    for field in ("num_warps", "num_ctas", "shared"):
+        value = meta.get(field)
+        if type(value) is not int or value < (0 if field == "shared" else 1):
+            raise _InvalidGroup
     if (
         meta.get("backend_name") != "ppu"
         or meta.get("arch") != f"sm{arch}"
