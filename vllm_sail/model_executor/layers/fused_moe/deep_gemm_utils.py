@@ -684,6 +684,8 @@ def deepgemm_moe_permute(
     aq_out: torch.Tensor | None = None,
     is_block_wise_quant: bool = True,
     is_channel_wise_quant: bool = False,
+    *,
+    row_alignment: int | None = None,
 ):
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
@@ -699,6 +701,10 @@ def deepgemm_moe_permute(
     block_m, block_k = get_mk_alignment_for_contiguous_layout(
         is_blockwise=is_block_wise_quant, is_mxfp4=is_mxfp4
     )
+
+    if row_alignment is not None:
+        assert row_alignment > 0 and row_alignment % block_m == 0
+        block_m = row_alignment
 
     M_sum = compute_aligned_M(
         M=topk_ids.size(0),
