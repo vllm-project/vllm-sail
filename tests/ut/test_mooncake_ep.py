@@ -30,21 +30,21 @@ HIDDEN_CONSTANTS = {
 }
 
 
-def test_wiring_metadata_shape():
-    wiring = load_patch(WIRING)
-    assert len(wiring.METADATA) == 6
-    for entry in wiring.METADATA:
-        assert isinstance(entry, tuple) and len(entry) == 3
-        assert all(isinstance(part, str) and part for part in entry)
-    targets = {entry[0] for entry in wiring.METADATA}
-    assert targets == {
-        "vllm.config.parallel.All2AllBackend",
-        "vllm.model_executor.layers.fused_moe.config.MoEParallelConfig.use_mooncake_ep_kernels",
-        "vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.use_mooncake_ep_kernels",
+def _check_install(wiring, patch_utils_module, *, config_name=None):
+    wiring.install()
+    records = patch_utils_module.PATCH_REGISTRY
+    expected = {
         "vllm.config.parallel.ParallelConfig.use_batched_dp_moe",
         "vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.activation_format",
         "vllm.distributed.device_communicators.cuda_communicator.CudaCommunicator.__init__",
     }
+    if config_name is not None:
+        for name in (config_name, "FusedMoEConfig"):
+            expected.add(
+                f"vllm.model_executor.layers.fused_moe.config.{name}.use_mooncake_ep_kernels"
+            )
+    assert {record.target for record in records} == expected
+    assert all(record.reason and record.remove_when for record in records)
 
 
 def test_env_defaults_and_aliases(monkeypatch):
@@ -66,7 +66,9 @@ def test_env_defaults_and_aliases(monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_MOONCAKE_EP_BUFFER_MB", "256")
     assert envs.VLLM_SAIL_MOONCAKE_EP_BUFFER_MB == 256
     monkeypatch.setenv("VLLM_SAIL_MOONCAKE_EP_BUFFER_MB", "0")
-    with pytest.raises(ValueError, match="positive"):
+    assert envs.VLLM_SAIL_MOONCAKE_EP_BUFFER_MB == 0
+    monkeypatch.setenv("VLLM_SAIL_MOONCAKE_EP_BUFFER_MB", "-1")
+    with pytest.raises(ValueError, match="nonnegative"):
         _ = envs.VLLM_SAIL_MOONCAKE_EP_BUFFER_MB
 
 
@@ -507,7 +509,9 @@ def test_do_quant_fp8_passthrough_only_for_1x128(block_shape):
 
 
 @pytest.mark.parametrize("config_name", ["MoEParallelConfig", "FusedMoEParallelConfig"])
-def test_install_wires_backend_switches_and_manager(modules, config_name):
+def test_install_wires_backend_switches_and_manager(
+    modules, patch_utils_module, config_name
+):
     wiring = load_patch(WIRING)
 
     @dataclasses.dataclass
@@ -571,14 +575,14 @@ def test_install_wires_backend_switches_and_manager(modules, config_name):
         "vllm.distributed.device_communicators.cuda_communicator",
         CudaCommunicator=CudaCommunicator,
     )
-    modules("vllm.config", get_current_vllm_config=lambda: cfg)
+    modules("vllm.config", get_current_vllm_config_or_none=lambda: cfg)
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: True))
     modules(
         "vllm_sail.distributed.device_communicators.mooncake_ep",
         MooncakeEPAll2AllManager=MoonManager,
     )
 
-    wiring.install()
+    _check_install(wiring, patch_utils_module, config_name=config_name)
 
     assert "mooncake_ep" in get_args(parallel.All2AllBackend)
 
@@ -616,8 +620,15 @@ def test_install_wires_backend_switches_and_manager(modules, config_name):
     CudaCommunicator()
     assert seen[-1] == ("naive", OrigLLManager)
 
+    # Direct construction outside set_current_vllm_config(), as in test_pynccl.
+    cfg = None
+    pc.all2all_backend = "mooncake_ep"
+    comm = CudaCommunicator()
+    assert seen[-1] == ("mooncake_ep", OrigLLManager)
+    assert not hasattr(comm, "all2all_backend")
 
-def test_install_keeps_native_switches_on_renamed_config(modules):
+
+def test_install_keeps_native_switches_on_renamed_config(modules, patch_utils_module):
     """Upstream renamed MoEParallelConfig and ships the switches natively."""
     wiring = load_patch(WIRING)
 
@@ -691,14 +702,14 @@ def test_install_keeps_native_switches_on_renamed_config(modules):
         "vllm.distributed.device_communicators.cuda_communicator",
         CudaCommunicator=CudaCommunicator,
     )
-    modules("vllm.config", get_current_vllm_config=lambda: cfg)
+    modules("vllm.config", get_current_vllm_config_or_none=lambda: cfg)
     modules("vllm.platforms", current_platform=NS(is_ppu=lambda: True))
     modules(
         "vllm_sail.distributed.device_communicators.mooncake_ep",
         MooncakeEPAll2AllManager=MoonManager,
     )
 
-    wiring.install()
+    _check_install(wiring, patch_utils_module)
 
     assert FusedMoEParallelConfig.use_mooncake_ep_kernels is native_parallel_prop
     assert FusedMoEConfig.use_mooncake_ep_kernels is native_fused_prop
@@ -710,30 +721,59 @@ def test_install_keeps_native_switches_on_renamed_config(modules):
     assert comm.all2all_backend == "mooncake_ep"
 
 
-def test_preload_runtime_gates(monkeypatch):
+@pytest.mark.parametrize(
+    "backend,shmem,cli,opt_in,expected",
+    [
+        (None, True, [], False, False),
+        (None, True, ["--all2all-backend", "mooncake_ep"], True, False),
+        ("native", True, ["--all2all-backend", "mooncake_ep"], True, False),
+        ("ppu-ll", False, ["--all2all-backend", "mooncake_ep"], True, False),
+        ("ppu-ll", True, [], False, False),
+        ("ppu-ll", True, [], True, True),
+        ("ppu-ll", True, ["--all2all-backend", "deepep_low_latency"], True, False),
+        ("ppu-ll", True, ["--all2all-backend", "mooncake_ep"], False, True),
+        ("ppu-ll", True, ["--all2all_backend=mooncake_ep"], False, True),
+        ("ppu-ll", True, ["--", "--all2all-backend=mooncake_ep"], False, False),
+        (
+            "ppu-ll",
+            True,
+            ["--all2all-backend=mooncake_ep", "--all2all-backend=naive"],
+            False,
+            False,
+        ),
+    ],
+)
+def test_preload_runtime_gates(monkeypatch, backend, shmem, cli, opt_in, expected):
     preload = load_patch("vllm_sail/mooncake_preload.py")
+    monkeypatch.setattr(sys, "argv", ["vllm", "serve", *cli])
+    monkeypatch.setenv("VLLM_SAIL_MOONCAKE_EP_PRELOAD", str(int(opt_in)))
+    if backend is None:
+        monkeypatch.delenv("PPU_EP_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("PPU_EP_BACKEND", backend)
+    if shmem:
+        monkeypatch.setenv("SAILSHMEM_DIR", "/nonexistent")
+    else:
+        monkeypatch.delenv("SAILSHMEM_DIR", raising=False)
+
     probed = []
     monkeypatch.setattr(
-        preload.importlib.util, "find_spec", lambda name: probed.append(name)
+        preload.importlib.util,
+        "find_spec",
+        lambda name: probed.append(name) or object(),
     )
-    monkeypatch.delenv("SAILSHMEM_DIR", raising=False)
-    monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
+    monkeypatch.setitem(sys.modules, "mooncake_ppu_ll", NS())
     preload.preload_runtime()
-    assert probed == []
+    assert probed == (["mooncake_ppu_ll"] if expected else [])
 
+
+def test_preload_missing_runtime(monkeypatch):
+    preload = load_patch("vllm_sail/mooncake_preload.py")
+    monkeypatch.setattr(sys, "argv", ["vllm", "--all2all-backend=mooncake_ep"])
     monkeypatch.setenv("SAILSHMEM_DIR", "/nonexistent")
-    monkeypatch.setenv("PPU_EP_BACKEND", "native")
-    preload.preload_runtime()
-    assert probed == []
-
     monkeypatch.setenv("PPU_EP_BACKEND", "ppu-ll")
     monkeypatch.setattr(preload.importlib.util, "find_spec", lambda name: None)
     preload.preload_runtime()  # runtime absent: no import attempted, no raise
-
-    monkeypatch.setattr(preload.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setitem(sys.modules, "mooncake_ppu_ll", NS())
-    preload.preload_runtime()
-    assert sys.modules["mooncake_ppu_ll"] is not None
 
 
 def test_preload_runs_at_package_import():

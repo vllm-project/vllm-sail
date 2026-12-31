@@ -20,7 +20,11 @@ def _fake_warmup_env(monkeypatch, fake_warmup):
     monkeypatch.setitem(
         sys.modules,
         "vllm.logger",
-        NS(init_logger=lambda name: NS(warning=lambda msg, *a: warnings.append(msg % a))),
+        NS(
+            init_logger=lambda name: NS(
+                warning=lambda msg, *a: warnings.append(msg % a)
+            )
+        ),
     )
     monkeypatch.setattr(fix, "_installed", False)
     return warnings
@@ -38,6 +42,8 @@ def test_install_skips_when_upstream_helpers_removed(monkeypatch):
     assert calls == []
     assert fix._installed
     assert len(warnings) == 1
+    assert "KV cache sizing" in warnings[0]
+    assert "without the SAIL active sequence cap" in warnings[0]
     for name in ("_num_draft_slots", "_pack_prefill_lens", "_WarmupBlockIds"):
         assert name in warnings[0]
     # Idempotent: a second call neither warns again nor patches.

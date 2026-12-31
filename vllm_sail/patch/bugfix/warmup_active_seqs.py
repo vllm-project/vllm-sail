@@ -321,7 +321,8 @@ def install() -> None:
 
         init_logger(__name__).warning(
             "Skipping warmup_active_seqs patch: upstream warmup no longer "
-            "provides %s; the copied bodies target the pinned vLLM.",
+            "provides %s. KV cache sizing will use upstream warmup without "
+            "the SAIL active sequence cap.",
             ", ".join(missing),
         )
         _installed = True

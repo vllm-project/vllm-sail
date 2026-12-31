@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_ATTN_METADATA_CACHE: bool = True
     VLLM_SAIL_FUSED_ATTN_FP4_DIRECT: bool = False
     VLLM_DEEPEPLL_RECV_HOOK: bool = True
+    VLLM_SAIL_MOONCAKE_EP_PRELOAD: bool = False
     VLLM_SAIL_MOONCAKE_EP_RECV_HOOK: bool = False
     VLLM_SAIL_MOONCAKE_EP_BUFFER_MB: int = 0
     VLLM_GDN_DECODE_KERNEL: str = "auto"
@@ -158,6 +159,9 @@ if TYPE_CHECKING:
     VLLM_PPU_CANDIDATE_UPSTREAM_COMMIT: str | None = None
     VLLM_PPU_FUSED_ATTN_METADATA_CACHE: bool = True
     VLLM_PPU_FUSED_ATTN_FP4_DIRECT: bool = False
+    VLLM_PPU_MOONCAKE_EP_PRELOAD: bool = False
+    VLLM_PPU_MOONCAKE_EP_RECV_HOOK: bool = False
+    VLLM_PPU_MOONCAKE_EP_BUFFER_MB: int = 0
 
 _TRUTHY = ("true", "1", "yes", "on")
 
@@ -270,7 +274,7 @@ def _choice(
 
 
 def _nonnegative_int(name: str, default: int) -> Callable[[], int]:
-    """Read a lazy score-output budget; zero explicitly disables consolidation."""
+    """Read an integer budget lazily, allowing an explicit zero."""
     getter = _int(name, default)
 
     def _get() -> int:
@@ -666,6 +670,16 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         getter=_int("VLLM_SAIL_DEEPEP_LL_MAX_TOKENS", 0),
     ),
     _bool_spec(
+        "VLLM_SAIL_MOONCAKE_EP_PRELOAD",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Opt in to MooncakeEP preload before import for processes without "
+            "an explicit `--all2all-backend`. Requires `PPU_EP_BACKEND=ppu-ll` "
+            "and `SAILSHMEM_DIR`. An explicit CLI backend takes precedence."
+        ),
+    ),
+    _bool_spec(
         "VLLM_SAIL_MOONCAKE_EP_RECV_HOOK",
         section="Backend selection",
         default=False,
@@ -674,15 +688,17 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "compute/comm overlap; `0` keeps the event-based baseline."
         ),
     ),
-    _positive_int_spec(
-        "VLLM_SAIL_MOONCAKE_EP_BUFFER_MB",
+    EnvSpec(
+        name="VLLM_SAIL_MOONCAKE_EP_BUFFER_MB",
         section="Backend selection",
+        kind="int",
         default=0,
         default_display="0 (auto)",
         description=(
-            "Override the MooncakeEP sailSHMEM buffer size in MiB; unset (0) "
-            "uses Buffer.get_ep_buffer_size_hint."
+            "Override the MooncakeEP sailSHMEM buffer size in MiB. Leave unset "
+            "or set to `0` to use `Buffer.get_ep_buffer_size_hint`."
         ),
+        getter=_nonnegative_int("VLLM_SAIL_MOONCAKE_EP_BUFFER_MB", 0),
     ),
     # -- DeepSeek V4.1 -----------------------------------------------------
     _bool_spec(

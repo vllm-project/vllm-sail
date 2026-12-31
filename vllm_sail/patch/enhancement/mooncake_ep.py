@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wire the ``mooncake_ep`` all2all backend into vLLM on PPU.
 
-The pinned vLLM does not know ``mooncake_ep`` yet. This module adds it without
-copying upstream bodies:
+Upstream may already expose the backend name and kernel switches. Reuse
+them when present and adapt the transport to the PPU low-latency API:
 
-1. widen the ``All2AllBackend`` Literal (and the compiled pydantic schema) so
-   ``--all2all-backend mooncake_ep`` passes config/CLI validation;
-2. add ``use_mooncake_ep_kernels`` switches mirroring ``use_deepep_ll_kernels``;
+1. widen the ``All2AllBackend`` Literal and pydantic schema on older pins;
+2. add ``use_mooncake_ep_kernels`` switches only where missing;
 3. delegate-extend ``use_batched_dp_moe`` / ``activation_format`` so the batched
    DP MoE model-runner path and the MoE oracles treat mooncake_ep like the
    DeepEP LL batched layout;
@@ -25,31 +24,15 @@ _MODULE_FUSED_MOE = "vllm.model_executor.layers.fused_moe.config"
 _MODULE_CUDA_COMM = "vllm.distributed.device_communicators.cuda_communicator"
 
 REASON = (
-    "The pinned vLLM has no mooncake_ep all2all backend; PPU needs it to drive "
-    "the MooncakeEP sailSHMEM low-latency transport for Kimi K3.1 MoE."
+    "PPU needs the MooncakeEP sailSHMEM low-latency Buffer API and batched "
+    "expert layout, even on vLLM versions that recognize mooncake_ep."
 )
 REMOVE_WHEN = (
     "upstream vLLM ships a mooncake_ep backend whose manager/prepare-finalize "
     "accept the Mooncake PPU LL Buffer API (active_ranks, timeout_us=-1)."
 )
 
-METADATA = (
-    (f"{_MODULE_PARALLEL}.All2AllBackend", REASON, REMOVE_WHEN),
-    (
-        f"{_MODULE_FUSED_MOE}.MoEParallelConfig.use_mooncake_ep_kernels",
-        REASON,
-        REMOVE_WHEN,
-    ),
-    (
-        f"{_MODULE_FUSED_MOE}.FusedMoEConfig.use_mooncake_ep_kernels",
-        REASON,
-        REMOVE_WHEN,
-    ),
-    (f"{_MODULE_PARALLEL}.ParallelConfig.use_batched_dp_moe", REASON, REMOVE_WHEN),
-    (f"{_MODULE_FUSED_MOE}.FusedMoEConfig.activation_format", REASON, REMOVE_WHEN),
-    (f"{_MODULE_CUDA_COMM}.CudaCommunicator.__init__", REASON, REMOVE_WHEN),
-)
-
+# The patch registry records the actual targets, which vary by vLLM version.
 _installed = False
 
 
@@ -185,12 +168,14 @@ def install() -> None:
         remove_when=REMOVE_WHEN,
     )
     def __init__(self, *args, **kwargs):
-        from vllm.config import get_current_vllm_config
+        from vllm.config import get_current_vllm_config_or_none
         from vllm.platforms import current_platform
 
-        cfg = get_current_vllm_config()
+        # A communicator can be constructed outside an engine context.
+        cfg = get_current_vllm_config_or_none()
         if not (
-            current_platform.is_ppu()
+            cfg is not None
+            and current_platform.is_ppu()
             and cfg.parallel_config.all2all_backend == "mooncake_ep"
         ):
             return _orig_comm_init(self, *args, **kwargs)
