@@ -59,3 +59,27 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
         # the class would leak one checkpoint's mapping into later instances.
         if use_int8:
             self.hf_to_vllm_mapper = int8_weights_mapper(self.hf_to_vllm_mapper)
+
+        # vLLM resolves decoder_replay_start from max(kv_source_layer_ids)
+        # after checking the actual SWA cache and replay support on this rank.
+        # Bind only the backbone layers that run under that replay controller.
+        replay = getattr(self, "decoder_replay_layers", None)
+        if replay is not None and current_platform.is_ppu() and not use_int8:
+            from vllm_sail.models.deepseek_v41.flash_mla_mega_attn import (
+                PPUDeepseekV4MegaAttnAttention,
+            )
+
+            model = self.language_model.model
+            from vllm_sail import envs
+
+            if getattr(envs, "VLLM_SAIL_DSV41_COMPACT_HEAD", False):
+                from vllm_sail.models.deepseek_v41.flash_dispatch import flash_target
+
+                if flash_target(vllm_config):
+                    from vllm_sail.models.deepseek_v41.compact_head import install
+
+                    install(model)
+            for i in range(model.decoder_replay_start, model.end_layer):
+                attn = model.layers[i].attn
+                if isinstance(attn, PPUDeepseekV4MegaAttnAttention):
+                    attn._decoder_replay = replay
