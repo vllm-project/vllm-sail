@@ -1,0 +1,110 @@
+name: Isolated Triton cache probe
+on:
+  workflow_call:
+    inputs:
+      phase:
+        type: string
+        required: true
+      hardware:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+
+jobs:
+  probe:
+    name: ${{ inputs.phase }} on ${{ inputs.hardware }}
+    if: >-
+      github.repository == 'vllm-project/vllm-sail' &&
+      github.workflow_ref == 'vllm-project/vllm-sail/.github/workflows/ppu-recipe-fast-sanity.yaml@refs/heads/ci/validate-triton-cache-882' &&
+      github.event_name == 'workflow_dispatch' && github.event.inputs.models == 'triton-882' &&
+      github.actor == 'alicesuki' && github.triggering_actor == 'alicesuki' &&
+      vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+    runs-on: sail-cluster
+    timeout-minutes: ${{ inputs.hardware == 'zhenwu_810e' && 510 || 90 }}
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require disabled Actions cache access
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            if (process.env.ACTIONS_CACHE_MODE !== 'none') {
+              core.setFailed('PPU CI requires cache-mode: none');
+            }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - name: Require the locked image and a fresh, nonproduction NAS root
+        id: config
+        env:
+          BOARD: ${{ inputs.hardware }}
+          PHASE: ${{ inputs.phase }}
+        run: |
+          set -euo pipefail
+          [[ "$BOARD" == zhenwu_m890 || "$BOARD" == zhenwu_810e ]]
+          [[ "$PHASE" =~ ^(cold|mixed|warm|seed|switch)$ ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          wanted=sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
+          if [[ "$PHASE" == switch ]]; then
+            wanted=sha256:ebd197dd7c4138a8c8ba5bc22bd3ab65046dca4af157a1c5d39e983cdbb6fae8
+          fi
+          PPU_CI_RUNTIME_IMAGE_DIGEST="$wanted" python3 -I -B scripts/ci/ppu_ci_images.py --recipe-image --github-output "$GITHUB_OUTPUT"
+          grep -Fxq "digest=@$wanted" "$GITHUB_OUTPUT"
+          root="/nas_aisw/vllmci_validation/triton-882-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          logs="$(mktemp -d /tmp/ppu-k8s-log-XXXXXX)"
+          printf '::add-mask::%s\n' "$root" "$logs"
+          volumes=""
+          if [[ "$PHASE" != seed && "$PHASE" != switch ]]; then
+            volumes="$root:/var/cache/vllm-ci/triton:rw"
+          fi
+          printf 'root=%s\nvolumes=%s\nlogs=%s\n' "$root" "$volumes" "$logs" >> "$GITHUB_OUTPUT"
+
+      - name: Launch a fresh single-device worker
+        id: worker
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
+        env:
+          TEST_ROOT: ${{ steps.config.outputs.root }}
+          BOARD: ${{ inputs.hardware }}
+          PHASE: ${{ inputs.phase }}
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
+          image: ${{ steps.config.outputs.image }}
+          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && 480 || 60 }}
+          execution_timeout_minutes: 15
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.config.outputs.logs }}
+          job_suffix: triton-${{ inputs.phase }}
+          host_volumes: ${{ steps.config.outputs.volumes }}
+          command: |
+            set -eu
+            mode=shared
+            if [ "$PHASE" = seed ] || [ "$PHASE" = switch ]; then mode=seed; fi
+            helper="$SOURCE_DIR/scripts/ci/ppu_k8s_triton_cache.py"
+            TRITON_CACHE_DIR="$(timeout -k 2s 45s python -I -B "$helper" "$mode" "$BOARD" "$TEST_ROOT" /var/cache/vllm-ci/triton)"
+            export TRITON_CACHE_DIR
+            if [ "$PHASE" = switch ]; then
+              python -I -B "$SOURCE_DIR/scripts/ci/triton_cache_switch_882.py"
+            else
+              python -I -B "$SOURCE_DIR/scripts/ci/triton_cache_probe_882.py"
+            fi
+
+      - name: Publish only aggregate probe evidence
+        if: always() && steps.worker.outputs.job_name != ''
+        env:
+          LOG_DIR: ${{ steps.config.outputs.logs }}
+          JOB_NAME: ${{ steps.worker.outputs.job_name }}
+        run: |
+          [[ "$JOB_NAME" =~ ^[a-z0-9-]+$ ]]
+          grep -Eo '\[triton-probe\] [a-zA-Z0-9_.+= -]+' "$LOG_DIR/$JOB_NAME/monitor.log"

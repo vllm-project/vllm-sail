@@ -1,21 +1,12 @@
 name: PPU recipe fast sanity dispatch
-run-name: "PPU recipe fast_sanity: ${{ inputs.models || 'all' }}"
-
+run-name: "RFC 882 • isolated Triton cache validation"
 on:
   workflow_dispatch:
     inputs:
       models:
-        description: Comma-separated recipe policy slugs (blank = all)
-        required: false
-        default: glm-5.3,deepseek-v4-flash
+        description: Type triton-882 to run only the isolated kernel probes
+        required: true
         type: string
-      hardware:
-        description: Hardware target
-        type: choice
-        options:
-          - zhenwu_m890
-          - zhenwu_810e
-        default: zhenwu_m890
 
 permissions:
   contents: read
@@ -23,27 +14,42 @@ permissions:
 cache-mode: none
 
 jobs:
-  build:
-    name: Build PPU wheels
-    if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
-    uses: ./.github/workflows/_ppu-build.yaml
+  cold:
+    uses: ./.github/workflows/_ppu-triton-validation.yaml
     with:
-      pr_head_sha: ${{ github.sha }}
-
-  recipe-fast-sanity:
-    name: Recipe fast sanity
-    needs: build
-    if: >-
-      ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
-      needs.build.result == 'success' }}
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
+      phase: cold
+      hardware: zhenwu_m890
+  mixed:
+    needs: cold
+    uses: ./.github/workflows/_ppu-triton-validation.yaml
     with:
-      pr_mode: false
-      pr_head_sha: ${{ github.sha }}
-      wheel_source_sha: ${{ github.sha }}
-      build_run_id: ${{ github.run_id }}
-      models: ${{ inputs.models }}
-      hardware: ${{ inputs.hardware }}
+      phase: mixed
+      hardware: zhenwu_810e
+  switch:
+    needs: cold
+    uses: ./.github/workflows/_ppu-triton-validation.yaml
+    with:
+      phase: switch
+      hardware: zhenwu_m890
+  warm:
+    needs: [mixed, switch]
+    if: always() && !cancelled() && needs.mixed.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [zhenwu_m890, zhenwu_810e]
+    uses: ./.github/workflows/_ppu-triton-validation.yaml
+    with:
+      phase: warm
+      hardware: ${{ matrix.board }}
+  seed:
+    needs: warm
+    if: always() && !cancelled() && needs.warm.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [zhenwu_m890, zhenwu_810e]
+    uses: ./.github/workflows/_ppu-triton-validation.yaml
+    with:
+      phase: seed
+      hardware: ${{ matrix.board }}
