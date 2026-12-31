@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import torch
 import vllm.envs as envs
 from vllm.distributed import get_ep_group
@@ -17,8 +19,10 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     eplb_map_to_physical_and_record,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils import deep_gemm
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from vllm_sail.utils.deep_gemm import is_ppu_17
 from vllm_sail.utils.deep_gemm_mega import (
     MEGA_MOE_FORMATS,
     check_mega_moe_supported,
@@ -26,6 +30,24 @@ from vllm_sail.utils.deep_gemm_mega import (
     mma_type_for_expert_dtype,
     resolve_expert_dtype,
 )
+
+_v900_launch_lock = threading.Lock()
+
+
+def _launch_v900_w4a8(kernel, output, *args, **kwargs):
+    # The persistent MegaMoE grid needs all blocks resident at its first
+    # barrier. Leave one scheduling pair free on a full-device launch.
+    # Respect smaller caller budgets and restore the process-wide setting.
+    with _v900_launch_lock:
+        current = deep_gemm.get_num_sms()
+        total = torch.cuda.get_device_properties(output.device).multi_processor_count
+        if current < total:
+            return kernel(output, *args, **kwargs)
+        deep_gemm.set_num_sms(total - 2)
+        try:
+            return kernel(output, *args, **kwargs)
+        finally:
+            deep_gemm.set_num_sms(current)
 
 
 class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
@@ -95,6 +117,10 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         )
         self.eplb_state = EplbLayerState()
         self._transformed = False
+        self._v900_w4a8 = (
+            self.mma_type == "fp8xfp4" and activation.name == "swiglu" and is_ppu_17()
+        )
+        self._v900_weights = None
         self._l1_inv_scale = None
         self._l2_inv_scale = None
         self._register_weight(
@@ -122,6 +148,8 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         return self._kernel_weights("w2")
 
     def _kernel_weights(self, name):
+        if self._v900_weights is not None:
+            return self._v900_weights[0 if name == "w13" else 1]
         weight = getattr(self, f"{name}_weight")
         scale = getattr(self, f"{name}_weight_scale", None)
         weights = (weight, scale)
@@ -154,7 +182,6 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             or self.eplb_state.logical_to_physical_map is not None
         ):
             return
-        transform = getattr(api, transform_name)
         # Raw (weight, scale) pairs: l1_weights would append inv_scale, which
         # is only produced by this transform.
         args = (
@@ -163,8 +190,18 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         )
         if self.mma_type == "bf16xfp4":
             args += (self.activation.name,)
-        transformed_l1, transformed_l2 = transform(*args)
-        if self.mma_type == "fp8xfp4":
+        if self._v900_w4a8:
+            # The native workspace consumes tagged pairs and FP32 input
+            # scales. Decode the checkpoint exponents before packing.
+            self._v900_weights = api.ppu0017_transform_weights_for_mega_moe(
+                *((w, sf.view(torch.float8_e8m0fnu).float()) for w, sf in args),
+                activation=self.activation.name,
+                mma_type=self.mma_type,
+            )
+            transformed_l1, transformed_l2 = self._v900_weights
+        else:
+            transformed_l1, transformed_l2 = getattr(api, transform_name)(*args)
+        if self.mma_type == "fp8xfp4" and not self._v900_w4a8:
             (
                 self.w13_weight.data,
                 self.w13_weight_scale.data,
@@ -393,7 +430,15 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             )
         buffer = self.get_symm_buffer()
         x = hidden_states.contiguous()
-        api.mega_moe_pre_dispatch(
+        # The allocator returns a native workspace on V900. Use its
+        # matching dispatch and forward entries with the original views.
+        if self._v900_w4a8:
+            dispatch = api.ppu0017_mega_moe_pre_dispatch
+            kernel = api.ppu0017_fp8_fp4_mega_moe
+        else:
+            dispatch = api.mega_moe_pre_dispatch
+            kernel = getattr(api, self.mma_format.kernel)
+        dispatch(
             x,
             topk_ids.to(torch.int32).contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -406,8 +451,10 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         )
         output = torch.empty_like(x, dtype=torch.bfloat16)
         # Every EP rank participates, including ranks with zero local tokens.
-        kernel = getattr(api, self.mma_format.kernel)
-        kernel(output, l1, l2, buffer, **self._kernel_kwargs())
+        if self._v900_w4a8:
+            _launch_v900_w4a8(kernel, output, l1, l2, buffer, **self._kernel_kwargs())
+        else:
+            kernel(output, l1, l2, buffer, **self._kernel_kwargs())
         if shared_experts is not None:
             output += shared_experts(hidden_states)
         return output

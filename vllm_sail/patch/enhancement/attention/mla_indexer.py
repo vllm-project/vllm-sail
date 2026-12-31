@@ -242,9 +242,8 @@ _upstream_uses_fp4 = _indexer_module.dsa_indexer_uses_fp4
     _MODULE,
     "dsa_indexer_uses_fp4",
     reason=(
-        "PPU MXFP4 indexer support is supplied by SAIL DeepGEMM, not CUDA "
-        "SM100. On sm_89, only V4/V4.1 have MXFP4 producers and default "
-        "indexer_kv_dtype to mxfp4."
+        "SAIL supplies MXFP4 indexer kernels for supported M890 models "
+        "and the V900 V4.1 sparse indexer."
     ),
     affected_versions=_AFFECTED,
     remove_when="The indexer exposes a platform capability hook.",
@@ -266,20 +265,23 @@ def dsa_indexer_uses_fp4(vllm_config):
         # on how the checkpoint was serialized, so accept both spellings.
         "kimi_k3", "kimi_k31", "kimi_linear",
     )
-    # sm_89 (Zhenwu M890) defaults these models to the MXFP4 indexer
-    # cache. It halves the per-token K cache (132B -> 68B) and keeps the whole
-    # indexer on the upstream Triton MXFP4 route instead of the INT8 quantising
-    # kernels that only exist for PPU 1.0. Upstream's fp8 default is kept on
-    # every other capability, where mxfp4 is rejected just below.
-    default_kv_dtype = (
-        "mxfp4" if supports_fp4 and current_platform.is_device_capability(89) else "fp8"
+    # The sparse consumer requires BF16 scoring weights from the MXFP4
+    # producer. Keep the V900 dense path on its existing FP8 default.
+    fp4_device = current_platform.is_device_capability(89) or (
+        hf_config.model_type in ("deepseek_v41", "deepseek_v41_text")
+        and vllm_config.attention_config.indexer_sparse_logits
+        and _ppu_deep_gemm.is_ppu_17()
     )
+    default_kv_dtype = "mxfp4" if supports_fp4 and fp4_device else "fp8"
     # PPU MODIFICATION: end
     kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
     if kv_dtype not in _indexer_module.DSA_INDEXER_KV_DTYPES:
         raise ValueError(f"Unsupported PPU indexer_kv_dtype={kv_dtype!r}")
-    if kv_dtype == "mxfp4" and not current_platform.is_device_capability(89):
-        raise ValueError("PPU indexer_kv_dtype='mxfp4' requires capability sm_89")
+    if kv_dtype == "mxfp4" and not fp4_device:
+        raise ValueError(
+            "PPU indexer_kv_dtype='mxfp4' requires capability sm_89 "
+            "or the V900 DeepSeek V4.1 sparse indexer"
+        )
     if kv_dtype == "mxfp4" and not supports_fp4:
         raise ValueError(
             "PPU indexer_kv_dtype='mxfp4' requires DeepSeek V4/V4.1 or Kimi K3.1"
@@ -324,6 +326,15 @@ _upstream_builder_init = DeepseekV32IndexerMetadataBuilder.__init__
 
 def _select_paged_decode_layout(builder):
     """Use the upstream non-varlen flattening path for legacy SAIL logits."""
+    if (
+        builder.indexer_uses_fp4
+        and not builder.supports_varlen
+        and _ppu_deep_gemm.is_ppu_17()
+        and _ppu_deep_gemm.is_deep_gemm_supported()
+    ):
+        # Only the V900 sparse path selects MXFP4. Keep the platform-wide
+        # varlen probe unchanged for FP8 and other model families.
+        builder.supports_varlen = True
     if builder.supports_varlen and not builder.indexer_uses_fp4:
         builder.supports_varlen = False
         builder.use_flattening = True

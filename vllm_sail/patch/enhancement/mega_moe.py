@@ -56,7 +56,48 @@ def install() -> None:
                 remove_when=_REMOVE_WHEN,
             )(PPUDeepGemmMegaMoEExperts)
     _install_step5()
+    _install_mega_moe_warmup()
     _installed = True
+
+
+def _install_mega_moe_warmup() -> None:
+    from vllm.model_executor.warmup import deep_gemm_warmup as warmup
+
+    original = warmup._get_fp8_fp4_mega_moe_m_values
+
+    @patch(
+        warmup.__name__,
+        "_get_fp8_fp4_mega_moe_m_values",
+        reason="Native V900 W4A8 may lack the upstream BLOCK_M query.",
+        affected_versions=_AFFECTED,
+        remove_when="DeepGEMM exposes the W4A8 MegaMoE scheduling query on V900.",
+    )
+    def _get_fp8_fp4_mega_moe_m_values(module, max_tokens: int) -> list[int]:
+        if not getattr(module.experts, "_v900_w4a8", False):
+            return original(module, max_tokens)
+        dg = warmup._import_deep_gemm()
+        if callable(getattr(dg, "get_block_m_for_mega_moe", None)):
+            return original(module, max_tokens)
+
+        # Only replace shape selection. Keep upstream's whole-layer warmup,
+        # including padding offsets, without inventing a physical BLOCK_M.
+        if module.use_sequence_parallel:
+            max_tokens = (max_tokens + module.tp_size - 1) // module.tp_size
+        sizes = {1 << i for i in range(max_tokens.bit_length())}
+        if max_tokens:
+            sizes.add(max_tokens)
+        gate_config = getattr(dg, "get_bf16_mega_gate_config", None)
+        if callable(gate_config) and warmup._mega_moe_uses_mega_gate(module):
+            gate = module.gate
+            # Also retain the largest local batch for each exposed gate config.
+            largest = {}
+            for m in range(1, max_tokens + 1):
+                config = gate_config(
+                    m, gate.input_size, gate.output_size, module.experts.top_k
+                )
+                largest[tuple(config.items())] = m
+            sizes.update(largest.values())
+        return sorted(sizes)
 
 
 def _install_step5():

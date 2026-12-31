@@ -107,6 +107,7 @@ def builder_factory(modules, patch_utils_module):
             get_num_sms=lambda: 7,
             has_deep_gemm=lambda: True,
             is_deep_gemm_supported=lambda: True,
+            is_ppu_17=lambda: capability == "V900",
             get_paged_mqa_logits_metadata=lambda *args: None,
         )
         modules(
@@ -211,6 +212,12 @@ def test_non_ppu_constructor_is_left_untouched(builder_factory):
     assert builder.num_sms == 3
     assert builder.scheduler_metadata_buffer.shape == ("upstream",)
     assert not hasattr(builder, "indexer_n_head")
+
+
+@pytest.mark.parametrize("fp4", [True, False])
+def test_v900_varlen_layout_is_limited_to_mxfp4(builder_factory, fp4):
+    builder_cls, _ = builder_factory(ppu=True, fp4=fp4, capability="V900")
+    assert builder_cls("config").supports_varlen is fp4
 
 
 def test_legacy_ppu_keeps_non_varlen_layout(builder_factory):
