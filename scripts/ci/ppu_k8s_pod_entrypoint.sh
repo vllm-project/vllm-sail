@@ -158,6 +158,17 @@ PY
 
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
     [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
+    # Only the runner's trusted Nightly policy may request a writable mount.
+    # PR Nightly runs with non-PR wheel verification but is still a candidate.
+    case "${PPU_CI_TRITON_CACHE_MODE:-off}" in
+        off) ;;
+        shared)
+            [[ "$mode" == recipe-mounts && "$PR_CANDIDATE" == false ]] || exit 2
+            volumes+=",${triton_nas_root}:${triton_exec_root}:rw"
+            printf '::add-mask::%s\n' "$triton_nas_root"
+            ;;
+        *) exit 2 ;;
+    esac
     if [[ "$PR_CANDIDATE" == true ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2

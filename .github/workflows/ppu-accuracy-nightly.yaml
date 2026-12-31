@@ -593,6 +593,7 @@ jobs:
       build_run_id: ${{ !inputs.skip_wheel_build && github.run_id || '' }}
       models: ${{ needs.select.outputs.recipe_models }}
       nightly_matrix: ${{ needs.select.outputs.recipe_matrix }}
+      request_triton_write: ${{ needs.build.result == 'success' && needs.select.outputs.target_sha == github.sha }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
@@ -622,6 +623,7 @@ jobs:
       hardware: zhenwu_810e
       models: ${{ needs.select.outputs.recipe_810e_models }}
       nightly_matrix: ${{ needs.select.outputs.recipe_810e_matrix }}
+      request_triton_write: ${{ needs.build.result == 'success' && needs.select.outputs.target_sha == github.sha }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}
@@ -645,6 +647,7 @@ jobs:
       light_perf_matrix: ${{ needs.select.outputs.light_perf_matrix }}
       light_perf: true
       capture_baseline: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_baseline == true }}
+      request_triton_write: ${{ needs.build.result == 'success' && needs.select.outputs.target_sha == github.sha }}
       runtime_version: ${{ needs.select.outputs.version }}
       image_tag: ${{ inputs.image_tag }}
       image_digest: ${{ needs.resolve-image.outputs.image_digest || inputs.image_digest }}

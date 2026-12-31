@@ -1874,3 +1874,41 @@ def test_recipe_triton_cache_handoff(tmp_path, access, tier, expected):
         assert selected == mount / "sdk-2.2.2/triton-3.7.1+ppu.2", result.stderr
         assert selected.is_dir()
     assert not nas.exists()
+
+
+@pytest.mark.parametrize(
+    "mode,candidate,access,allowed",
+    [
+        ("recipe-mounts", "false", "off", True),
+        ("recipe-mounts", "false", "shared", True),
+        ("recipe-mounts", "true", "shared", False),
+        ("recipe-fast-mounts", "false", "shared", False),
+        ("recipe-mounts", "false", "invalid", False),
+    ],
+)
+def test_only_approved_nightly_can_add_triton_mount(
+    tmp_path, mode, candidate, access, allowed
+):
+    output = tmp_path / "volumes"
+    result = subprocess.run(
+        ["bash", ENTRYPOINT, mode],
+        env={
+            **os.environ,
+            "PR_CANDIDATE": candidate,
+            "GITHUB_OUTPUT": str(output),
+            "PPU_CI_TRITON_CACHE_MODE": access,
+        },
+        capture_output=True,
+    )
+    if not allowed:
+        assert result.returncode == 2 and not output.exists()
+        return
+    assert result.returncode == 0
+    volumes = output.read_text().strip().removeprefix("volumes=").split(",")
+    expected = [
+        "/nas_aisw/datasets:/nas_aisw/datasets:ro",
+        "/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw",
+    ]
+    if access == "shared":
+        expected.append("/nas_aisw/vllmci_tritoncache:/var/cache/vllm-ci/triton:rw")
+    assert volumes == expected

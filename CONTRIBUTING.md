@@ -328,6 +328,22 @@ default image repository unless the runner sets the respective
 release image on all eligible runners and merge the release workflow before
 enabling the default-branch cron fan-out.
 
+### Recipe Triton cache
+
+Shared caching is disabled by default. After validation, maintainers can set
+the repository variable `PPU_TRITON_NIGHTLY_WRITERS` to `zhenwu_m890`,
+`zhenwu_810e` or both separated by a comma. Clear it to disable new writers.
+These board names control rollout. The cache directory depends only on the
+active SAIL SDK and full Triton wheel versions, including local build tags.
+
+Trusted main Nightly Model Sanity, micro-E2E and Light Perf jobs (including
+eligible baseline captures) read and write the same native Triton directory.
+Writers must run the workflow commit with wheels built in the same run and
+the approved, digest-pinned runtime image. PRs receive no writable Triton
+mount. Recheck native extension loading and performance baselines on image
+changes, even when both versions match. If compatibility fails, disable
+sharing on both boards before investigating. Never clear a live directory.
+
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to
