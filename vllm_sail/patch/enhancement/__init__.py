@@ -38,6 +38,9 @@ from vllm_sail.patch.enhancement import quant_keys  # noqa: F401
 from vllm_sail.patch.enhancement import tuned_config_lookup  # noqa: F401
 from vllm_sail.patch.enhancement import models  # noqa: F401
 
+# Defer the V2 runner import until the attention and model providers are installed.
+from vllm_sail.patch.enhancement.attention import glm_pcp_decode  # noqa: F401
+
 # Shapes the fused attention's load-time permutation for per-channel scales;
 # must follow `models` (which imports the same upstream module).
 from vllm_sail.patch.enhancement import deepseek_v41_fused_layout  # noqa: F401
@@ -51,7 +54,6 @@ from vllm_sail.patch.enhancement import residual  # noqa: F401
 # imports at module scope, so installation is explicit.
 compressed_tensors_ppu.install()
 cumem.install()
-from vllm_sail.patch.enhancement import linear_quant_target  # noqa: F401
 
 triton_warmup.install()
 deep_gemm_int8_profiling_warmup.install()

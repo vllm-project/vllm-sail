@@ -421,12 +421,16 @@ def decoder_layer_forward(
     input_ids: torch.Tensor | None,
     query_start_loc: torch.Tensor | None,
     ngram_context: torch.Tensor | None,
+    return_aux_hidden_state: bool = False,
     # PPU MODIFICATION: begin
     pcp_hidden_restore_idx: torch.Tensor | None = None,
     pcp_local_gather_idx: torch.Tensor | None = None,
     pcp_global_positions: torch.Tensor | None = None,
     # PPU MODIFICATION: end
-) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
+) -> (
+    tuple[torch.Tensor, BlockOutput, torch.Tensor]
+    | tuple[torch.Tensor, BlockOutput, torch.Tensor, torch.Tensor]
+):
     # PPU MODIFICATION: begin — PCP token mappings (PR #70326).
     use_pcp = pcp_hidden_restore_idx is not None
     if use_pcp and pcp_local_gather_idx is None:
@@ -473,6 +477,7 @@ def decoder_layer_forward(
     else:
         hidden_states, block_input, injection = attn_hc.mix(hidden_states)
 
+    captured_aux = block_input if return_aux_hidden_state else None
     if self.use_hc_sequence_parallel:
         # Positions retain the full token axis for both text and MRoPE inputs.
         block_input = sp_all_gather(block_input)[: positions.shape[-1]]
@@ -532,6 +537,8 @@ def decoder_layer_forward(
             mlp_out = (
                 sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
             )
+    if captured_aux is not None:
+        return hidden_states, mlp_out, injection, captured_aux
     return hidden_states, mlp_out, injection
 
 
@@ -558,7 +565,7 @@ def model_forward(
     pcp_global_positions: torch.Tensor | None = None,
     pcp_global_input_ids: torch.Tensor | None = None,
     # PPU MODIFICATION: end
-) -> torch.Tensor | IntermediateTensors:
+) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
     if get_pp_group().is_first_rank:
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
@@ -586,6 +593,10 @@ def model_forward(
         hidden_states = intermediate_tensors["hidden_states"]
 
     full_num_tokens = positions.shape[-1]
+    use_hc_mix = self._aux_hidden_state_source == "hc_mix"
+    aux_hidden_states: list[torch.Tensor] = []
+    if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+        aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
     block_output = None
     injection = None
     last_layer = None
@@ -617,7 +628,8 @@ def model_forward(
                 query_start_loc,
                 ngram_context,
             )
-        hidden_states, block_output, injection = layer(
+        capture_here = use_hc_mix and layer_idx in self.aux_hidden_state_layers
+        layer_out = layer(
             hidden_states=hidden_states,
             prev_block_output=block_output,
             prev_injection=injection,
@@ -627,12 +639,18 @@ def model_forward(
             # PPU MODIFICATION: end
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
+            return_aux_hidden_state=capture_here,
             # PPU MODIFICATION: begin
             pcp_hidden_restore_idx=pcp_hidden_restore_idx,
             pcp_local_gather_idx=pcp_local_gather_idx,
             pcp_global_positions=pcp_global_positions,
             # PPU MODIFICATION: end
         )
+        if capture_here:
+            hidden_states, block_output, injection, aux_state = layer_out
+            aux_hidden_states.append(aux_state)
+        else:
+            hidden_states, block_output, injection = layer_out
         if deepstack_input_embeds is not None and layer_idx < len(
             deepstack_input_embeds
         ):
@@ -658,6 +676,14 @@ def model_forward(
             block_output = None
             injection = None
             hidden_states = hidden_states + deepstack_embed
+        if not use_hc_mix and (layer_idx + 1) in self.aux_hidden_state_layers:
+            if block_output is not None and injection is not None:
+                hidden_states = layer.mlp_hyper_connection.combine(
+                    hidden_states, block_output, injection
+                )
+                block_output = None
+                injection = None
+            aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
 
     if not get_pp_group().is_last_rank:
         # PP transports one tensor, not the delayed HC tuple. Materialize
@@ -672,33 +698,31 @@ def model_forward(
     # the sampled single stream and the materialized multi-stream state.
     final_mixer = self.hyper_connection_mixer
     assert final_mixer is not None
-    multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
-        hidden_states, block_output, injection
-    )
+    if block_output is not None and injection is not None:
+        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+            hidden_states, block_output, injection
+        )
+    else:
+        multi_hidden, sample_hidden_states, _ = final_mixer.mix(hidden_states)
+    if use_hc_mix and self.config.num_hidden_layers in self.aux_hidden_state_layers:
+        aux_hidden_states.append(sample_hidden_states)
     if self.use_hc_sequence_parallel:
-        if self._mtp_hidden_buffer is not None:
-            # Gather LM-head and MTP states together when both are needed.
-            hidden_size = self.config.hidden_size
-            packed_hidden_states = torch.cat(
-                [sample_hidden_states, multi_hidden], dim=-1
-            )
-            packed_hidden_states = sp_all_gather(packed_hidden_states)[
-                :full_num_tokens
-            ]
-            sample_hidden_states, multi_hidden = packed_hidden_states.split(
-                [hidden_size, self.config.hc_count * hidden_size], dim=-1
-            )
-            sample_hidden_states = sample_hidden_states.contiguous()
-        else:
-            sample_hidden_states = sp_all_gather(sample_hidden_states)[
-                :full_num_tokens
-            ]
+        mtp = [multi_hidden] if self._mtp_hidden_buffer is not None else []
+        gathered = sp_all_gather_packed(
+            [sample_hidden_states, *mtp, *aux_hidden_states], full_num_tokens
+        )
+        sample_hidden_states = gathered[0].contiguous()
+        if mtp:
+            multi_hidden = gathered[1]
+        aux_hidden_states = gathered[1 + len(mtp) :]
     if self._mtp_hidden_buffer is not None:
         # Capture the pre-final-mixer multi-stream hidden state
         # [T, hc_count*H] for the MTP drafter (zero extra compute:
         # this tensor is needed by the final mixer regardless).
         num_tokens = multi_hidden.shape[0]
         self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+    if aux_hidden_states:
+        return sample_hidden_states, aux_hidden_states
     return sample_hidden_states
 
 
@@ -765,7 +789,7 @@ def conditional_generation_forward(
     else:
         deepstack_input_embeds = None
 
-    hidden_states = self.language_model.model(
+    return self.language_model.model(
         input_ids=input_ids,
         positions=positions,
         intermediate_tensors=intermediate_tensors,
@@ -780,9 +804,6 @@ def conditional_generation_forward(
         pcp_global_input_ids=kwargs.get("pcp_global_input_ids"),
         # PPU MODIFICATION: end
     )
-    if inputs_embeds is not None and get_pp_group().is_first_rank:
-        self._clear_deepstack_input_embeds(inputs_embeds.size(0))
-    return hidden_states
 
 
 patch(

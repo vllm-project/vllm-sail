@@ -451,6 +451,7 @@ def qwen_gdn_init(
             self._checkpoint_alignment = FLA_CHUNK_SIZE
         elif (
             current_platform.is_cpu()
+            and vllm_config.model_config.dtype == torch.bfloat16
             and not self.num_spec
             and not self.cache_config.use_replayssm
         ):
@@ -471,8 +472,11 @@ def qwen_gdn_init(
         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
             state_len=self.conv_kernel_size - 1
         )
+    # Decodes must take the same kernels with or without prefills alongside.
     self.enable_packed_recurrent_decode = (
-        envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE and self.beta_scale == 1.0
+        envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
+        and self.beta_scale == 1.0
+        and not envs.VLLM_BATCH_INVARIANT
     )
     # Off by default; the Qwen3.5 NVIDIA variant passes a fused gated RMS
     # norm that reads z strided from the packed qkvz projection and
@@ -505,8 +509,16 @@ def qwen_gdn_init(
     # Cached-decode kernel (reuses the engine-level mamba_* flags). When
     # enabled, the GDN page adds the d/k/g rings and the int32 ring trackers
     # (ring_start, num_committed), and the non-spec decode branch decodes
-    # through fused_recurrent_gated_delta_rule_replayssm.
+    # through fused_recurrent_gated_delta_rule_replayssm. With speculative
+    # decoding the verify window instead replays through
+    # gdn_replayssm_verify, and the runner commits the ring trackers.
     self.use_replayssm = self.cache_config.use_replayssm
+    self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
+    if envs.VLLM_BATCH_INVARIANT and (self.num_spec > 0 or self.use_replayssm):
+        raise ValueError(
+            "VLLM_BATCH_INVARIANT=1 does not support speculative decoding or "
+            "ReplaySSM with GDN_ATTN layers."
+        )
     if self.use_replayssm and (
         reason := self._replayssm_unsupported_reason(vllm_config, self.beta_scale)
     ):

@@ -195,13 +195,13 @@ CI runners. Promotion follows three tiers:
    Every compatible `variant x preset` must pass `ppu_recipe.py validate --all`,
    pass real `vllm serve` argparse checks in PPU pin-UT, and appear automatically in
    the [generated matrix](README.md) under `## Registered Serving Presets (Benchmark & Disagg Catalog)`.
-2. **Tier 2 — PR `fast_sanity` (Selective single-node execution)**
+2. **Tier 2 — PR `fast_sanity` (Selected HTTP serving cases)**
    Create or update a `tests/ppu/policy/models/<slug>.yaml` `fast_sanity` entry only
    when **both** conditions hold:
-   - Hardware is `zhenwu_m890` or `zhenwu_810e`, `topology.kind == "single_node"` (`nodes == 1`),
-     `frontend_mode == "http"` (at least one TCP OpenAI HTTP API server), and the
-     target checkpoint is available in the runner offline HF cache or through
-     a matching 810E CI checkpoint mapping; and
+   - The resolved topology is supported (see below), rank 0 serves the OpenAI
+     HTTP API, and the model and any external speculative draft are available
+     in the offline HF cache. A matching 810E CI checkpoint mapping can supply
+     the main model instead.
    - The preset covers a distinct operator, parallelism, or feature execution path
      (for example, TP4 without MTP `prefill` vs TP8 with MTP `decode`, or single-node
      DP+EP).
@@ -212,12 +212,43 @@ CI runners. Promotion follows three tiers:
    token. This checks request length and generation. Verify actual ShardQ
    exchanges and accuracy separately with full weights.
 
-   The single-node CI selector (`scripts/ci/ppu_e2e_select.py`) automatically skips
-   `nodes > 1`, `pd_disagg`, and policies exceeding the single-node limits of 8
-   devices on Zhenwu M890 or 16 on Zhenwu 810E. Keep variants catalog-only until
-   the matching checkpoint is available to CI. Keep `multi_node`,
-   `multi_node_ep`, and `pd_disagg` presets static-only until CI supports
-   those topologies.
+   The Fast Sanity selector supports single-node jobs on Zhenwu M890 (up to
+   8 devices) and Zhenwu 810E (up to 16). On M890 it also accepts `multi_node`
+   and `multi_node_ep` with internal load balancing, 2–4 nodes and at most
+   8 devices per node. Keep `pd_disagg` static-only. Nightly Model Sanity
+   still requires a single node.
+
+   **Qualifying a multi-node preset.** Select the existing preset in a Fast
+   Sanity policy. For example, Kimi-K3.1-Pro `prefill` needs 2 × 8 devices and
+   `decode_ep` needs 4 × 8 plus its external DSpark checkpoint. Adding a
+   catalog preset alone does not schedule a job. Set `pr_default: false` for
+   on-demand cases and account for changed-file selection and full runs.
+
+   Fast Sanity allows 480 minutes for scheduling on 810E. On M890 it allows
+   60 minutes for a single node and 180 minutes for multiple nodes. Workers
+   have 45 minutes for execution after scheduling.
+
+   PR Fast Sanity and PR Nightly run a separate checkpoint mount probe.
+   On 810E the probe can queue for 480 minutes and run for 15 minutes.
+   The worker gets its own 480-minute queue after the probe finishes.
+
+   M890 multi-node Fast Sanity jobs use `rack_policy: same` to place all
+   workers on one ICN rack. The workers mount the IMEX and InfiniBand device
+   directories read-only and set `PCCL_MNNVL_ENABLE=1`. They run candidate
+   code with `privileged: true` to open the devices.
+   Single-node workers, 810E jobs and the mount probe do not use these settings.
+
+   Each matrix row requests one distributed job. The selector reports total
+   `ppu_count` separately from `nodes` and `devices_per_node`. Each worker runs
+   the same entrypoint with cluster-run's `NNODES`, `NPROC_PER_NODE`,
+   `NODE_RANK`, `MASTER_ADDR` and `MASTER_PORT`. Reserve `MASTER_PORT + 1`
+   for the coordination store. Rank 0 owns the probes and the single summary.
+   Other ranks run headless and return bounded log tails in rank 0's
+   `vllm_serve_fast_*.log`. A server process can fail while its runner is
+   still healthy. A full-layer retry requires every runner to confirm cleanup
+   and receipt of the first result. If synchronization fails, rank 0 records
+   the failed attempt and retains available worker logs without retrying.
+
 3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
    Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
    mainline checkpoint (quantized or `bf16`, with a reviewed golden under
@@ -231,8 +262,10 @@ CI runners. Promotion follows three tiers:
    selection order for ties. The default `queue_timeout_minutes` is 210,
    `execution_timeout_minutes` is 120, and `recipe_timeout_minutes` is 110.
    Use positive whole minutes. Keep the Recipe timeout below the execution
-   timeout and the combined queue and execution budget at or below 330 minutes
-   to leave time for cleanup and artifact upload. See the
+   timeout and the combined policy budget at or below 330 minutes.
+   On 810E the workflow temporarily overrides the queue limit to 480 minutes
+   after policy validation, including for older release matrices. It preserves
+   each model's execution and Recipe limits. See the
    [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
 
 ## 6. Reference Exemplar & Local Verification
