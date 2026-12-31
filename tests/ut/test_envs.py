@@ -66,6 +66,7 @@ BOOL_DEFAULTS = {
     "FUSED_NORM_ROPE_ATTN": False,
     "QSA_INDEXER_SHARDQ": False,
     "QSA_ATTN_SHARDQ": False,
+    "QSA_ATTN_SHARDQ_PP": False,
     "PPU_KV_MXFP8": False,
     "PPU_KV_NVFP4": False,
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
