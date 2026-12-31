@@ -45,6 +45,7 @@ from vllm.platforms import current_platform
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
+    check_bf16_moe_alignment,
     compute_aligned_M,
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
@@ -227,23 +228,7 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
         )
         if not supported:
             return supported, reason
-        # Both BF16 grouped GEMMs require K aligned to 64 on V900.
-        # The down projection consumes the local shard after activation.
-        if (
-            weight_key is None
-            and activation_key is None
-            and moe_config.in_dtype == torch.bfloat16
-            and is_ppu_17()
-            and (
-                moe_config.hidden_dim % 64
-                or moe_config.intermediate_size_per_partition % 64
-            )
-        ):
-            return (
-                False,
-                "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
-            )
-        return True, None
+        return check_bf16_moe_alignment(moe_config, weight_key, activation_key)
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -1245,6 +1230,7 @@ class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
 
     @staticmethod
     def _gemm(x, weight, scale, output, expert_ids):
+        assert x.ndim == 2 and x.shape[1] % 32 == 0
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
             _mxfp8_e4m3_quantize_triton,
         )
@@ -1309,6 +1295,9 @@ class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
         apply_router_weight_on_input,
     ):
         assert self.quant_config.quant_dtype == "mxfp8" and a1q_scale is None
+        if apply_router_weight_on_input:
+            # Prepare already applied the weights. Gather must only sum.
+            topk_weights = torch.ones_like(topk_weights)
         tokens = hidden_states.size(0)
         scratch = workspace13[tokens:]
         for start in range(0, tokens, self._CHUNK_SIZE):

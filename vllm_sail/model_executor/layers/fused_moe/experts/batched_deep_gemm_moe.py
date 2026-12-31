@@ -34,6 +34,7 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
 from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
+    check_bf16_moe_alignment,
     prepare_ppu_fp8_weights,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
@@ -1089,9 +1090,12 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
             or moe_config.in_dtype != torch.bfloat16
         ):
             return False, "kernel supports SWIGLUSTEP only for unquantized BF16"
-        return mk.FusedMoEExperts.is_supported_config(
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
+        if not supported:
+            return supported, reason
+        return check_bf16_moe_alignment(moe_config, weight_key, activation_key)
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:

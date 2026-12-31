@@ -9,6 +9,13 @@ from tests.support.source import function
 
 
 @pytest.mark.parametrize(
+    "module,cls",
+    [
+        ("deep_gemm_moe", "PPUDeepGemmExperts"),
+        ("batched_deep_gemm_moe", "PPUBatchedDeepGemmExperts"),
+    ],
+)
+@pytest.mark.parametrize(
     "v900,hidden,shard,weight,expected",
     [
         (True, 2560, 80, None, False),
@@ -18,19 +25,24 @@ from tests.support.source import function
         (True, 2560, 80, "quantized", True),
     ],
 )
-def test_local_gemm_alignment(v900, hidden, shard, weight, expected):
+def test_local_gemm_alignment(module, cls, v900, hidden, shard, weight, expected):
     base = NS(is_supported_config=lambda *_: (True, None))
+    root = "vllm_sail/model_executor/layers/fused_moe"
+    namespace = {
+        "mk": NS(FusedMoEExperts=base),
+        "torch": NS(bfloat16="bf16"),
+        "MoEActivation": NS(SWIGLUSTEP="swiglustep"),
+        "is_ppu_17": lambda: v900,
+    }
+    function(f"{root}/deep_gemm_utils.py", "check_bf16_moe_alignment", namespace)
     check = function(
-        "vllm_sail/model_executor/layers/fused_moe/experts/deep_gemm_moe.py",
-        "PPUDeepGemmExperts.is_supported_config",
-        {
-            "mk": NS(FusedMoEExperts=base),
-            "torch": NS(bfloat16="bf16"),
-            "is_ppu_17": lambda: v900,
-        },
+        f"{root}/experts/{module}.py", f"{cls}.is_supported_config", namespace
     )
     config = NS(
-        in_dtype="bf16", hidden_dim=hidden, intermediate_size_per_partition=shard
+        activation="silu",
+        in_dtype="bf16",
+        hidden_dim=hidden,
+        intermediate_size_per_partition=shard,
     )
     assert check(None, config, weight, None, None)[0] is expected
     base.is_supported_config = lambda *_: (False, "unsupported format")

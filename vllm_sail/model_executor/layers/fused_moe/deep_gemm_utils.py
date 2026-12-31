@@ -21,6 +21,25 @@ from vllm_sail.utils.deep_gemm import (
 logger = init_logger(__name__)
 
 
+def check_bf16_moe_alignment(moe_config, weight_key, activation_key):
+    # The down projection consumes the local shard after activation.
+    if (
+        weight_key is None
+        and activation_key is None
+        and moe_config.in_dtype == torch.bfloat16
+        and is_ppu_17()
+        and (
+            moe_config.hidden_dim % 64
+            or moe_config.intermediate_size_per_partition % 64
+        )
+    ):
+        return (
+            False,
+            "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
+        )
+    return True, None
+
+
 def prepare_ppu_fp8_weights(
     layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
 ):

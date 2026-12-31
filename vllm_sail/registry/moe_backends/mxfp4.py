@@ -257,9 +257,14 @@ def select_deepseek_v4_mxfp4_moe_backend(config):
         # Do not change the shared configuration used by other layers.
         native = copy.copy(config)
         native.moe_backend = "ppu_deep_gemm_w4a8"
-        return oracle.select_mxfp4_moe_backend(
-            native, activation_key=oracle.kMxfp8Dynamic
-        )
+        try:
+            return oracle.select_mxfp4_moe_backend(
+                native, activation_key=oracle.kMxfp8Dynamic
+            )
+        except (ValueError, NotImplementedError):
+            # Let the oracle try portable candidates for unsupported layers.
+            if config.moe_backend != "auto":
+                raise
     activation_key = None
     if not current_platform.is_device_capability((8, 0)):
         if config.moe_backend == "ppu_deep_gemm_w4a8":
@@ -278,10 +283,15 @@ def _use_native_situ(config):
         return False
     if getattr(getattr(config, "activation", None), "value", None) != "situ":
         return False
-    from vllm_sail.utils.deep_gemm import dg_has_renamed_entries, is_ppu_17
+    from vllm_sail.utils.deep_gemm import (
+        dg_has_renamed_entries,
+        is_deep_gemm_supported,
+        is_ppu_17,
+    )
 
     return (
         is_ppu_17()
-        and dg_has_renamed_entries()
         and not config.use_batched_activation_format
+        and is_deep_gemm_supported()
+        and dg_has_renamed_entries()
     )

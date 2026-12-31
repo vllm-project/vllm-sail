@@ -37,12 +37,20 @@ def _query_only_swa(swa):
 
 
 def _kernel_page_spec(spec, backend):
-    if spec is None or spec.block_size != 128 or not current_platform.is_ppu():
+    if spec is None or not current_platform.is_ppu():
         return spec
-    # Follow the backend's page contract before grouping. The worker cannot split
-    # interleaved 128-token pages into the two 64-token kernel views.
-    if backend.get_supported_kernel_block_sizes(spec) == [64]:
-        return replace(spec, block_size=64, page_size_padded=None)
+    # Split interleaved pages before grouping only for a fixed kernel size.
+    sizes = backend.get_supported_kernel_block_sizes(spec)
+    if len(sizes) != 1:
+        return spec
+    size = sizes[0]
+    if (
+        isinstance(size, int)
+        and not isinstance(size, bool)
+        and 0 < size < spec.block_size
+        and spec.block_size % size == 0
+    ):
+        return replace(spec, block_size=size, page_size_padded=None)
     return spec
 
 
@@ -66,6 +74,10 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # Older vLLM slices prefill to the live SM90 heads. Keep the full
+        # output stride on PPU so contiguous() cannot redirect writes.
+        if current_platform.is_ppu() and hasattr(self, "_prefill_num_heads"):
+            self._prefill_num_heads = self.padded_heads
         # DeepseekV41ForCausalLM publishes the PPU W8A8 decision before building
         # layers; snapshot it like the PPU V4 recipe instead of re-deriving it.
         self._ppu_int8 = int8_w8a8_enabled()
@@ -88,20 +100,15 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         if current_platform.is_ppu():
-            # The V900 sparse decoder rejects eight local heads. Use
-            # upstream padding so Q, the attention sink and output agree.
+            # V900 cannot use the smaller SM90 sparse decode kernels.
             if current_platform.is_device_capability_family(90):
-                return super().get_padded_num_q_heads(num_heads)
+                if num_heads > 128:
+                    raise ValueError(
+                        f"V900 FlashMLA supports at most 128 heads, got {num_heads}"
+                    )
+                return 64 if num_heads <= 64 else 128
             return PPUV4FlashMLAAttention.get_padded_num_q_heads(num_heads)
         return super().get_padded_num_q_heads(num_heads)
-
-    def _get_prefill_num_heads(self) -> int:
-        # Prefill writes into the shared output buffer. Calling contiguous()
-        # on a sliced destination would redirect writes to a temporary.
-        # Keep the full row stride until the output projection.
-        if current_platform.is_ppu():
-            return self.padded_heads
-        return super()._get_prefill_num_heads()
 
     def forward_mqa(self, q, kv, positions, output) -> None:
         super().forward_mqa(q, kv, positions, output)
@@ -275,15 +282,14 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
                     local = slice(i - begin, stop - begin)
                     q = self._tile_query(qr, kv, positions, rows, query_meta)
                     out = torch.empty_like(q)
-                    heads = self._prefill_num_heads
                     mla.flash_mla_sparse_fwd(
-                        q=q[:, :heads],
+                        q=q,
                         kv=cache,
                         indices=indices[local].unsqueeze(1),
                         sm_scale=self.scale,
-                        attn_sink=self.attn_sink[:heads],
+                        attn_sink=self.attn_sink,
                         topk_length=lengths[local],
-                        out=out[:, :heads],
+                        out=out,
                     )
                     result[rows].copy_(self._o_proj(out, positions[rows]))
                     del q, out

@@ -663,13 +663,19 @@ def test_v41_projection_dispatches_by_quantization(
 
         @classmethod
         def get_padded_num_q_heads(cls, heads):
-            return 64
+            if capability == (9, 0) and heads <= 32:
+                return max(8, 1 << (heads - 1).bit_length())
+            return 64 if heads <= 64 else 128
 
         def _o_proj(self, *args):
             calls.append(("upstream", args, {}))
             return "upstream"
 
     class Backend:
+        @staticmethod
+        def get_supported_kernel_block_sizes(spec):
+            return [64]
+
         @classmethod
         def supports_compute_capability(cls, cap):
             return cap.major in (9, 10)
@@ -776,12 +782,18 @@ def test_v41_projection_dispatches_by_quantization(
         )
         assert kw["einsum_recipe"] == (1, 1, 128)
         assert kw["heads_per_group"] == num_heads // attn.n_local_groups
-    use_upstream = not ppu or capability == (9, 0)
-    expected_heads = 64 if use_upstream else num_heads + 128
-    assert cls.get_padded_num_q_heads(num_heads) == expected_heads
-    if ppu:
-        attn.padded_heads = expected_heads
-        assert attn._get_prefill_num_heads() == expected_heads
+    if not ppu:
+        assert cls.get_padded_num_q_heads(num_heads) == Upstream.get_padded_num_q_heads(
+            num_heads
+        )
+    elif capability == (9, 0):
+        assert cls.get_padded_num_q_heads(num_heads) == 64
+        assert cls.get_padded_num_q_heads(65) == 128
+        assert cls.get_padded_num_q_heads(128) == 128
+        with pytest.raises(ValueError, match="129"):
+            cls.get_padded_num_q_heads(129)
+    else:
+        assert cls.get_padded_num_q_heads(num_heads) == num_heads + 128
     backend = module.PPUDeepseekV41FlashMLABackend
     for major, minor in ((8, 0), (8, 9), (9, 0), (10, 0)):
         assert backend.supports_compute_capability(
