@@ -128,6 +128,13 @@ def mega_mhc(*args: Any, **kwargs: Any) -> None:
             "DSV4.1 mHC: running the PPU Mega mHC kernel.",
             scope="global",
         )
+        # PPU MODIFICATION: begin
+        fn = kwargs.get("fn")
+        if hasattr(fn, "_sail_attention") or hasattr(fn, "_sail_expert"):
+            from vllm_sail.models.deepseek_v41.mhc_outputs import emit
+
+            emit(kwargs)
+        # PPU MODIFICATION: end
         ppu_deep_gemm.mega_mhc(*args, **kwargs)
         return
     original = getattr(mega_mhc, PATCH_MARKER)[f"{_MODULE}.mega_mhc"]
