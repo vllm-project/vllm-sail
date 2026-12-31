@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_SAIL_USE_PLA: bool = True
     VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED: bool = True
+    VLLM_SAIL_EARLY_SHARED_EXPERTS: bool = False
     VLLM_SAIL_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = True
     VLLM_SAIL_USE_DEEPSELECT: bool = True
     VLLM_SAIL_MOE_BACKEND: str | None = None
@@ -84,6 +85,7 @@ if TYPE_CHECKING:
     VLLM_PPU_DENSE_BF16_DEEPGEMM: bool = False
     VLLM_PPU_USE_PLA: bool = True
     VLLM_PPU_DEEPGEMM_MOE_TP_FUSED: bool = False
+    VLLM_PPU_EARLY_SHARED_EXPERTS: bool = False
     VLLM_PPU_DEEPGEMM_MOE_FUSED_ACT_QUANT: bool = False
     VLLM_PPU_USE_DEEPSELECT: bool = True
     VLLM_PPU_MOE_BACKEND: str | None = None
@@ -141,9 +143,7 @@ def _read_env(name: str) -> tuple[str, str | None]:
     return name, None
 
 
-def _bool(
-    name: str, default: bool | Callable[[], bool]
-) -> Callable[[], bool]:
+def _bool(name: str, default: bool | Callable[[], bool]) -> Callable[[], bool]:
     """Read a boolean env var, falling back to aliases only when unset.
 
     ``default`` may be a zero-argument callable for hardware-dependent
@@ -266,9 +266,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_SAIL_DENSE_BF16_DEEPGEMM", _default_on_m890_plus()
     ),
     "VLLM_SAIL_USE_PLA": _bool("VLLM_SAIL_USE_PLA", True),
-    "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED": _bool(
-        "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED", True
-    ),
+    "VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED": _bool("VLLM_SAIL_DEEPGEMM_MOE_TP_FUSED", True),
+    # Opt in before worker startup. Only the four-token BF16 DeepEP LL
+    # schedule is eligible. See patch/performance/early_shared_experts.py.
+    "VLLM_SAIL_EARLY_SHARED_EXPERTS": _bool("VLLM_SAIL_EARLY_SHARED_EXPERTS", False),
     "VLLM_SAIL_USE_DEEPSELECT": _bool("VLLM_SAIL_USE_DEEPSELECT", True),
     # Fuse the second GEMM's input quantization into DeepGEMM's activation
     # kernel (`silu_and_mul` / `situ_and_mul`) instead of running the activation
