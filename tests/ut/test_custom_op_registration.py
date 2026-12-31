@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.support.source import function
+
 
 @pytest.fixture
 def operators(modules):
@@ -47,6 +49,11 @@ def operators(modules):
             )
 
         act = provider("activation", "SiluAndMul", "SituAndMul")
+        modules(
+            "vllm.model_executor.layers.fusion.fused_act_quant",
+            _FUSED_ACT_QUANT={},
+            _FUSED_ACT_QUANT_SUPPORT={},
+        )
         provider("mhc", "MHCPreOp", "MHCPostOp", "MHCFusedPostPreOp")
         provider("quantization.input_quant_fp8", "QuantFP8")
         provider("sparse_attn_indexer", "SparseAttnIndexer")
@@ -144,6 +151,61 @@ def test_fused_activation_and_upstream_fallback(operators, name, mode, kwargs):
     assert layer.forward_cuda("x") == "fused"
     kernel.assert_called_once_with(mode + "_and_mul", "x", mode, "bf16", **kwargs)
     assert layer.forward_cuda("x") == ("upstream", "x")
+
+
+@pytest.mark.upstream_source
+def test_registered_silu_keeps_upstream_fused_quant_dispatch(
+    operators, modules, upstream_source_root
+):
+    _, activation, _ = operators
+    layers = upstream_source_root / "vllm/model_executor/layers"
+    config = NS(custom_ops=["all"], enabled_custom_ops=set(), disabled_custom_ops=set())
+    namespace = dict(
+        nn=NS(Module=object),
+        current_platform=Mock(
+            is_rocm=lambda: False,
+            is_cpu=lambda: False,
+            is_tpu=lambda: False,
+            is_xpu=lambda: False,
+            is_out_of_tree=lambda: False,
+            is_cuda_alike=lambda: True,
+        ),
+        logger=Mock(),
+        torch=Mock(),
+        op_registry={},
+        op_registry_oot={},
+        get_cached_compilation_config=lambda: config,
+    )
+    base = function(layers.parent / "custom_op.py", "CustomOp", namespace)
+    silu = base.register("silu_and_mul")(
+        function(layers / "activation.py", "SiluAndMul", namespace)
+    )
+    modules(
+        "vllm.model_executor.layers.activation",
+        SiluAndMul=silu,
+        SituAndMul=type("SituAndMul", (base,), {}),
+    )
+    producer = Mock()
+    support = Mock(return_value=True)
+    fusion = modules(
+        "vllm.model_executor.layers.fusion.fused_act_quant",
+        _FUSED_ACT_QUANT={(silu, "fp8"): producer},
+        _FUSED_ACT_QUANT_SUPPORT={(silu, "fp8"): support},
+        get_input_quant_key=lambda linear: "fp8",
+        maybe_humming_act_quant=lambda *args: "unfused",
+    )
+    importlib.reload(activation)
+    op = silu()
+    assert type(op) is activation.PPUSiluAndMul
+    assert config.enabled_custom_ops == {"silu_and_mul"}
+    assert op._forward_method == op.forward_cuda
+    fuse = function(
+        layers / "fusion/fused_act_quant.py", "maybe_fused_act_quant", vars(fusion)
+    )
+    assert fuse(op, "x", "linear") is producer.return_value
+    support.return_value = False
+    assert fuse(op, "x", "linear") == "unfused"
+    producer.assert_called_once_with("x", "linear")
 
 
 def test_mhc_dispatch_preserves_tilelang_arguments(operators):
