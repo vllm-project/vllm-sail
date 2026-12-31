@@ -39,6 +39,7 @@ def run_recipe(tmp_path):
         "ppu_wheel_manifest.py",
         "ppu_recipe.py",
         "ppu_recipe_runner.py",
+        "ppu_fast_sanity_cluster.py",
     ):
         shutil.copyfile(ROOT / "scripts/ci" / name, scripts / name)
     (source / "scripts/eval").mkdir()
@@ -187,6 +188,19 @@ def test_mixed_wheel_is_only_allowed_in_pr_fast_sanity(
         assert "SAIL wheel revision must match the recipe checkout" in proc.stderr
         assert calls == []
         assert not output.exists()
+
+
+@pytest.mark.parametrize("tier", ["model_sanity", "fast_sanity"])
+def test_multinode_cluster_provenance(run_recipe, tier):
+    run, source, _, results = run_recipe
+    proc, _, _ = run(TIER=tier, PPU_CI_RECIPE_NODES="2")
+    assert proc.returncode == 0, proc.stderr
+    evidence = json.loads((results / "provenance.json").read_text())
+    path = "scripts/ci/ppu_fast_sanity_cluster.py"
+    assert {
+        "path": path,
+        "sha256": hashlib.sha256((source / path).read_bytes()).hexdigest(),
+    } in evidence["runner_sources"]
 
 
 def test_exact_wheels_and_private_results(run_recipe):

@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Coordinate one Fast Sanity server across cluster-run workers."""
+"""Coordinate one Fast or Model Sanity server across cluster-run workers."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -19,15 +22,12 @@ PROBE_BUDGET = 180 + 180 + 60
 STORE_ERRORS = (RuntimeError, OSError)
 
 
-def _sync_failure(attempt, stage):
-    """Preserve the primary error and keep raw store diagnostics out of summaries."""
-    attempt.update(status="fail", sync_failed=True)
-    attempt.setdefault("sync_error", f"Fast Sanity {stage} failed")
-    attempt.setdefault("error", attempt["sync_error"])
-
-
 @dataclass
-class FastSanityCluster:
+class SanityCluster:
+    """One coordinator per node. Keep this module path for existing CI provenance."""
+
+    name = "Sanity"
+
     rank: int
     nodes: int
     master_addr: str
@@ -35,6 +35,12 @@ class FastSanityCluster:
     store: Any
     sync_error: str | None = None
     _heartbeats: dict[str, tuple[bytes, float]] = field(default_factory=dict)
+
+    def _sync_failure(self, attempt, stage):
+        """Preserve the primary error and keep raw store diagnostics out of summaries."""
+        attempt.update(status="fail", sync_failed=True)
+        attempt.setdefault("sync_error", f"{self.name} {stage} failed")
+        attempt.setdefault("error", attempt["sync_error"])
 
     @classmethod
     def connect(cls, topology, port):
@@ -53,7 +59,7 @@ class FastSanityCluster:
             or not 1 <= master_port < 65535
             or {master_port, master_port + 1} & {port, port + 1, 29550}
         ):
-            raise ValueError("Invalid Fast Sanity allocation or rendezvous ports")
+            raise ValueError(f"Invalid {cls.name} allocation or rendezvous ports")
 
         # Keep the CPU-only selector and single-node runner independent of torch.
         from torch.distributed import TCPStore
@@ -74,7 +80,7 @@ class FastSanityCluster:
     def check_workers(self, label):
         for peer in range(1, self.nodes):
             if self.store.check([f"{label}/failed/{peer}"]):
-                raise RuntimeError(f"Fast Sanity worker {peer} failed")
+                raise RuntimeError(f"{self.name} worker {peer} failed")
             # A killed pod cannot post a failure. Detect a lost runner before
             # waiting for the much longer model readiness timeout.
             key = f"{label}/heartbeat/{peer}"
@@ -84,7 +90,7 @@ class FastSanityCluster:
             if beat != last:
                 self._heartbeats[key] = beat, now
             elif now - changed > SYNC_TIMEOUT:
-                raise RuntimeError(f"Lost Fast Sanity worker {peer}")
+                raise RuntimeError(f"Lost {self.name} worker {peer}")
 
     def serve_until_stop(self, label, proc, timeout):
         """Headless workers must stay alive through the last HTTP probe."""
@@ -100,10 +106,19 @@ class FastSanityCluster:
                     f"Headless server exited with code {proc.returncode}"
                 )
             if time.monotonic() >= deadline:
-                raise TimeoutError("Timed out waiting for Fast Sanity probes")
+                raise TimeoutError(f"Timed out waiting for {self.name} probes")
             time.sleep(0.25)
         if proc.poll() is not None:
             raise RuntimeError(f"Headless server exited with code {proc.returncode}")
+
+    def _wait_shutdown(self, keys):
+        # A native Store.wait can outlast the pod's SIGTERM grace period.
+        # Keep Python responsive until the detached server group is stopped.
+        deadline = time.monotonic() + (2 if self.rank else 1) * SYNC_TIMEOUT
+        while not self.store.check(keys):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Model Sanity shutdown timed out")
+            time.sleep(0.1)
 
     def stop(self, label, failed):
         # Take the health snapshot before rank zero stops its server. A failed
@@ -113,14 +128,13 @@ class FastSanityCluster:
                 if failed:
                     self.store.set(f"{label}/failed/{self.rank}", "1")
                 self.store.set(f"{label}/ack/{self.rank}", "1")
-                self.store.wait(
-                    [f"{label}/shutdown"],
-                    timedelta(seconds=PROBE_BUDGET + 2 * SYNC_TIMEOUT),
-                )
+                self._wait_shutdown([f"{label}/shutdown"])
             else:
                 try:
                     self.store.set(f"{label}/stop", "1")
-                    self.store.wait([f"{label}/ack/{i}" for i in range(1, self.nodes)])
+                    self._wait_shutdown(
+                        [f"{label}/ack/{i}" for i in range(1, self.nodes)]
+                    )
                 finally:
                     # Release healthy peers even when another pod disappeared.
                     self.store.set(f"{label}/shutdown", "1")
@@ -151,32 +165,32 @@ class FastSanityCluster:
             if keys:
                 self.store.wait(keys)
         except STORE_ERRORS:
-            _sync_failure(attempt, "log collection")
+            self._sync_failure(attempt, "log collection")
         responders = []
         with log_path.open("ab") as log:
             for peer in peers:
                 key = f"{label}/log/{peer}"
                 try:
                     if not self.store.check([key]):
-                        _sync_failure(attempt, f"worker {peer} cleanup")
+                        self._sync_failure(attempt, f"worker {peer} cleanup")
                         continue
                     tail = self.store.get(key)
                     responders.append(peer)
-                    log.write(f"\n--- Fast Sanity worker {peer} ---\n".encode())
+                    log.write(f"\n--- {self.name} worker {peer} ---\n".encode())
                     log.write(tail)
                     if self.store.check([f"{label}/unconfirmed/{peer}"]):
-                        _sync_failure(attempt, f"worker {peer} cleanup")
+                        self._sync_failure(attempt, f"worker {peer} cleanup")
                     if self.store.check([f"{label}/failed/{peer}"]):
                         attempt.update(status="fail", worker_failed=True)
-                        attempt.setdefault("error", f"Fast Sanity worker {peer} failed")
+                        attempt.setdefault("error", f"{self.name} worker {peer} failed")
                 except STORE_ERRORS:
-                    _sync_failure(attempt, f"worker {peer} log collection")
+                    self._sync_failure(attempt, f"worker {peer} log collection")
         return responders
 
     def collect(self, label, log_path, attempt):
         """Exchange the attempt only after each runner has cleaned up locally."""
         if self.sync_error:
-            _sync_failure(attempt, self.sync_error)
+            self._sync_failure(attempt, self.sync_error)
         try:
             if self.rank:
                 self._send_log(label, log_path, attempt)
@@ -192,8 +206,19 @@ class FastSanityCluster:
             elif responders:
                 self.store.wait([f"{label}/received/{i}" for i in responders])
         except STORE_ERRORS:
-            _sync_failure(attempt, "result synchronization")
+            self._sync_failure(attempt, "result synchronization")
         return attempt
+
+
+class FastSanityCluster(SanityCluster):
+    name = "Fast Sanity"
+
+    def _wait_shutdown(self, keys):
+        # Fast Sanity may be completing its remaining HTTP probes.
+        if self.rank:
+            self.store.wait(keys, timedelta(seconds=PROBE_BUDGET + 2 * SYNC_TIMEOUT))
+        else:
+            self.store.wait(keys)
 
     def confirm_retry(self, attempt):
         """Only rank zero can release a retry after all result receipts arrive."""
@@ -206,5 +231,75 @@ class FastSanityCluster:
                 return True
         except STORE_ERRORS:
             pass
-        _sync_failure(attempt, "retry synchronization")
+        self._sync_failure(attempt, "retry synchronization")
         return False
+
+
+class _EvaluationInterrupted(BaseException):
+    """Escape even if an evaluation library catches Exception to retry a request."""
+
+
+class ModelSanityCluster(SanityCluster):
+    """Monitor a single full-weight attempt, including blocking EvalScope calls."""
+
+    name = "Model Sanity"
+
+    @contextlib.contextmanager
+    def monitor(self, label, proc, timeout):
+        # Wake the CLI even during a blocking request or subprocess.run,
+        # leaving SIGTERM for cancellation. Only rank zero runs this monitor.
+        deadline = time.monotonic() + timeout
+        done = threading.Event()
+        primary = threading.current_thread()
+        interruptible = primary is threading.main_thread()
+        sending = threading.Lock()
+        errors = []
+
+        def check():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Model Sanity evaluation timed out")
+            if proc.poll() is not None:
+                raise RuntimeError(f"Primary server exited with code {proc.returncode}")
+            self.check_workers(label)
+
+        def interrupt(signum, frame):
+            if not done.is_set():
+                raise _EvaluationInterrupted
+
+        def watch():
+            try:
+                while not done.wait(0.5):
+                    check()
+            except Exception as exc:
+                with sending:
+                    if not done.is_set():
+                        errors.append(exc)
+                        if interruptible:
+                            signal.pthread_kill(primary.ident, signal.SIGUSR1)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        if interruptible:
+            previous = signal.signal(signal.SIGUSR1, interrupt)
+        try:
+            watcher.start()
+            try:
+                yield
+            finally:
+                done.set()
+        except _EvaluationInterrupted:
+            if not errors:
+                raise
+        finally:
+            # A slow store must not block SIGTERM cleanup or send a late
+            # signal to the restored handler.
+            with sending:
+                done.set()
+                if interruptible:
+                    signal.signal(signal.SIGUSR1, previous)
+            if watcher.ident is not None:
+                watcher.join(timeout=1)
+        if errors:
+            raise errors[0]
+        if watcher.is_alive():
+            raise TimeoutError("Model Sanity worker health check stalled")
+        check()  # A short attempt can complete between polls.

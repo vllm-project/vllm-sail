@@ -6743,11 +6743,12 @@ def test_pr462_r2_single_node_sanity_preset_override_and_probe_contracts(
 
     # 1. Preset overrides on run_fast_sanity & run_model_sanity:
     #    PD is excluded from both tiers. Multi-node decode_ep still requires a
-    #    distributed Fast Sanity allocation and is never admitted for Model Sanity.
+    #    distributed allocation in either tier.
     monkeypatch.delenv("NODE_RANK", raising=False)
+    monkeypatch.delenv("PPU_CI_RECIPE_NODES", raising=False)
     for tier, policy, reason in (
         ("fast_sanity", fast_pol_path, "multi-node assignment"),
-        ("model_sanity", model_pol_path, "not runnable on single-node CI"),
+        ("model_sanity", model_pol_path, "scheduled node count"),
     ):
         with pytest.raises(ppu_recipe.ValidationError, match=reason):
             _run_sanity(tier, rec_path, policy, tmp_path / tier, preset="decode_ep")

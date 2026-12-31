@@ -2,6 +2,7 @@
 """Exercise distributed startup, retry and failure without torch or devices."""
 
 import json
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 import yaml
 
 from scripts.ci import ppu_recipe_runner as runner
+from tests.e2e.models import _accuracy_gate as gate
 
 
 class Store:
@@ -291,3 +293,219 @@ def test_worker_losing_primary_fails_without_waiting_for_retry(tmp_path):
     assert attempt["status"] == "fail"
     assert attempt["sync_failed"]
     assert not peer.confirm_retry(attempt)
+
+
+def _kimi_model_policy(tmp_path, monkeypatch, preset, devices, with_golden):
+    # Reuse a full Nightly policy without enrolling Kimi in the default matrix.
+    template = runner.REPO_ROOT / "tests/ppu/policy/models/glm-5.3.yaml"
+    doc = yaml.safe_load(template.read_text())
+    model = "moonshotai/Kimi-K3.1-Pro"
+    recipe = f"recipes/models/{model}.yaml"
+    hardware = "zhenwu_m890" if devices == 8 else "zhenwu_810e"
+    variant = "default" if devices == 8 else "w4a16"
+    doc.update(model_id=model, recipe=recipe, hardware=hardware, variant=variant)
+    del doc["tiers"]["fast_sanity"]
+    stages = doc["tiers"]["model_sanity"]["stages"]
+    for stage in stages:
+        stage["preset"] = preset
+    policy = tmp_path / "kimi.yaml"
+    policy.write_text(yaml.safe_dump(doc))
+    monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", str(devices))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    # Always isolate the test from any future committed Kimi goldens.
+    golden = tmp_path / "accuracy.json"
+    monkeypatch.setattr(gate, "golden_filename", lambda *args: str(golden))
+    if with_golden:
+        evaluation = next(s for s in stages if s["kind"] == "evalscope")
+        record = gate.build_accuracy_golden(
+            model_key="kimi_k3_1_mxfp4" if devices == 8 else "kimi_k3_1_w4a16",
+            chip="890p" if devices == 8 else "810e",
+            checkpoint=model,
+            dataset_cfg=runner._resolve_dataset_spec(evaluation["dataset"]),
+            generation_cfg=evaluation["generation"],
+            serving_cfg={},
+            score=1.0,
+            score_num=1319,
+        )
+        gate.write_golden(record, golden)
+    return runner.REPO_ROOT / recipe, policy
+
+
+@pytest.mark.parametrize(
+    ("preset", "nodes", "devices", "scenario"),
+    [
+        ("prefill", 2, 8, "pass"),
+        ("decode_ep", 4, 8, "pending"),
+        ("prefill", 2, 16, "pending"),
+        ("decode_ep", 2, 16, "pass"),
+        ("prefill", 2, 8, "worker_exit"),
+        ("prefill", 2, 8, "bench_failure"),
+        ("prefill", 2, 8, "primary_cleanup"),
+        ("prefill", 2, 16, "worker_cleanup"),
+        ("prefill", 2, 8, "lost_worker"),
+        ("prefill", 2, 8, "digest_mismatch"),
+    ],
+)
+def test_distributed_model_sanity(
+    tmp_path, monkeypatch, preset, nodes, devices, scenario
+):
+    recipe, policy = _kimi_model_policy(
+        tmp_path, monkeypatch, preset, devices, scenario == "pass"
+    )
+    lost = scenario == "lost_worker"
+    if lost:
+        monkeypatch.setattr("ppu_fast_sanity_cluster.SYNC_TIMEOUT", 0.2)
+    store = BoundedStore() if lost else Store()
+    local = threading.local()
+    launches, stops, calls = [], [], []
+    pending = tmp_path / "0/gsm8k.pending-review.json"
+    monkeypatch.setenv("PPU_CI_RECIPE_NODES", str(nodes))
+    monkeypatch.setenv("GSM8K_DATASET_PATH", str(tmp_path / "gsm8k"))
+    monkeypatch.setattr(runner.importlib.metadata, "version", lambda _: "1.14.1")
+    if scenario == "digest_mismatch":
+        resolve = runner.resolve_recipe
+
+        def resolve_different_worker(*args, **kw):
+            config = resolve(*args, **kw)
+            if local.rank:
+                config["config_digest"] = "0" * 64
+            return config
+
+        monkeypatch.setattr(runner, "resolve_recipe", resolve_different_worker)
+
+    def connect(topology, port):
+        assert topology["nodes"] == nodes
+        assert topology["devices_per_node"] == devices
+        return runner.ModelSanityCluster(local.rank, nodes, "127.0.0.1", 29500, store)
+
+    def launch(argv, *, stdout, **kwargs):
+        rank = local.rank
+        assert argv[argv.index("--node-rank") + 1] == str(rank)
+        assert ("--headless" in argv) == bool(rank)
+        assert "--load-format" not in argv and "--hf-overrides" not in argv
+        launches.append((rank, argv[argv.index("--served-model-name") + 1]))
+        stdout.write(f"node {rank} log\n")
+
+        proc = SimpleNamespace(returncode=None)
+
+        def poll():
+            # Fail the last health check after the candidate has been computed.
+            if (
+                rank
+                and scenario == "worker_exit"
+                and store.check(["model_sanity/stop"])
+            ):
+                proc.returncode = 7
+            return proc.returncode
+
+        proc.poll = poll
+        return proc
+
+    def stop(proc, **kw):
+        if proc is not None:
+            stops.append((local.rank, pending.exists()))
+        return scenario != ("worker_cleanup" if local.rank else "primary_cleanup")
+
+    def ready(*args, **kw):
+        if scenario == "digest_mismatch":
+            store.wait(["model_sanity/failed/1"])
+            raise RuntimeError("server missing a worker at startup")
+        return 0.01
+
+    def probe(*, served_name, **kw):
+        calls.append((local.rank, served_name, "probe"))
+        return {"status": "pass"}
+
+    def evaluate(name, port, path, *, work_dir, limit, **kw):
+        calls.append((local.rank, name, "eval"))
+        assert limit is None
+        reviews = work_dir / "reviews" / name
+        reviews.mkdir(parents=True)
+        score = {"status": "success", "value": 1}
+        (reviews / "gsm8k_main.jsonl").write_text(
+            "".join(
+                json.dumps({"sample_score": {"sample_id": i, "score": score}}) + "\n"
+                for i in range(1319)
+            )
+        )
+        return 1.0, 1319
+
+    def bench(*, served_name, result_filename, num_prompts, **kw):
+        calls.append((local.rank, served_name, result_filename))
+        failed = int(
+            scenario == "bench_failure" and result_filename == "bench_c16.json"
+        )
+        return {"completed": num_prompts - failed, "failed": failed}
+
+    fake_eval = SimpleNamespace(
+        _ensure_launched_server_alive=lambda *a, **kw: None,
+        run_evalscope=evaluate,
+        extract_score=lambda result: result,
+    )
+    monkeypatch.setitem(sys.modules, "scripts.eval.ppu_gsm8k_eval", fake_eval)
+    monkeypatch.setattr(runner.ModelSanityCluster, "connect", connect)
+    monkeypatch.setattr(runner.subprocess, "Popen", launch)
+    monkeypatch.setattr(runner, "_stop_server", stop)
+    monkeypatch.setattr(runner, "_wait_server_ready", ready)
+    monkeypatch.setattr(runner, "_send_chat_probe", probe)
+    monkeypatch.setattr(runner, "_drain_and_reset_cache", lambda port: {})
+    monkeypatch.setattr(runner, "_run_vllm_bench", bench)
+
+    def run(rank):
+        local.rank = rank
+        return runner.run_model_sanity(
+            recipe_path=recipe,
+            policy_path=policy,
+            results_dir=tmp_path / str(rank),
+            parser_mode="skip",
+            max_devices=devices,
+            post_ready_sleep=0,
+        )
+
+    ranks = range(1 if lost else nodes)
+    with ThreadPoolExecutor(max_workers=nodes) as pool:
+        results = list(pool.map(run, ranks))
+    summary = json.loads((tmp_path / "0/summary.json").read_text())
+    assert summary["status"] == ("pass" if scenario == "pass" else "fail")
+    assert all(result["status"] == summary["status"] for result in results)
+    assert list(tmp_path.glob("*/summary.json")) == [tmp_path / "0/summary.json"]
+    assert list(tmp_path.glob("*/gsm8k.pending-review.json")) == (
+        [pending] if scenario == "pending" else []
+    )
+    log = (tmp_path / "0/vllm_serve_model_sanity.log").read_text()
+    if scenario == "digest_mismatch":
+        assert [rank for rank, _ in launches] == [0]
+        assert stops == [(0, False)] and not calls
+        assert summary["worker_failed"] and not summary.get("sync_failed")
+        assert "workers resolved different configurations" in log
+        return
+    assert sorted(stops) == [(rank, False) for rank in ranks]
+    name = launches[0][1]
+    assert sorted(launches) == [(rank, name) for rank in ranks]
+    stages = [
+        "probe",
+        "eval",
+        "warmup_c1.json",
+        "bench_c1.json",
+        "warmup_c16.json",
+        "bench_c16.json",
+    ]
+    assert calls == [(0, name, stage) for stage in stages]
+    for filename in ("gsm8k_per_question.jsonl", "bench"):
+        assert list(tmp_path.glob(f"*/{filename}")) == [tmp_path / "0" / filename]
+    assert all(f"node {rank} log" in log for rank in ranks)
+    if scenario == "pending":
+        candidate = json.loads(pending.read_text())
+        assert candidate["serving"]["ppu_count"] == nodes * devices
+        assert candidate["serving"]["config_digest"] == summary["config_digest"]
+        assert summary["accuracy"]["golden_score"] is None
+        assert summary["micro_e2e_passed"]
+    elif scenario == "worker_exit":
+        assert summary["worker_failed"] and "worker 1" in summary["error"]
+    elif scenario == "bench_failure":
+        assert not summary["micro_e2e_passed"]
+    elif lost or scenario.endswith("_cleanup"):
+        assert summary["sync_failed"]
+        assert "192.0.2.1" not in json.dumps(summary)

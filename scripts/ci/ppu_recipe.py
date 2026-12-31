@@ -89,6 +89,10 @@ _M890_PRECISION_RE = re.compile(
 )
 _810E_PRECISION_RE = re.compile(r"^(?:int8|(?:w[48]a8_int8|w4a16)(?:_[a-z0-9]+)?)$")
 _MULTI_NODE_KINDS = frozenset({"multi_node", "multi_node_ep"})
+_MODEL_SANITY_LAYOUTS = {
+    "zhenwu_m890": ((2, 8), (4, 8)),
+    "zhenwu_810e": ((2, 16),),
+}
 MULTI_NODE_LAUNCH_FLAGS = frozenset(
     {
         "--data-parallel-address",
@@ -3196,10 +3200,46 @@ def check_fast_sanity_compatibility(
         limit = min(limit, max_devices)
     if not 2 <= topo["nodes"] <= 4 or not 1 <= topo["devices_per_node"] <= limit:
         return f"multi-node Fast Sanity requires 2-4 nodes and at most {limit} devices per node"
-    if not resolved.get("flags"):
-        return "multi-node Fast Sanity requires a launch template"
     return _check_http_sanity_compatibility(
         resolved, max_devices=limit, base_env=base_env
+    )
+
+
+def check_model_sanity_compatibility(
+    resolved: Mapping[str, Any],
+    *,
+    hardware: str | None = None,
+    max_devices: int | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Check a full-weight Model Sanity launch against the per-node allocation."""
+    topo = resolved.get("topology") or {}
+    if topo.get("kind") not in _MULTI_NODE_KINDS:
+        return check_single_node_sanity_compatibility(
+            resolved, hardware=hardware, max_devices=max_devices, base_env=base_env
+        )
+
+    target = resolved.get("hardware")
+    if hardware is not None and hardware != target:
+        return f"targets hardware {target!r}, expected {hardware!r}"
+    nodes, devices = topo.get("nodes"), topo.get("devices_per_node")
+    if (
+        type(nodes) is not int
+        or type(devices) is not int
+        or (nodes, devices) not in _MODEL_SANITY_LAYOUTS.get(target, ())
+    ):
+        return f"unsupported multi-node Model Sanity layout for {target!r}: {nodes} x {devices}"
+    if max_devices is not None and devices > max_devices:
+        return f"multi-node Model Sanity requires {devices} devices per node, exceeding {max_devices}"
+    if type(resolved.get("ppu_count")) is not int:
+        return "multi-node Model Sanity requires an integer ppu_count"
+    if resolved.get("dummy_weights") or resolved.get("layer_override") is not None:
+        return "multi-node Model Sanity requires full layers and real weights"
+    return _check_http_sanity_compatibility(
+        resolved,
+        max_devices=max_devices,
+        base_env=base_env,
+        multi_node_tier="model_sanity",
     )
 
 
@@ -3208,10 +3248,14 @@ def _check_http_sanity_compatibility(
     *,
     max_devices: int | None,
     base_env: Mapping[str, str] | None,
+    multi_node_tier: str = "fast_sanity",
 ) -> str | None:
     topo = resolved.get("topology") or {}
     nodes = int(topo.get("nodes", 1))
-    context = "multi_node_fast_sanity" if nodes > 1 else "single_node_sanity"
+    context = f"multi_node_{multi_node_tier}" if nodes > 1 else "single_node_sanity"
+    name = "Model Sanity" if multi_node_tier == "model_sanity" else "Fast Sanity"
+    if nodes > 1 and not resolved.get("flags"):
+        return f"multi-node {name} requires a launch template"
     server_env = dict(resolved.get("server_env", {}))
     effective_env: dict[str, str] = dict(os.environ if base_env is None else base_env)
     effective_env.update({k: str(v) for k, v in server_env.items()})
@@ -3244,7 +3288,7 @@ def _check_http_sanity_compatibility(
             calc_ppu != resolved["ppu_count"]
             or calc_ppu != nodes * topo["devices_per_node"]
         ):
-            return "multi-node Fast Sanity requires the full declared topology"
+            return f"multi-node {name} requires the full declared topology"
         eff_ppu_count = max(int(resolved.get("ppu_count", calc_ppu)), calc_ppu)
         dp_global = calc_dp
         dp_local = calc_dp_local
@@ -3266,7 +3310,7 @@ def _check_http_sanity_compatibility(
             "--data-parallel-external-lb",
             "--data-parallel-multi-port-external-lb",
         }:
-            return "multi-node Fast Sanity requires internal load balancing"
+            return f"multi-node {name} requires internal load balancing"
     elif dp_local != dp_global:
         return (
             f"has effective local DP size {dp_local} != global DP size {dp_global}, "
@@ -3337,7 +3381,7 @@ def _check_http_sanity_compatibility(
     return None
 
 
-def render_fast_sanity_node(
+def render_sanity_node(
     resolved: Mapping[str, Any],
     *,
     node_rank: int,
@@ -3346,12 +3390,12 @@ def render_fast_sanity_node(
 ) -> tuple[list[str], dict[str, str]]:
     """Bind a validated multi-node template to one worker, preserving its digest."""
     topo = resolved["topology"]
+    model_sanity = resolved.get("tier") == "model_sanity"
+    name = "Model Sanity" if model_sanity else "Fast Sanity"
     if topo["kind"] not in _MULTI_NODE_KINDS or not 0 <= node_rank < topo["nodes"]:
-        raise ValidationError(
-            f"unexpected Fast Sanity node rank {node_rank} for {topo}"
-        )
+        raise ValidationError(f"unexpected {name} node rank {node_rank} for {topo}")
     if not master_addr or not 1 <= master_port <= 65535:
-        raise ValidationError("invalid Fast Sanity rendezvous endpoint")
+        raise ValidationError(f"invalid {name} rendezvous endpoint")
     template = resolved["flags"]
     flags, env = substitute_validation_placeholders(
         template,
@@ -3365,11 +3409,21 @@ def render_fast_sanity_node(
     entries = _apply_flag_entries(
         _parse_flag_entries(flags), ["--master-port", str(master_port)]
     )
+    if model_sanity and (rpc := _flag_value(entries, "--data-parallel-rpc-port")):
+        # The DP RPC endpoint must not take the rendezvous or TCPStore port.
+        _validate_port_value(rpc, context="--data-parallel-rpc-port")
+        http_port = _extract_argv_http_port(resolved["argv"])
+        if int(rpc) in {master_port, master_port + 1, http_port, http_port + 1}:
+            raise ValidationError("conflicting Model Sanity DP RPC port")
     if node_rank:
         entries = _remove_flag_entries(entries, ["--api-server-count"])
         entries = _apply_flag_entries(entries, ["--headless"])
     prefix = resolved["argv"][: -len(template)]
     return [*prefix, *_render_entries(entries)], env
+
+
+# Compatibility for the existing Fast Sanity runner and its callers.
+render_fast_sanity_node = render_sanity_node
 
 
 def _validate_resolved_topology_and_placeholders(
