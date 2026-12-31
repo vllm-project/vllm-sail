@@ -32,6 +32,10 @@ from typing import TYPE_CHECKING, Any
 # ---------------------------------------------------------------------------
 if TYPE_CHECKING:
     PPU_SDK: str = "/usr/local/PPU_SDK"
+    VLLM_SAIL_DSV41_REUSE_TOPK: bool = False
+    VLLM_SAIL_DSV41_REUSE_POSITIONS: bool = False
+    VLLM_SAIL_DSV41_REUSE_GATE_MASK: bool = False
+    VLLM_SAIL_DSV41_VERIFY_POS: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -108,6 +112,10 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
+    VLLM_PPU_DSV41_REUSE_TOPK: bool = False
+    VLLM_PPU_DSV41_REUSE_POSITIONS: bool = False
+    VLLM_PPU_DSV41_REUSE_GATE_MASK: bool = False
+    VLLM_PPU_DSV41_VERIFY_POS: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -450,6 +458,30 @@ def _sha1_commit_spec(
 
 
 ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
+    _bool_spec(
+        "VLLM_SAIL_DSV41_REUSE_TOPK",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse compressed indices and lengths within a shared DSpark TopK source.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_REUSE_POSITIONS",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse int32 positions across adjacent layers of a static DSpark verification graph.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_REUSE_GATE_MASK",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse a padding mask within the same verified DSpark graph and tensor view.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_VERIFY_POS",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse int32 target positions within one full graph traversal.",
+    ),
     # -- Runtime environment -----------------------------------------------
     _str_spec(
         "PPU_SDK",
