@@ -9,6 +9,9 @@ from vllm.models.deepseek_v41.common.engram import (
     _allocate_huge_page_storage,
     _engram_head_shard_weight_loader,
 )
+from vllm.platforms import current_platform
+
+from vllm_sail.platform_utils import is_ppu
 
 
 def validate_weight(param, loaded_weight):
@@ -85,6 +88,10 @@ class ChannelwiseEngramEmbedding(ParallelEngramEmbedding):
                 "Channelwise Engram does not support dp_shared_memory; "
                 "use cpu_offload without shared DP storage."
             )
+        elif is_ppu(current_platform):
+            # Direct construction can bypass the worker. The upstream FP8
+            # lookup treats FP32 row scales as exponent bytes.
+            current_platform.register_triton_kernel_overrides()
         super().__init__(
             num_embeddings,
             dim,
