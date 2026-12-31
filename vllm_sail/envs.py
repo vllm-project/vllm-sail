@@ -32,6 +32,13 @@ from typing import TYPE_CHECKING, Any
 # ---------------------------------------------------------------------------
 if TYPE_CHECKING:
     PPU_SDK: str = "/usr/local/PPU_SDK"
+    VLLM_SAIL_DSV41_REUSE_TOPK: bool = False
+    VLLM_SAIL_DSV41_REUSE_POSITIONS: bool = False
+    VLLM_SAIL_DSV41_VERIFY_POS: bool = False
+    VLLM_SAIL_DSV41_MHC_FP8: bool = False
+    VLLM_SAIL_DSV41_Q_NORM_FP8: bool = False
+    VLLM_SAIL_DSV41_GROUP_QKV: bool = False
+    VLLM_SAIL_DSV41_WV_O: bool = False
     VLLM_SAIL_STRICT_COMPAT: bool = False
     VLLM_SAIL_FUSED_RMSNORM_QUANT: bool = False
     VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -108,6 +115,13 @@ if TYPE_CHECKING:
     VLLM_GDN_DECODE_KERNEL: str = "auto"
 
     # Backward-compatible Python attributes; all reads resolve SAIL first.
+    VLLM_PPU_DSV41_REUSE_TOPK: bool = False
+    VLLM_PPU_DSV41_REUSE_POSITIONS: bool = False
+    VLLM_PPU_DSV41_VERIFY_POS: bool = False
+    VLLM_PPU_DSV41_MHC_FP8: bool = False
+    VLLM_PPU_DSV41_Q_NORM_FP8: bool = False
+    VLLM_PPU_DSV41_GROUP_QKV: bool = False
+    VLLM_PPU_DSV41_WV_O: bool = False
     VLLM_PPU_STRICT_COMPAT: bool = False
     VLLM_PPU_FUSED_RMSNORM_QUANT: bool = False
     VLLM_PPU_USE_OPT_TOKEN_GROUP_QUANT: bool = False
@@ -450,6 +464,51 @@ def _sha1_commit_spec(
 
 
 ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
+    _bool_spec(
+        "VLLM_SAIL_DSV41_REUSE_TOPK",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse compressed indices and lengths within a shared DSpark TopK source.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_REUSE_POSITIONS",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse int32 positions across adjacent layers of a static DSpark verification graph.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_VERIFY_POS",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Reuse int32 target positions within one full graph traversal.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_MHC_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Consume token FP8 outputs from the 1224 mHC ABI on verified target layers.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_Q_NORM_FP8",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Fuse Q-A normalization and FP8 quantization on eligible verification rows.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_GROUP_QKV",
+        section="DeepSeek V4.1",
+        default=False,
+        description="Use the checked grouped 1017 QKV kernel and reuse slot casts during capture.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_DSV41_WV_O",
+        section="DeepSeek V4.1",
+        default=False,
+        description=(
+            "Allow the SGLang-compatible DeepGEMM WV-O projection on verified "
+            "M890 DSpark batches. The 1224 wheel uses different FP8 rounding."
+        ),
+    ),
     # -- Runtime environment -----------------------------------------------
     _str_spec(
         "PPU_SDK",
