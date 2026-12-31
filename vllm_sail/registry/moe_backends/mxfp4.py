@@ -246,25 +246,27 @@ def select_deepseek_v4_mxfp4_moe_backend(config):
     if _use_native_situ(config):
         import copy
 
-        from vllm.logger import init_logger
-
-        if config.moe_backend == "ppu_deep_gemm_w4a16":
-            init_logger(__name__).warning_once(
-                "V900 does not support grouped W4A16 for SiTU. "
-                "Using MXFP4 weights with MXFP8 activations (ppu_deep_gemm_w4a8)."
-            )
         # The oracle filters the explicit backend list before testing support.
         # Do not change the shared configuration used by other layers.
         native = copy.copy(config)
         native.moe_backend = "ppu_deep_gemm_w4a8"
         try:
-            return oracle.select_mxfp4_moe_backend(
+            selected = oracle.select_mxfp4_moe_backend(
                 native, activation_key=oracle.kMxfp8Dynamic
             )
         except (ValueError, NotImplementedError):
             # Let the oracle try portable candidates for unsupported layers.
             if config.moe_backend != "auto":
                 raise
+        else:
+            if config.moe_backend == "ppu_deep_gemm_w4a16":
+                from vllm.logger import init_logger
+
+                init_logger(__name__).warning_once(
+                    "V900 does not support grouped W4A16 for SiTU. "
+                    "Using MXFP4 weights with MXFP8 activations (ppu_deep_gemm_w4a8)."
+                )
+            return selected
     activation_key = None
     if not current_platform.is_device_capability((8, 0)):
         if config.moe_backend == "ppu_deep_gemm_w4a8":

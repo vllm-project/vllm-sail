@@ -969,7 +969,9 @@ def test_native_situ_auto_fallback(modules, error):
         dg_has_renamed_entries=lambda: True,
     )
     modules("vllm.platforms", current_platform=_Platform)
-    modules("vllm.logger", init_logger=lambda _: None)
+    warnings = []
+    logger = SimpleNamespace(warning_once=warnings.append)
+    modules("vllm.logger", init_logger=lambda _: logger)
     config = SimpleNamespace(
         moe_backend="auto",
         activation=SimpleNamespace(value="situ"),
@@ -998,9 +1000,12 @@ def test_native_situ_auto_fallback(modules, error):
     expected = [("ppu_deep_gemm_w4a8", "mx8")] if error else []
     assert calls == [*expected, ("auto", "mx4")]
     if error:
-        config.moe_backend = "ppu_deep_gemm_w4a8"
-        with pytest.raises(error, match="unsupported expert bias"):
-            choose(config)
+        for backend in ("ppu_deep_gemm_w4a8", "ppu_deep_gemm_w4a16"):
+            config.moe_backend = backend
+            with pytest.raises(error, match="unsupported expert bias"):
+                choose(config)
+            assert config.moe_backend == backend
+    assert not warnings
 
 
 def test_native_mx_quant_config_and_weight_conversion(modules, mxfp4_module):
