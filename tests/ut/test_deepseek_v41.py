@@ -409,6 +409,7 @@ def test_v41_projection_preserves_weights_and_uses_bf16_helper(
         (True, (9, 0), True),
         (False, (8, 0), True),
         (False, (8, 9), True),
+        (False, (9, 0), True),
     ],
 )
 @pytest.mark.parametrize("weight_dtype", ["int8", "bf16"])
@@ -422,6 +423,9 @@ def test_v41_projection_dispatches_by_quantization(
         @classmethod
         def get_padded_num_q_heads(cls, heads):
             return 64
+
+        def _get_prefill_num_heads(self):
+            return 42
 
         def _o_proj(self, *args):
             calls.append(("upstream", args, {}))
@@ -532,9 +536,8 @@ def test_v41_projection_dispatches_by_quantization(
     use_upstream = not ppu or capability == (9, 0)
     expected_heads = 64 if use_upstream else num_heads + 128
     assert cls.get_padded_num_q_heads(num_heads) == expected_heads
-    if ppu:
-        attn.padded_heads = expected_heads
-        assert attn._get_prefill_num_heads() == expected_heads
+    attn.padded_heads = expected_heads
+    assert attn._get_prefill_num_heads() == (expected_heads if ppu else 42)
     backend = module.PPUDeepseekV41FlashMLABackend
     for major, minor in ((8, 0), (8, 9), (9, 0), (10, 0)):
         assert backend.supports_compute_capability(

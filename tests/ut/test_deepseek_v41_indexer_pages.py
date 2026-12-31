@@ -15,10 +15,20 @@ from tests.support.source import function
     "ppu,block,sizes,expected",
     [
         (True, 128, [64], 64),
+        (True, 256, [64], 64),
+        (True, 256, [128], 128),
+        (True, 192, [64], 64),
         (False, 128, [64], 128),
+        (True, 32, [64], 32),
+        (True, 96, [64], 96),
         (True, 64, [64], 64),
         (True, 128, [128], 128),
         (True, 128, [64, 128], 128),
+        (True, 128, [], 128),
+        (True, 128, [SimpleNamespace(base=64)], 128),
+        (True, 128, [True], 128),
+        (True, 128, [0], 128),
+        (True, 128, [-64], 128),
     ],
 )
 def test_flashmla_kernel_pages(ppu, block, sizes, expected, ratio):

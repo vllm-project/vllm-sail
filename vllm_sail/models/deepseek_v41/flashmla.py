@@ -22,12 +22,16 @@ from vllm_sail.models.deepseek_v41.config import int8_w8a8_enabled
 
 
 def _kernel_page_spec(spec, backend):
-    if spec is None or spec.block_size != 128 or not current_platform.is_ppu():
+    if spec is None or not current_platform.is_ppu():
         return spec
-    # Follow the backend's page contract before grouping. The worker cannot split
-    # interleaved 128-token pages into the two 64-token kernel views.
-    if backend.get_supported_kernel_block_sizes(spec) == [64]:
-        return replace(spec, block_size=64, page_size_padded=None)
+    # Match fixed kernel pages before grouping. The worker cannot reliably
+    # split interleaved packed pages into smaller kernel views.
+    sizes = backend.get_supported_kernel_block_sizes(spec)
+    if len(sizes) != 1 or type(sizes[0]) is not int:
+        return spec
+    kernel_size = sizes[0]
+    if 0 < kernel_size < spec.block_size and spec.block_size % kernel_size == 0:
+        return replace(spec, block_size=kernel_size, page_size_padded=None)
     return spec
 
 

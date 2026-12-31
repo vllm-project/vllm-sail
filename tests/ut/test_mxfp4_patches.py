@@ -744,26 +744,27 @@ def test_oracle_round_up_sizes_32_on_ppu_backends(
 
 
 @pytest.mark.parametrize(
-    "k,columns,expected",
-    [(256, 8, 8), (288, 10, 9), (384, 12, 12), (288, 12, 12)],
+    "k,pairs,expected",
+    [(256, 4, 8), (288, 5, 9), (384, 6, 12), (288, 6, 12)],
 )
-def test_ppu17_strips_only_the_unpaired_scale_byte(k, columns, expected):
+def test_ppu17_strips_only_the_unpaired_scale_byte(k, pairs, expected):
     class Raw:
-        dtype = "uint16"
-
-        def __init__(self, size):
+        def __init__(self, size, dtype="uint16"):
             self.shape = (4, 5120, size)
+            self.dtype = dtype
+            self.is_contiguous = False
 
         def contiguous(self):
+            self.is_contiguous = True
             return self
 
         def view(self, dtype):
-            assert dtype == "uint8"
-            return self
+            assert self.is_contiguous and self.dtype == "uint16" and dtype == "uint8"
+            return Raw(self.shape[-1] * 2, dtype).contiguous()
 
         def __getitem__(self, key):
-            assert key[0] is Ellipsis
-            return Raw(key[1].stop)
+            assert key == (Ellipsis, slice(None, expected))
+            return Raw(key[1].stop, self.dtype)
 
     def transform(sf, n, logical_k, recipe, *, num_groups):
         assert (n, logical_k, recipe, num_groups) == (5120, k, (1, 32), 4)
@@ -784,13 +785,29 @@ def test_ppu17_strips_only_the_unpaired_scale_byte(k, columns, expected):
     direct = function(source, "_ppu17_unified_fp4_operands", namespace)
     weight = SimpleNamespace(dtype="int8", shape=(4, 5120, k // 2))
     activation = SimpleNamespace(dtype="int8", shape=(7, k // 2))
-    assert pack(Raw(columns), weight) == expected
-    (_, a_sf), (_, b_sf) = direct((activation, Raw(columns)), (weight, Raw(columns)))
+    assert pack(Raw(pairs), weight) == expected
+    (_, a_sf), (_, b_sf) = direct((activation, Raw(pairs)), (weight, Raw(pairs)))
     assert a_sf.shape[-1] == b_sf.shape[-1] == expected
+    assert a_sf.is_contiguous and b_sf.is_contiguous
     raw = SimpleNamespace(dtype="uint8")
     packed = SimpleNamespace(dtype="int32")
     (_, a_sf), (_, b_sf) = direct((activation, raw), (weight, packed))
     assert a_sf is raw and b_sf is packed
+
+
+@pytest.mark.requires_runtime
+def test_ppu17_decodes_transposed_scale_pairs_in_byte_order():
+    torch = pytest.importorskip("torch")
+    decode = function(
+        "vllm_sail/utils/deep_gemm.py",
+        "_decode_mxfp4_scale_pairs",
+        {"torch": torch, "_mxfp4_e8m0_scales_to_fp32": lambda raw: raw},
+    )
+    pairs = torch.tensor([[0x0201, 0x0504], [0xFF03, 0xFE06]], dtype=torch.uint16).t()
+    assert not pairs.is_contiguous()
+    raw = decode(pairs, k_packed=48)  # Three groups, one high padding byte.
+    assert raw.is_contiguous() and raw.dtype == torch.uint8
+    assert raw.tolist() == [[1, 2, 3], [4, 5, 6]]
 
 
 @pytest.mark.parametrize("separated", [False, True])
