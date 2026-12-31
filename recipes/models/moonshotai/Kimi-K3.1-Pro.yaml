@@ -104,7 +104,8 @@ hardware_overrides:
       - '{"sparse_indexer_topk_backend":"deep_select"}'
       - --pipeline-parallel-size
       - "2"
-    extra_env: {}
+    extra_env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "5400"
 presets:
   # Same serving layout as the baseline (TP8-EP8-PP2 on M890, TP8-PP4 on 810E);
   # kept as an explicit name for prefill-only selection.
