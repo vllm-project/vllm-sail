@@ -17,9 +17,9 @@ def runtime():
     vllm_sail.register_out_of_tree()
     from vllm.platforms import current_platform
 
-    if not (
-        current_platform.is_ppu() and current_platform.is_device_capability((8, 0))
-    ):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not (is_ppu(current_platform) and current_platform.is_device_capability((8, 0))):
         pytest.skip("requires PPU 1.0 (810E)")
     return torch
 

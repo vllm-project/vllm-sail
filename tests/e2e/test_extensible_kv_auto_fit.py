@@ -22,7 +22,9 @@ def test_measured_cache_refits_only_automatic_context(auto):
     from vllm.v1.engine import core
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         pytest.skip("Requires the PPU planning adapter")
     config = VllmConfig()
     config.model_config = NS(

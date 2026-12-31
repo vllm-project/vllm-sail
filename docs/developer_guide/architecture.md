@@ -18,8 +18,9 @@ model adaptations that require device-specific behavior.
 The Python integration preserves the upstream interfaces required by SAIL
 PyTorch. Do not rename tensor device identifiers, dispatch keys or operation
 namespaces as part of a native-build change. For PPU-specific behavior use
-`is_ppu(current_platform)` from `vllm_sail.platform_utils`. This lightweight
-helper is also available as `vllm_sail.platform.is_ppu`. PPU inherits CUDA
+`is_ppu(current_platform)` from `vllm_sail.platform_utils` to avoid importing
+torch or vLLM at module load time. The runtime platform module re-exports the
+same helper as `vllm_sail.platform.is_ppu`. PPU inherits CUDA
 capabilities, so `is_cuda()` alone cannot distinguish it from other devices.
 
 ## Plugin lifecycle

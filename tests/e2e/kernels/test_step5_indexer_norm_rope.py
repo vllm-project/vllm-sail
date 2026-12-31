@@ -15,8 +15,9 @@ def test_slot_first_indexer_norm_rope(monkeypatch, tokens, heads, half, rotary):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("Requires PPU")
     # Exercise slot-first even above the per-token dispatch threshold.
     monkeypatch.setenv("VLLM_SAIL_STEP5_INDEXER_PER_TOKEN", "0")
@@ -57,8 +58,9 @@ def test_joint_indexer_csa_with_int64_slots(monkeypatch, half):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("Requires PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     vllm_sail.register_out_of_tree()
@@ -138,8 +140,9 @@ def test_v023_per_token_indexer(monkeypatch, half, tokens):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     vllm_sail.register_out_of_tree()
@@ -187,8 +190,9 @@ def test_sm80_per_token_preserves_bytes_through_public_entry(
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E SM80 PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     vllm_sail.register_out_of_tree()

@@ -42,8 +42,9 @@ from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.attention import pla_prefill as sail_cuda_pla_prefill
+from vllm_sail.platform_utils import is_ppu
 
-if not current_platform.is_ppu():
+if not is_ppu(current_platform):
     pytest.skip("requires the PPU platform", allow_module_level=True)
 
 DEVICE = torch.device("cuda")
@@ -211,7 +212,7 @@ def _requires_ppu_pla():
     """Skip unless PLA prefill is actually runnable; return the pla module."""
     if not envs.VLLM_PPU_USE_PLA:
         pytest.skip("VLLM_PPU_USE_PLA is disabled; the PLA prefill path is off")
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("PPU PLA prefill tests require the PPU platform")
     return pytest.importorskip(
         "pla.prefill.flashqla", reason="PPU SAIL `pla` prefill package not found"

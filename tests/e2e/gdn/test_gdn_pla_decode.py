@@ -47,10 +47,11 @@ from vllm.third_party.flash_linear_attention.ops import (
 )
 
 from vllm_sail.attention import pla_decode as sail_cuda_pla
+from vllm_sail.platform_utils import is_ppu
 
 from ._tolerances import get_default_atol, get_default_rtol
 
-if not current_platform.is_ppu():
+if not is_ppu(current_platform):
     pytest.skip("requires the PPU platform", allow_module_level=True)
 
 DEVICE = torch.device("cuda")
@@ -67,7 +68,7 @@ V = 128  # head_v_dim
 # ---------------------------------------------------------------------------
 def _requires_ppu_pla():
     """Skip unless on PPU with the SAIL ``pla`` package; return the package."""
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("PPU SAIL CUDA PLA tests require the PPU platform")
     return pytest.importorskip("pla.decode", reason="PPU SAIL `pla` package not found")
 

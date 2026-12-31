@@ -21,7 +21,9 @@ def _deepgemm_hw_default() -> bool:
     try:
         from vllm.platforms import current_platform
 
-        return current_platform.is_ppu() and current_platform.has_device_capability(
+        from vllm_sail.platform_utils import is_ppu
+
+        return is_ppu(current_platform) and current_platform.has_device_capability(
             (8, 9)
         )
     except Exception:

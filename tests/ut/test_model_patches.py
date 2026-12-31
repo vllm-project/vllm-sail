@@ -511,8 +511,9 @@ def test_qwen4_exp_mega_moe_block_installation(installed_model_patches) -> None:
     from vllm.platforms import current_platform
 
     from vllm_sail.patch.utils import PATCH_REGISTRY, original_of
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("requires the PPU platform")
     block = mega_moe.Qwen4ExpMegaMoeBlock
     assert block is model.Qwen4ExpMegaMoeBlock

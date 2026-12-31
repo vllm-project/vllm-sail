@@ -87,8 +87,9 @@ def test_split_matches_joint(monkeypatch, tokens, half, csa, weights_dtype):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.has_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     vllm_sail.register_out_of_tree()
@@ -171,8 +172,9 @@ def test_split_graph_replay_with_csa(monkeypatch, half, weights_dtype):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.has_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "1")
@@ -210,8 +212,9 @@ def test_large_shape_keeps_joint(monkeypatch):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.has_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.has_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV", "1")
     vllm_sail.register_out_of_tree()
@@ -238,8 +241,9 @@ def test_sm80_split_exact_outputs_cache_and_graph(
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires a Zhenwu 810E PPU")
     monkeypatch.setenv("VLLM_STEP5_INDEXER_FP8_AS_FP16", str(int(half)))
     vllm_sail.register_out_of_tree()

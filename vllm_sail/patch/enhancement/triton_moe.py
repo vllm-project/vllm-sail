@@ -54,9 +54,7 @@ def invoke_fused_moe_triton_kernel(
 ):
     # PPU MODIFICATION: begin
     # PPU uses the pointer kernel; sorted activation buffers require NVIDIA TMA.
-    # PPU MODIFICATION: begin
     from vllm_sail.platform_utils import is_ppu
-    # PPU MODIFICATION: end
 
     if A_is_sorted or C_is_sorted:
         raise ValueError("PPU Triton MoE requires unsorted activation buffers")

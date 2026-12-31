@@ -39,7 +39,9 @@ vllm_sail.register_out_of_tree()
 
 from vllm.platforms import current_platform  # noqa: E402
 
-if not current_platform.is_ppu():
+from vllm_sail.platform_utils import is_ppu  # noqa: E402
+
+if not is_ppu(current_platform):
     pytest.skip("requires a PPU platform (is_ppu() is False)", allow_module_level=True)
 
 from tests.e2e.kernels import _reference as ref  # noqa: E402
