@@ -109,6 +109,24 @@ def test_placeholder_skips_registration(worker, modules):
     platform.register_triton_kernel_overrides()
     platform.get_device_capability.assert_not_called()
     dispatcher.register_kernels.assert_not_called()
+    modules("vllm.triton_utils", HAS_TRITON=True)
+    platform.register_triton_kernel_overrides()
+    dispatcher.register_kernels.assert_called_once()
+
+
+def test_device_overrides_retry_without_reregistering_common_kernels(worker, modules):
+    platform, dispatcher, _ = worker
+    fla = Mock(return_value={})
+    modules("vllm_sail.triton_kernels.fla_autotune_cache", get_fla_overrides=fla)
+    platform.get_device_capability.side_effect = [None, (8, 9)]
+    platform.register_triton_kernel_overrides()
+    fla.assert_not_called()
+    platform.register_triton_kernel_overrides()
+    platform.register_triton_kernel_overrides()
+    fla.assert_called_once_with()
+    first, second = dispatcher.register_kernels.call_args_list
+    assert f"{ENGRAM}._engram_lookup_kernel" in first.args[0]
+    assert set(second.args[0]) == {f"{SAMPLER}._histogram"}
 
 
 def test_standalone_int8_rounding_before_worker_registration(worker, modules):

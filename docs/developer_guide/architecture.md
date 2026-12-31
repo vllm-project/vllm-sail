@@ -52,6 +52,7 @@ already-loaded aliases, including optional modules.
 | --- | --- |
 | [`vllm_sail/platform.py`](../../vllm_sail/platform.py) | PPU platform hooks and backend selection |
 | [`vllm_sail/registry`](../../vllm_sail/registry) | Kernel registration, quantization configs and MoE backend integration |
+| [`vllm_sail/triton_kernels`](../../vllm_sail/triton_kernels) | Triton replacements and autotuner configuration installed by the PPU worker hook |
 | [`vllm_sail/attention`](../../vllm_sail/attention) | Attention adapters, FlashAttention shims and SDK integration |
 | [`vllm_sail/model_executor`](../../vllm_sail/model_executor) | PPU layers, online quantization, kernels and tuning data |
 | [`vllm_sail/models`](../../vllm_sail/models) | PPU model implementations, model-specific ops and registrations |

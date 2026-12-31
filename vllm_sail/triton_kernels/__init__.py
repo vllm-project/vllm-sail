@@ -2,19 +2,29 @@
 """Triton implementations selected by the PPU worker hook."""
 
 
-def get_kernel_overrides(capability: tuple[int, int] | None) -> dict:
-    """Collect all replacements for a single pass over core's kernel aliases."""
+def _common_overrides() -> dict:
     from vllm_sail.triton_kernels.engram import _engram_lookup_kernel
-    from vllm_sail.triton_kernels.fla_autotune_cache import get_fla_overrides
     from vllm_sail.triton_kernels.int8_quant import _per_token_group_quant_int8
     from vllm_sail.triton_kernels.kimi_k3_attn_res import AttnResLaunch
 
-    overrides = {
+    return {
         "vllm.models.deepseek_v41.common.engram._engram_lookup_kernel": _engram_lookup_kernel,
         "vllm.models.kimi_k3.nvidia.ops.attn_res._attn_res_kernel": AttnResLaunch(),
         "vllm.model_executor.layers.quantization.utils.int8_utils._per_token_group_quant_int8": _per_token_group_quant_int8,
-        **get_fla_overrides(),
     }
+
+
+def get_kernel_overrides(
+    capability: tuple[int, int] | None, *, include_common: bool = True
+) -> dict:
+    """Collect replacements without probing FLA before a device is visible."""
+    overrides = _common_overrides() if include_common else {}
+    if capability is None:
+        return overrides
+
+    from vllm_sail.triton_kernels.fla_autotune_cache import get_fla_overrides
+
+    overrides.update(get_fla_overrides())
     if capability == (8, 9):
         from vllm.v1.worker.gpu.sample import topk_topp_triton as sampler
 

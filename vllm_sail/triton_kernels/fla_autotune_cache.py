@@ -8,9 +8,9 @@ its normal process-local cache.
 
 The plugin rebuilds each Autotuner through the live ``triton.autotune`` API
 with the same configuration plus ``cache_results=True`` and retains any
-surrounding Heuristics wrappers. Same-module launcher wrappers resolve the
-kernel name through module globals at call time, so the
-rebind takes effect everywhere.
+surrounding Heuristics wrappers. On builds with non-callable decorator
+chains the dispatcher would hide the inner tuner. Apply the accepted cache
+setting to the original tuner in that case to preserve every reference.
 
 NOTE: this rebuild preserves the autotuner attributes it can read off the
 object (``key``, ``prune_configs_by``, ``reset_to_zero``, ``restore_value``,
@@ -180,7 +180,7 @@ def _with_cache_results(tuner):
 
 
 def get_fla_overrides() -> dict:
-    """Build replacement autotuners without mutating the original kernels."""
+    """Enable disk caching while preserving Triton's decorator chains."""
     overrides = {}
     for module_path, kernel_names in _TARGETS.items():
         module = import_module(module_path)
@@ -211,6 +211,22 @@ def get_fla_overrides() -> dict:
                 )
                 continue
             if rebuilt is None:
+                continue
+            # Core wraps non-callable KernelInterface objects in KernelOverride,
+            # hiding .fn and .values from heuristic updates and JIT warmup.
+            # Keep these chains (and all aliases) intact. Only propagate a
+            # cache setting accepted by this build's own autotuner.
+            if not callable(kernel) or not hasattr(kernel, "arg_names"):
+                if hasattr(tuner, "cache_results") and getattr(
+                    rebuilt, "cache_results", False
+                ):
+                    tuner.cache_results = True
+                else:
+                    logger.warning(
+                        "Cannot enable disk cache for %s.%s without replacing its Triton wrappers",
+                        module_path,
+                        kernel_name,
+                    )
                 continue
             # Preserve the original decorator chain for upstream callers.
             for wrapper in reversed(wrappers):
