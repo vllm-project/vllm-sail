@@ -49,6 +49,7 @@ from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     compute_aligned_M,
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
+    is_deep_gemm_moe_supported_config,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     ScaleFormat,
@@ -286,6 +287,14 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_current_device() -> bool:
         return is_deep_gemm_supported()
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        return is_deep_gemm_moe_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

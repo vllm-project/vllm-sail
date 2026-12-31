@@ -33,6 +33,9 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import cdiv, round_up
 
+from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
+    is_deep_gemm_moe_supported_config,
+)
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     ScaleFormat,
     downcast_to_mxfp4,
@@ -220,7 +223,6 @@ def _silu_mul_quant_deep_gemm(
 ):
     # 3D grid: (G, token_parallel_blocks, E)
     # axis-0 = group index, axis-1 = token block index, axis-2 = expert
-    G = H // GROUP_SIZE
     SITU_INV_BETA: tl.constexpr = 1.0 / SITU_BETA
     SITU_LINEAR_INV_BETA: tl.constexpr = (
         1.0 / SITU_LINEAR_BETA if SITU_LINEAR_BETA > 0 else 0.0
@@ -1023,6 +1025,14 @@ class PPUBatchedDeepGemmExperts(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_current_device() -> bool:
         return is_deep_gemm_supported()
+
+    @staticmethod
+    def is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    ):
+        return is_deep_gemm_moe_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

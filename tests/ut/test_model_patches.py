@@ -62,6 +62,7 @@ EXPECTED_MODULES = {
     "qwen4_exp_mega_moe",
     "qwen4_exp_qsa",
     "qwen4_exp_qsa_fp4",
+    "qwen4_exp_v900",
     "step5_dsa_backend",
     "step5_indexer_fp16",
     "step5_mtp",
@@ -346,6 +347,10 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.qwen3_next.th_nvtx_range_pop",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.__init__",
     "vllm.models.qwen4_exp.nvidia.qsa.Qwen4ExpQSAImpl.forward",
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._topk",
+    "vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu.hc_down_silu",
+    "vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu.request_hc_down_silu_warmup",
+    "vllm.models.qwen4_exp.nvidia.low_latency_gemm.enable_qwen4_exp_low_latency_gemm",
     "vllm.models.qwen4_exp.common.qsa_indexer.QSACompressedKeyCache.__init__",
     (
         "vllm.models.qwen4_exp.common.qsa_indexer."
