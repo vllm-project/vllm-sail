@@ -92,6 +92,341 @@ def _config(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "same",
+        "repeated",
+        "skipped",
+        "new_graph",
+        "new_stream",
+        "new_pos",
+        "new_query",
+        "new_seq",
+        "new_table",
+        "new_topk",
+        "new_source",
+        "new_replay",
+        "producer",
+        "ratio",
+        "new_step",
+        "no_index",
+        "no_cast",
+    ],
+)
+@pytest.mark.parametrize("native_id", [False, True])
+def test_dsv41_verify_reuse_boundaries(gate, changed, native_id):
+    from tests.ut.test_fused_decode_metadata import Tensor
+
+    mod = gate.module
+    patch = gate.monkeypatch
+    patch.setattr(mod, "__package__", "vllm_sail.models.deepseek_v41")
+    patch.setattr(mod.torch, "int32", "int32", raising=False)
+    patch.setenv("VLLM_SAIL_DSV41_REUSE_POSITIONS", str(int(changed != "no_cast")))
+    patch.setenv("VLLM_SAIL_DSV41_REUSE_TOPK", str(int(changed != "no_index")))
+
+    def view(ptr):
+        t = Tensor((32,), ptr)
+        t.to = lambda dtype: object()
+        return t
+
+    layer = SimpleNamespace(
+        layer_id=2,
+        compress_ratio=2,
+        window_size=128,
+        index_source_layer_id=2,
+        kv_source_layer_id=2,
+        is_index_source=True,
+        is_kv_source=True,
+        topk_indices_buffer=view(1),
+        _compressed_kv_cache=lambda: SimpleNamespace(unsqueeze=lambda dim: "kv"),
+        _decode_compressed_kv_and_topk=lambda *args: ("kv", object(), object()),
+        _decode_metadata_source_key=lambda *args: object(),
+    )
+    step = SimpleNamespace(
+        seq_lens=view(2),
+        query_start_loc=view(3),
+        num_decodes=8,
+        num_decode_tokens=32,
+        decode_swa_lens=view(4),
+        decode_swa_width=128,
+        replay_start=view(5),
+    )
+    mla = SimpleNamespace(block_table=view(6), block_size=64)
+    state = {}
+
+    def capture(stream, uid):
+        return (0, stream, uid) if native_id else (0, stream, 1, uid)
+
+    graph = capture(23, 41)
+    pos = view(7)
+    fn = mod.PPUDeepseekV4MegaAttnAttention._verify_inputs
+    first = fn(layer, None, pos, mla, step, state, graph)
+    layer.is_index_source = changed == "producer"
+    layer.is_kv_source = False
+    layer.layer_id = {"skipped": 4, "repeated": 2}.get(changed, 3)
+    step.decode_swa_lens = view(10)
+    if changed == "new_step":
+        state = {}
+    if changed == "new_graph":
+        graph = capture(23, 42)
+    if changed == "new_stream":
+        graph = capture(24, 41)
+    if changed == "new_pos":
+        pos = view(11)
+    if changed == "new_query":
+        step.query_start_loc = view(12)
+    if changed == "new_seq":
+        step.seq_lens = view(13)
+    if changed == "new_table":
+        mla.block_table = view(14)
+    if changed == "new_topk":
+        layer.topk_indices_buffer = view(15)
+    if changed == "new_source":
+        layer.index_source_layer_id = 3
+    if changed == "new_replay":
+        step.replay_start = view(16)
+    if changed == "ratio":
+        layer.compress_ratio = 1
+    other = fn(layer, None, pos, mla, step, state, graph)
+    assert (first[0] is other[0]) == (
+        changed
+        in {
+            "same",
+            "new_table",
+            "new_topk",
+            "new_source",
+            "new_replay",
+            "producer",
+            "ratio",
+            "no_index",
+        }
+    )
+    for idx in (2, 3, 4, 5):
+        assert (first[idx] is other[idx]) == (changed in {"same", "no_cast"})
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "eager",
+        "no_capture_id",
+        "no_abi",
+        "prefill",
+        "draft",
+        "mixed",
+        "image",
+        "no_query",
+    ],
+)
+def test_dsv41_verify_full_graph_gate(gate, case):
+    from tests.ut.test_fused_decode_metadata import API, Tensor
+
+    api = API()
+    api.context = (0, 5, 1, 3)
+    if case == "no_abi":
+        api.DECODE_METADATA_ABI = 0
+    if case == "eager":
+        api.context = (0, 5, 0, 0)
+    if case == "no_capture_id":
+        api.context = (0, 5, 1, 0)
+    gate.monkeypatch.setattr(gate.module, "_API", api)
+    step = SimpleNamespace(
+        num_prefills=int(case in ("prefill", "mixed")),
+        num_decodes=8,
+        num_decode_tokens=8 if case == "draft" else 32,
+        seq_lens=object(),
+        query_start_loc=None if case == "no_query" else object(),
+        prefill_left_visible=object() if case == "image" else None,
+        prefill_right_visible=None,
+    )
+    fn = gate.module.PPUDeepseekV4MegaAttnAttention._verify_graph
+    assert fn(SimpleNamespace(_sail_decode_width=4), Tensor((32, 64, 512)), step) == (
+        api.context if case == "ok" else None
+    )
+
+
+def test_verify_capture_identity_without_schedule_abi(gate, monkeypatch):
+    from tests.ut.test_fused_decode_metadata import Tensor
+
+    mod = gate.module
+    q = Tensor((32, 64, 512))
+    stream = SimpleNamespace(cuda_stream=7)
+    monkeypatch.setattr(
+        mod.torch.cuda, "current_stream", lambda device: stream, raising=False
+    )
+    api = SimpleNamespace(native_fp8_capture_id=lambda tensor: uid)
+    monkeypatch.setattr(mod, "_API", api)
+    step = SimpleNamespace(
+        num_prefills=0,
+        num_decodes=8,
+        num_decode_tokens=32,
+        seq_lens=object(),
+        query_start_loc=object(),
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+    )
+    layer = SimpleNamespace(_sail_decode_width=4)
+
+    def graph():
+        return mod.PPUDeepseekV4MegaAttnAttention._verify_graph(layer, q, step)
+
+    uid = 0
+    assert graph() is None
+    uid = 41
+    first = graph()
+    assert first == (q.device, 7, 41) and graph() == first
+    q.device = "cuda:1"
+    assert graph() != first
+    q.device = first[0]
+    stream.cuda_stream += 1
+    assert graph() != first
+    stream.cuda_stream -= 1
+    uid += 1
+    assert graph() != first
+
+    api.DECODE_METADATA_ABI = 1
+    api.metadata_context = lambda _: (0, 7, 1, 53)
+    assert graph() == (0, 7, 1, 53)
+    api.metadata_context = lambda _: (0, 7, 0, 0)
+    assert graph() is None
+    del api.DECODE_METADATA_ABI
+    del api.metadata_context
+
+    # A wrapper can be newer than its native extension.
+    api.native_fp8_capture_id = lambda tensor: api.backend.native_fp8_capture_id(tensor)
+    assert graph() is None
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_verify_qnorm_without_schedule_abi(gate, modules, monkeypatch, supported):
+    """QNorm must accept a native capture and retain its own layout fallback."""
+    mod = gate.module
+    cls = mod.PPUDeepseekV4MegaAttnAttention
+    monkeypatch.setattr(mod, "__package__", "vllm_sail.models.deepseek_v41")
+    monkeypatch.setattr(
+        mod, "_API", SimpleNamespace(native_fp8_capture_id=lambda _: 42)
+    )
+    monkeypatch.setattr(
+        mod.torch.cuda,
+        "current_stream",
+        lambda _: SimpleNamespace(cuda_stream=7),
+        raising=False,
+    )
+    monkeypatch.setattr(mod.torch, "Tensor", SimpleNamespace, raising=False)
+    monkeypatch.setattr(mod.torch, "is_grad_enabled", lambda: False, raising=False)
+    monkeypatch.setattr(
+        mod.torch,
+        "compiler",
+        SimpleNamespace(is_compiling=lambda: False),
+        raising=False,
+    )
+    monkeypatch.setenv("VLLM_SAIL_DSV41_Q_NORM_FP8", "1")
+    layer = object.__new__(cls)
+    layer._sail_flash_target = True
+    layer.q_lora_rank, layer.head_dim = 1280, 512
+    layer._can_fuse_query_quant = layer.use_pcp = False
+    raw = SimpleNamespace(
+        shape=(32, 1792),
+        ndim=2,
+        dtype=mod.torch.bfloat16,
+        device="cuda:0",
+        stride=lambda i: (1808, 1)[i],
+        is_cuda=True,
+    )
+    candidate, fallback = object(), object()
+    monkeypatch.setattr(
+        cls.__bases__[0], "_split_qkv_and_norm", lambda *_: fallback, raising=False
+    )
+    modules(
+        "vllm_sail.models.deepseek_v41.verify_inputs",
+        quantized_queries=lambda *_: candidate,
+    )
+    assert mod._verification_capture(raw) == ("cuda:0", 7, 42)
+    layer.use_pcp = not supported
+    assert layer._split_qkv_and_norm(raw) is (candidate if supported else fallback)
+
+
+@pytest.mark.parametrize("change", ["same", "eager", "table", "index", "graph", "off"])
+def test_verify_schedule_uses_the_length_producer(
+    packed_case, modules, monkeypatch, change
+):
+    from copy import copy
+
+    from tests.ut.test_fused_decode_metadata import API, context
+
+    case = packed_case
+    api, ctx = API(), context()
+    api.context = (0, 7, 1, 17)
+    monkeypatch.setattr(case.module, "_API", api)
+    monkeypatch.setattr(case.module, "__package__", "vllm_sail.models.deepseek_v41")
+    modules("vllm.forward_context", get_forward_context=lambda: ctx)
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_METADATA_CACHE", "1")
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_FP4_DIRECT", "1")
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "1")
+    monkeypatch.setenv("VLLM_SAIL_DSV41_REUSE_POSITIONS", "1")
+    monkeypatch.setenv("VLLM_SAIL_DSV41_REUSE_TOPK", str(int(change != "off")))
+
+    def view(ptr):
+        return _PackedTensor((32,), "int32", ptr=ptr)
+
+    q = _PackedTensor((32, 64, 512), "bfloat16")
+    pos = view(21)
+    ids = _PackedTensor((32, 512), "int32")
+    layer = case.layer
+    layer.swa_cache_layer = SimpleNamespace(kv_cache=case.inputs[1])
+    layer._nvfp4_kv = layer._sail_static_verify = True
+    layer._sail_decode_width = 4
+    layer._use_int8_wo_a = lambda: False
+    layer.compressed_bytes_per_token = 288
+    layer.compress_ratio = 2
+    layer.window_size = 128
+    layer.layer_id = layer.index_source_layer_id = layer.kv_source_layer_id = 2
+    layer.is_index_source = layer.is_kv_source = True
+    layer.topk_indices_buffer = ids
+    layer._store_attn_output = lambda *a: None
+    layer._compressed_kv_cache = lambda: _PackedTensor((8, 64, 288))
+    layer._decode_compressed_kv_and_topk = lambda *a: (
+        _PackedTensor((8, 64, 1, 288)),
+        ids,
+        view(22),
+    )
+    layer._verify_graph = lambda *a: None if change == "eager" else api.context
+    swa = SimpleNamespace(
+        decode_swa_indices=_PackedTensor((32, 128), "int32"),
+        decode_swa_lens=view(23),
+        token_to_req_indices=view(24),
+        is_valid_token=_PackedTensor((32,), "bool", ptr=25),
+        num_decodes=8,
+        num_decode_tokens=32,
+        seq_lens=view(26),
+        query_start_loc=view(27),
+        replay_start=view(28),
+        decode_swa_width=128,
+    )
+    flash = SimpleNamespace(block_table=view(29), block_size=64)
+    layer._forward_decode_mega(q, pos, flash, swa, object())
+    other = copy(layer)
+    other.layer_id = 3
+    other.is_index_source = other.is_kv_source = False
+    swa.is_valid_token = _PackedTensor((32,), "bool", ptr=30)
+    swa.decode_swa_lens = view(31)
+    if change == "table":
+        flash.block_table = view(32)
+    if change == "index":
+        other.index_source_layer_id = 3
+    if change == "graph":
+        api.context = (0, 7, 1, 18)
+    other._forward_decode_mega(q, pos, flash, swa, object())
+    first, second = api.seen
+    assert first["metadata"] is None
+    for key in ("topk_length", "extra_topk_length"):
+        assert (first[key] is second[key]) == (change == "same")
+    assert (second["metadata"] is not None) == (change == "same")
+    assert api.generated == (1 if change == "same" else 2)
+
+
 def test_new_switches_default_off() -> None:
     """Opt-in contract: unconfigured processes keep the baseline path."""
     assert envs.VLLM_SAIL_FUSED_NORM_ROPE_ATTN is False
@@ -211,6 +546,7 @@ def gate(modules, monkeypatch):
     modules(
         "vllm.models.deepseek_v41.common.ops",
         combine_topk_swa_indices=lambda *a, **k: None,
+        compute_global_topk_indices_and_lens=lambda *a, **k: None,
         dequantize_and_gather_k_cache=lambda *a, **k: None,
     )
     modules("vllm.models.deepseek_v41.common.ops.fused_layout", WV_GROUP_SIZE=8)
@@ -492,7 +828,9 @@ def test_direct_integer_decode_never_uses_staging_or_fp_view():
     assert "int_kv_packed=packed_output" in body
     decode = _method_source("_forward_decode_mega")
     assert "_try_forward_decode_int_packed" not in decode
-    assert decode.index("_forward_decode_direct_int(") < decode.index("_mxfp8_kv_view(")
+    assert decode.index("_forward_decode_direct_int(") < decode.index(
+        "_forward_paged_float("
+    )
 
 
 def test_direct_integer_gate_open(gate):
@@ -928,7 +1266,7 @@ def test_decode_forensics_and_record_guard_are_wired() -> None:
     decode = next(
         node
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_forward_decode_mega"
+        if isinstance(node, ast.FunctionDef) and node.name == "_forward_paged_float"
     )
     body = ast.get_source_segment(source, decode) or ""
     assert "extra_kv_bytes=%d" in body, (
@@ -1639,9 +1977,9 @@ def test_o_proj_asserts_the_selected_scale_format() -> None:
 
 def test_both_call_sites_share_the_output_scale_args() -> None:
     """No call site may hardcode one arm's flags independently."""
-    for name in ("_forward_decode_mega", "_forward_prefill_mega"):
+    for name in ("_forward_paged_float", "_forward_prefill_mega"):
         body = _method_source(name)
-        entry = "decode" if name == "_forward_decode_mega" else "prefill"
+        entry = "decode" if name == "_forward_paged_float" else "prefill"
         assert f'**self._fused_output_args("{entry}")' in body, (
             f"{name} no longer takes the dtype-aware output-format arguments"
         )
@@ -1916,6 +2254,7 @@ def numerics(modules, monkeypatch):
     modules(
         "vllm.models.deepseek_v41.common.ops",
         combine_topk_swa_indices=lambda *a, **k: None,
+        compute_global_topk_indices_and_lens=lambda *a, **k: None,
         dequantize_and_gather_k_cache=lambda *a, **k: None,
     )
     modules("vllm.models.deepseek_v41.common.ops.fused_layout", WV_GROUP_SIZE=8)
@@ -2057,11 +2396,11 @@ def test_mxfp8_main_view_rejects_other_encodings(numerics, width, dtype):
 
 
 def test_fused_decode_declares_main_encoding_and_retains_lengths():
-    body = _method_source("_forward_decode_mega")
+    body = _method_source("_forward_paged_float")
     assert "_mxfp8_kv_view(swa_kv_cache)" in body
     assert "k_cache=float_kv_cache.unsqueeze(-2)" in body
     assert "extra_k_cache=extra_cache" in body
-    assert "topk_length=swa_metadata.decode_swa_lens" in body
+    assert "topk_length=lengths" in body
     assert "extra_topk_length=extra_len" in body
 
 
@@ -2618,6 +2957,144 @@ def test_float_decode_uses_fixed_record_width_not_env(packed_case, expected, act
         assert len(calls) == 1
         assert calls[0][1]["extra_k_cache"] is extra
         assert calls[0][1]["k_cache"].dtype == "float8_e4m3fn"
+        assert calls[0][1]["topk_length"] is lens
+
+
+@pytest.mark.parametrize(
+    "depth,sources,enabled,int8,expected",
+    [
+        (40, [2, 8, 14, 20], True, False, range(20, 40)),
+        (48, [2, 31, 14], True, False, range(31, 48)),
+        (40, [2, 8, 14, 20], False, False, ()),
+        (40, [2, 8, 14, 20], True, True, ()),
+    ],
+)
+def test_replay_prefill_follows_model_and_current_batch(
+    modules, gate, depth, sources, enabled, int8, expected
+):
+    cls = gate.module.PPUDeepseekV4MegaAttnAttention
+    layers = [cls.__new__(cls) for _ in range(depth + 2)]  # include draft layers
+    for i, layer in enumerate(layers):
+        layer.swa_cache_layer = SimpleNamespace(prefix=f"swa.{i}")
+    replay = SimpleNamespace(replay_batch=None)
+
+    class Base:
+        def __init__(self, *, vllm_config, prefix):
+            # The upstream model already resolved the source and rank support.
+            self.hf_to_vllm_mapper = SimpleNamespace(orig_to_new_regex={})
+            self.decoder_replay_layers = replay if enabled else None
+            model = SimpleNamespace(
+                decoder_replay_start=max(vllm_config.kv_source_layer_ids),
+                end_layer=depth,
+                layers=[SimpleNamespace(attn=layer) for layer in layers],
+            )
+            self.language_model = SimpleNamespace(model=model)
+
+    modules("vllm.model_executor.models.utils", WeightsMapper=SimpleNamespace)
+    modules("vllm.models.deepseek_v41.nvidia.vl_model", DeepseekV41ForCausalLM=Base)
+    modules(
+        "vllm_sail.models.deepseek_v41.config",
+        set_int8_w8a8=lambda value: None,
+        uses_int8_w8a8=lambda config: int8,
+    )
+    modules(
+        "vllm_sail.models.deepseek_v41.flash_mla_mega_attn",
+        PPUDeepseekV4MegaAttnAttention=cls,
+    )
+    wrapper = load_patch("vllm_sail/models/deepseek_v41/model.py")
+    wrapper.DeepseekV41ForCausalLM(
+        vllm_config=SimpleNamespace(kv_source_layer_ids=sources)
+    )
+    metadata = {layer.swa_cache_layer.prefix: object() for layer in layers}
+
+    def selected():
+        return [
+            i
+            for i, layer in enumerate(layers)
+            if layer._is_replay_prefill(metadata[layer.swa_cache_layer.prefix])
+        ]
+
+    assert selected() == []  # whole batch even with bounded replay configured
+    context = SimpleNamespace(attn_metadata=metadata)
+    replay.replay_batch = SimpleNamespace(forward_context=context)
+    assert selected() == list(expected)
+    # Outer-batch metadata must never be treated as the replay sub-batch.
+    assert not any(layer._is_replay_prefill(object()) for layer in layers)
+    context.attn_metadata = None  # warmup
+    assert selected() == []
+    replay.replay_batch = None
+    assert selected() == []
+
+
+@pytest.mark.parametrize(
+    "ratio,heads,record_bytes", [(1, 64, 288), (1, 128, 528), (0, 64, None)]
+)
+def test_replay_prefill_mixed_batch(
+    packed_case, monkeypatch, ratio, heads, record_bytes
+):
+    case = packed_case
+    layer = case.layer
+    layer._nvfp4_kv = record_bytes == 288
+    layer.n_wv_group = heads // 8
+    layer.compress_ratio = ratio
+    layer.compressed_bytes_per_token = record_bytes
+    layer._use_int8_wo_a = lambda: False
+    layer.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=case.inputs[1])
+    if ratio:
+        layer._compressed_kv_cache = lambda: _PackedTensor((9, 64, record_bytes))
+        layer.topk_indices_buffer = list(range(7))
+    # Two decode rows, three prefill rows across two requests, two DP pads.
+    swa = SimpleNamespace(
+        num_prefill_tokens=3,
+        prefill_swa_indices=_PackedTensor((3, 1, 128), "int32"),
+        prefill_swa_lens=[4, 5, 1],
+        token_to_req_indices=[0, 1, 2, 2, 3, -1, -1],
+        is_valid_token=[True] * 5 + [False] * 2,
+    )
+    context = SimpleNamespace(attn_metadata={"swa": swa})
+    layer._decoder_replay = SimpleNamespace(
+        replay_batch=SimpleNamespace(forward_context=context)
+    )
+    flash = SimpleNamespace(block_table=object(), block_size=64) if ratio else None
+    extra_idx = _PackedTensor((3, 512), "int32")
+    extra_len = [512, 512, 1]
+
+    def map_slots(topk, req_ids, table, block_size, valid):
+        assert topk == [2, 3, 4] and req_ids == [2, 2, 3]
+        assert table is flash.block_table and block_size == 64
+        assert valid == [True] * 3
+        return extra_idx, extra_len
+
+    def fused(entry, **kw):
+        assert entry == "decode"
+        assert kw["q"].shape == (3, heads, 512)
+        assert kw["token_positions"].dtype == "int32"
+        assert kw["indices_in_kvcache"].shape == (3, 128)
+        assert kw["topk_length"] is swa.prefill_swa_lens
+        if ratio:
+            assert kw["extra_k_cache"].shape == (9, 64, 1, record_bytes)
+            assert kw["extra_indices_in_kvcache"] is extra_idx
+            assert kw["extra_topk_length"] is extra_len
+        else:
+            assert kw["extra_k_cache"] is None
+            assert kw["extra_indices_in_kvcache"] is None
+            assert kw["extra_topk_length"] is None
+        return "data", "scale", None
+
+    class PaddedRows(_PackedTensor):
+        def __getitem__(self, rows):
+            assert rows == slice(None, 3)
+            return _PackedTensor((3, *self.shape[1:]), self.dtype)
+
+    stored = []
+    monkeypatch.setattr(case.module, "compute_global_topk_indices_and_lens", map_slots)
+    monkeypatch.setattr(case.module, "_call_fused", fused)
+    monkeypatch.setattr(case.module, "_token_slice", lambda *args: args)
+    layer._store_attn_output = lambda *args: stored.append(args)
+    q = PaddedRows((5, heads, 512), "bfloat16")
+    positions = PaddedRows((5,), "int64")
+    layer._forward_prefill_mega(q, positions, flash, swa, "out", 2)
+    assert stored == [(("out", 2, 5), "data", "scale")]
 
 
 @pytest.mark.parametrize("path", ["disabled", "legacy", "direct", "cached", "swa"])
