@@ -33,6 +33,7 @@ CI_REUSE_FILES = set(
     {
         "scripts/ci/build_ppu_wheels.sh",
         "scripts/ci/ppu_k8s_dgcache.py",
+        "scripts/ci/ppu_k8s_dgcache_path.py",
         "scripts/ci/ppu_fast_sanity_cluster.py",
     },
 )
