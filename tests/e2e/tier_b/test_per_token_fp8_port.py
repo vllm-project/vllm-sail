@@ -155,6 +155,48 @@ def test_fused_sglang_scale_floor():
     assert torch.all(q[1].float() == 448)
 
 
+@pytest.mark.parametrize("extra_rows", [0, 1, 4096])
+def test_shared_expert_reg_quant_replay(extra_rows):
+    """Compare each replay to a one-wave launch of the generic kernel."""
+    import torch
+    from vllm.platforms import current_platform
+
+    from vllm_sail._custom_ops import row_quant_fp8
+
+    current_platform.import_kernels()
+    # Mirror the 256-thread fallback's one-wave cutoff on the current device.
+    wave = (
+        torch.cuda.get_device_properties(
+            torch.cuda.current_device()
+        ).multi_processor_count
+        * 8
+    )
+    rows = wave + extra_rows
+    x = torch.empty((rows, 4608), device="cuda", dtype=torch.bfloat16)
+    rng = torch.Generator(device="cuda").manual_seed(971)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        x.zero_()
+        row_quant_fp8(x, swiglu_limit=10.0)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q, scales = row_quant_fp8(x, swiglu_limit=10.0)
+    for factor in (1.0, 24.0):
+        x.normal_(generator=rng).mul_(factor)
+        x[0].zero_()
+        x[1].fill_(1e-7)
+        x[2, ::2] = -100.0
+        x[3, 2303] = 10.0
+        x[3, -1] = -10.0
+        graph.replay()
+        parts = [row_quant_fp8(v, swiglu_limit=10.0) for v in x.split(wave)]
+        ref, ref_scales = (torch.cat(v) for v in zip(*parts, strict=True))
+        assert torch.equal(q.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(scales.view(torch.int32), ref_scales.view(torch.int32))
+
+
 def test_fp8_and_punica_registered_together():
     import torch
     from vllm.platforms import current_platform
