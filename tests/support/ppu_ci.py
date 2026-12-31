@@ -18,6 +18,7 @@ RUNTIME_MODULES = {
     "vllm",
     "vllm_sail",
     "vllm_sail.envs",
+    "vllm_sail.platform_utils",
     "vllm.platforms",
     "vllm_sail.native.extensions",
 } | {"vllm_sail." + name for name in EXTENSIONS}
@@ -66,9 +67,12 @@ def inspect_runtime(isolated, checkout, requires):
         "effective PLA startup flag is not True",
     )
     torch = modules["torch"]
-    from vllm_sail.platform_utils import is_ppu
-
-    require(is_ppu(modules["vllm.platforms"].current_platform), "not on PPU platform")
+    require(
+        modules["vllm_sail.platform_utils"].is_ppu(
+            modules["vllm.platforms"].current_platform
+        ),
+        "not on PPU platform",
+    )
     require(
         torch.cuda.is_available() and torch.cuda.device_count() == 1,
         "requires one available PPU device",
