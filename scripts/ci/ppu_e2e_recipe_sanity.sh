@@ -28,6 +28,12 @@ MODEL_ID="${MODEL_ID:?MODEL_ID is required}"
 RECIPE_PATH="${RECIPE_PATH:?RECIPE_PATH is required}"
 POLICY_PATH="${POLICY_PATH:?POLICY_PATH is required}"
 TIER="${TIER:-fast_sanity}"
+if [[ "$TIER" == fast_sanity && "${REQUIRE_PR_ARTIFACT:-}" == true ]]; then
+    # The cache wrapper signals the entire recipe process group. Defer shell
+    # exit until the foreground runner has stopped its separate server group.
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+fi
 VARIANT="${VARIANT:-}"
 PRESET="${PRESET:-}"
 LAYER_MODE="${LAYER_MODE:-auto}"
