@@ -1,5 +1,5 @@
 name: PPU recipe fast sanity dispatch
-run-name: "PPU recipe fast_sanity: ${{ inputs.models || 'all' }}"
+run-name: "M890 DeepSeek-V4.1-Flash · #842 + #877 write, reuse, switch and return"
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
       models:
         description: Comma-separated recipe policy slugs (blank = all)
         required: false
-        default: glm-5.3,deepseek-v4-flash
+        default: deepseek-v4.1-flash
         type: string
       hardware:
         description: Hardware target
@@ -25,25 +25,52 @@ cache-mode: none
 jobs:
   build:
     name: Build PPU wheels
-    if: vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'
+    if: >-
+      vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' && github.actor == 'alicesuki' &&
+      inputs.models == 'deepseek-v4.1-flash' && inputs.hardware == 'zhenwu_m890'
     uses: ./.github/workflows/_ppu-build.yaml
     with:
-      pr_head_sha: ${{ github.sha }}
+      pr_head_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      resolve_native_donors: true
 
-  recipe-fast-sanity:
-    name: Recipe fast sanity
+  write:
+    name: Warm an empty cache
     needs: build
-    if: >-
-      ${{ !cancelled() && vars.PPU_RECIPE_PUBLIC_ENABLED == 'true' &&
-      needs.build.result == 'success' }}
-    permissions:
-      contents: read
-      actions: read
     uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
     with:
+      cache_stage: write
       pr_mode: false
-      pr_head_sha: ${{ github.sha }}
-      wheel_source_sha: ${{ github.sha }}
+      image_digest: sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
+      pr_head_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      wheel_source_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      build_run_id: ${{ github.run_id }}
+      models: ${{ inputs.models }}
+      hardware: ${{ inputs.hardware }}
+
+  read:
+    name: Reuse on a new PR worker
+    needs: write
+    uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
+    with:
+      cache_stage: read
+      pr_mode: true
+      image_digest: sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
+      pr_head_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      wheel_source_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      build_run_id: ${{ github.run_id }}
+      models: ${{ inputs.models }}
+      hardware: ${{ inputs.hardware }}
+
+  rollback:
+    name: Switch image and return to the first version
+    needs: read
+    uses: ./.github/workflows/_ppu-recipe-fast-sanity.yaml
+    with:
+      cache_stage: rollback
+      pr_mode: true
+      image_digest: sha256:be07b419b5efc0a1d6aed130b4bc9b108f90db5bff9e6aa3ea42843069beff6d
+      pr_head_sha: a609002676b268421a6643e820b99ea6e74a1ada
+      wheel_source_sha: a609002676b268421a6643e820b99ea6e74a1ada
       build_run_id: ${{ github.run_id }}
       models: ${{ inputs.models }}
       hardware: ${{ inputs.hardware }}

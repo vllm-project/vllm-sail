@@ -154,7 +154,13 @@ PY
         printf '%s' "$snapshot"
     }
 
-    volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
+    dg_fixture="$dg_cache_root"
+    if [[ "$mode" == recipe-fast-mounts ]]; then
+        [[ "${GITHUB_RUN_ID:?}" =~ ^[0-9]+$ ]] || exit 2
+        dg_fixture="${dg_cache_root}/.validation-842-877-${GITHUB_RUN_ID}"
+        printf 'test_ro=%s\n' "${dg_fixture}:${dg_cache_root}:ro" >> "${GITHUB_OUTPUT:?}"
+    fi
+    volumes="${dataset_root}:${dataset_root}:ro,${dg_fixture}:${dg_cache_root}:rw"
     [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
     if [[ "$PR_CANDIDATE" == true ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
@@ -162,7 +168,7 @@ PY
         log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
         snapshot=$(read_mount PPU_RECIPE_MOUNT)
         if [[ "$mode" == recipe-fast-mounts ]]; then
-            volumes="${dg_cache_root}:${dg_cache_root}:ro"
+            volumes="${dg_fixture}:${dg_cache_root}:ro"
             if [[ "$snapshot" == catalog:* ]]; then
                 snapshot="${snapshot#catalog:}"
             else
@@ -193,7 +199,7 @@ PY
         done
         printf 'm890_multinode=true\n' >> "${GITHUB_OUTPUT:?}"
     fi
-    for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
+    for value in "$dataset_root" "$dg_cache_root" "$dg_fixture" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
     done
     printf 'volumes=%s\n' "$volumes" >> "${GITHUB_OUTPUT:?}"
@@ -699,14 +705,23 @@ PY
     fi
     # Inspect the image's installed package metadata from the trusted entrypoint.
     dg_selector="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache_path.py"
+    case "${DG_STAGE:?}:$dg_access" in
+        write:writable|read:read-only|rollback:read-only) ;;
+        *) exit 2 ;;
+    esac
+    export DG_STAGE DG_MEASURE_DIR DG_SELECTED DG_ROOT="$dg_cache_root"
+    DG_MEASURE_DIR="$(mktemp -d)"
+    dg_cache_helper="${dg_selector%/*}/ppu_k8s_dgcache.py"
+    python3 -IS "${dg_selector%/*}/dgcache_measure_877.py" mount "$dg_cache_root"
     dg_cache_root="$(python -I -B "$dg_selector" "$dg_access" "$dg_cache_root")"
+    DG_SELECTED="$dg_cache_root"
+    [[ "$DG_SELECTED" == "$DG_ROOT"/sdk-*/dg-* ]] || exit 2
     if [[ "$dg_access" == read-only ]]; then
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
         # Stage the entire cache folder before publishing it in the pod.
         local cache seed_rc=0 seed_timeout_s=180
-        dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
         timeout -k 2s "${seed_timeout_s}s" python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
@@ -722,6 +737,8 @@ PY
     [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
     export DG_JIT_CACHE_DIR="${dg_cache_root}" DG_CACHE_DIR="${dg_cache_root}"
+    export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1 PYTHONUNBUFFERED=1
+    python3 -IS "${dg_selector%/*}/dgcache_measure_877.py" seed "$DG_JIT_CACHE_DIR" "$DG_SELECTED"
 }
 
 case "${mode}" in
@@ -786,7 +803,10 @@ case "${mode}" in
         if [[ -n "$dg_cache_helper" ]]; then
             recipe_command=(python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
         fi
-        "${recipe_command[@]}"
+        recipe_rc=0
+        python3 -IS "${dg_cache_helper%/*}/dgcache_measure_877.py" watch "$DG_JIT_CACHE_DIR" "${recipe_command[@]}" || recipe_rc=$?
+        python3 -IS "${dg_cache_helper%/*}/dgcache_measure_877.py" report "$DG_JIT_CACHE_DIR" "$RESULTS_DIR/results"
+        exit "$recipe_rc"
         ;;
     ppu-probe-bisect)
         [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {

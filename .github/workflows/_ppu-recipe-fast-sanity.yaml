@@ -3,6 +3,9 @@ name: PPU recipe fast sanity
 on:
   workflow_call:
     inputs:
+      cache_stage:
+        type: string
+        required: true
       image_digest:
         description: Validated PR runtime digest in the trusted repository
         type: string
@@ -48,7 +51,7 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: recipe-fast-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id }}-${{ inputs.models }}-${{ inputs.hardware }}
+  group: recipe-fast-sanity-${{ github.ref }}-${{ inputs.pr_mode && github.run_id || inputs.build_run_id }}-${{ inputs.models }}-${{ inputs.hardware }}-${{ inputs.cache_stage }}
   cancel-in-progress: false
 
 jobs:
@@ -128,7 +131,7 @@ jobs:
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
   sanity:
-    name: Fast sanity ${{ matrix.model.key }}
+    name: Fast sanity ${{ matrix.model.key }}-${{ inputs.cache_stage }}
     needs: prepare
     if: >-
       ${{ !cancelled() &&
@@ -270,7 +273,7 @@ jobs:
           execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && '15' || '' }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.mount_log_dir }}
-          job_suffix: recipe-mount-probe
+          job_suffix: recipe-mount-probe-${{ inputs.cache_stage }}
           host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mount-probe
@@ -288,6 +291,46 @@ jobs:
           MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
           MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
         run: bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-fast-mounts
+
+      - name: Select the previous locked runtime
+        id: previous
+        if: inputs.cache_stage == 'rollback'
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted_host }}
+          PR_IMAGE_DIGEST: sha256:ebd197dd7c4138a8c8ba5bc22bd3ab65046dca4af157a1c5d39e983cdbb6fae8
+        run: |
+          python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --k8s-image --github-output "$GITHUB_OUTPUT" --github-env /dev/null
+
+      - name: Check the cold path with the previous SDK and DeepGEMM on one M890
+        id: switch
+        if: inputs.cache_stage == 'rollback'
+        continue-on-error: true
+        uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
+        env:
+          SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_host_rel }}
+        with:
+          namespace: ppu-sched
+          nnodes: 0
+          nproc_per_node: 1
+          node_selector: board-type=ZW-M890P
+          image: ${{ steps.previous.outputs.image }}
+          timeout_minutes: 20
+          source_dir: /workspace/staged
+          log_dir: ${{ steps.runtime.outputs.log_dir }}
+          job_suffix: dg-switch
+          host_volumes: ${{ steps.mounts.outputs.test_ro }}
+          command: |
+            python -I -B "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/dgcache_switch_877.py"
+
+      - name: Report only version and kernel counts
+        if: inputs.cache_stage == 'rollback'
+        env:
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.switch.outputs.job_name }}
+        run: |
+          if [[ "$JOB_NAME" =~ ^[a-z0-9-]+$ && -f "$LOG_DIR/$JOB_NAME/monitor.log" ]]; then
+            grep -E '^\[dg-switch\] [a-zA-Z0-9_ .+=!-]+$' "$LOG_DIR/$JOB_NAME/monitor.log" || true
+          fi
 
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
@@ -362,12 +405,13 @@ jobs:
           execution_timeout_minutes: 45
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
+          job_suffix: dgcache-${{ inputs.cache_stage }}
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
             privileged: ${{ steps.mounts.outputs.m890_multinode == 'true' }}
           command: |
-            bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
+            DG_STAGE='${{ inputs.cache_stage }}' bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
       - name: Collect and validate K8s pod artifacts
         id: collect
@@ -395,7 +439,7 @@ jobs:
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
           PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           TIER: fast_sanity
-          MODEL_KEY: ${{ matrix.model.key }}
+          MODEL_KEY: ${{ matrix.model.key }}-${{ inputs.cache_stage }}
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
           JOB_NAME: ${{ steps.recipe.outputs.job_name }}
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
@@ -542,7 +586,7 @@ jobs:
         if: always() && steps.publish.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ppu-recipe-fast_sanity-${{ matrix.model.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ppu-recipe-fast_sanity-${{ matrix.model.key }}-${{ inputs.cache_stage }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.runtime.outputs.public }}/summary.json
           if-no-files-found: error
           retention-days: 14
@@ -571,3 +615,7 @@ jobs:
               rm -rf -- "$target"
             fi
           done
+
+      - name: Require a successful intermediate image switch
+        if: always() && inputs.cache_stage == 'rollback'
+        run: test '${{ steps.switch.outcome }}' = success
