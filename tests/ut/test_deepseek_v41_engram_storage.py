@@ -112,7 +112,9 @@ def test_real_constructor_attributes_and_tp_ownership(
     common, upstream, plugin = modules
     # This CPU-only storage test must not query device capabilities.
     monkeypatch.setattr(
-        plugin.current_platform, "register_triton_kernel_overrides", lambda: None
+        type(plugin.current_platform),
+        "register_triton_kernel_overrides",
+        classmethod(lambda cls: None),
     )
     monkeypatch.setattr(common, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(common, "get_tensor_model_parallel_rank", lambda: 1)
