@@ -343,7 +343,9 @@ def test_unmasked_hgml_count_is_not_cached_across_initialization(
 
 
 @pytest.mark.parametrize("has_hook", [False, True], ids=["legacy", "platform"])
-def test_cumem_dispatch_and_partial_sleep_failure(platform_classes, modules, has_hook):
+def test_cumem_dispatch_and_partial_sleep_failure(
+    platform_classes, modules, has_hook, patch_utils_module
+):
     ppu, base = platform_classes
     if has_hook:
         base.get_mem_allocator_instance = classmethod(lambda cls: None)
@@ -367,7 +369,18 @@ def test_cumem_dispatch_and_partial_sleep_failure(platform_classes, modules, has
     modules("vllm.device_allocator.cumem", CuMemAllocator=CuMemAllocator)
     modules("vllm.v1.executor.abstract", Executor=Executor, SLEEP_TAGS=tags)
     original = CuMemAllocator.get_instance
-    load_patch("vllm_sail/patch/enhancement/cumem.py").install()
+    original_descriptor = vars(CuMemAllocator)["get_instance"]
+    original_sleep = Executor.sleep
+    patch = load_patch("vllm_sail/patch/enhancement/cumem.py")
+    patch.install()
+
+    cu_target = "vllm.device_allocator.cumem.CuMemAllocator.get_instance"
+    sleep_target = "vllm.v1.executor.abstract.Executor.sleep"
+    targets = {record.target for record in patch_utils_module.PATCH_REGISTRY}
+    assert targets == ({sleep_target} if has_hook else {cu_target, sleep_target})
+    assert (
+        patch_utils_module.original_of(Executor.sleep, sleep_target) is original_sleep
+    )
 
     assert isinstance(vars(ppu)["get_mem_allocator_instance"], classmethod)
     assert not inspect.signature(ppu.get_mem_allocator_instance).parameters
@@ -376,6 +389,10 @@ def test_cumem_dispatch_and_partial_sleep_failure(platform_classes, modules, has
         assert CuMemAllocator.get_instance is original
     else:
         assert isinstance(vars(CuMemAllocator)["get_instance"], staticmethod)
+        assert (
+            patch_utils_module.original_of(CuMemAllocator.get_instance, cu_target)
+            is original_descriptor
+        )
         assert not inspect.signature(CuMemAllocator.get_instance).parameters
         assert CuMemAllocator.get_instance() is allocator
 
@@ -385,6 +402,42 @@ def test_cumem_dispatch_and_partial_sleep_failure(platform_classes, modules, has
     with pytest.raises(RuntimeError, match="worker failed"):
         executor.sleep(level=2)
     assert executor.sleeping_tags == tags
+    with pytest.raises(RuntimeError, match="already patched"):
+        patch.install()
+
+
+@pytest.mark.upstream_source
+def test_pinned_allocator_dispatch_reuses_native_singleton(
+    platform_classes, modules, upstream_source_root
+):
+    ppu, base = platform_classes
+    platform = ppu()
+    platform.is_cuda_alike = lambda: True
+
+    class CuMemAllocator:
+        instance = object()
+
+        @staticmethod
+        def get_instance():
+            pytest.fail("Pinned CUDA dispatcher did not reach SAIL")
+
+    modules("vllm.platforms", Platform=base, current_platform=platform)
+    modules("vllm.device_allocator.cumem", CuMemAllocator=CuMemAllocator)
+    modules(
+        "vllm.v1.executor.abstract",
+        Executor=type("Executor", (), {"sleep": lambda self: None}),
+        SLEEP_TAGS=(),
+    )
+    modules("vllm_sail.native", cumem=load_patch("vllm_sail/native/cumem.py"))
+    load_patch("vllm_sail/patch/enhancement/cumem.py").install()
+    dispatch = function(
+        upstream_source_root / "vllm/device_allocator/__init__.py",
+        "get_mem_allocator_instance",
+        {"current_platform": platform},
+    )
+    assert (
+        dispatch() is platform.get_mem_allocator_instance() is CuMemAllocator.instance
+    )
 
 
 def test_cumem_skips_non_ppu_platforms(platform_classes, modules, patch_utils_module):
