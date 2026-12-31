@@ -38,6 +38,7 @@ import torch.distributed as dist
 from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_dp_group,
     get_pcp_group,
     get_pp_group,
     get_tp_group,
@@ -310,6 +311,7 @@ def qsa_fa3_sparse_attention(
             min_tokens=envs.VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS,
             pcp_world=get_pcp_group().world_size,
             dcp_world=get_dcp_group().world_size,
+            dp_world=get_dp_group().world_size,
             # PPU MODIFICATION: begin
             pp_world=pp_world,
             pp_local=pp_local,

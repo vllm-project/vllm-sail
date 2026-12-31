@@ -607,7 +607,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "KV-head group (zigzag row windows, all-to-all Q+gate and output "
             "exchange). Applies only to FA3-dispatched steps with at least "
             "VLLM_SAIL_QSA_ATTN_SHARDQ_MIN_TOKENS query rows, replicated KV "
-            "heads, no context parallelism and no CUDA graph capture. Pipeline "
+            "heads, DP=1, no context parallelism and no CUDA graph capture. Pipeline "
             "parallelism also requires VLLM_SAIL_QSA_ATTN_SHARDQ_PP."
         ),
     ),
