@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Validation branch only. Run once per fresh PPU pod, with the cache set."""
 
-import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -13,6 +11,12 @@ import triton
 import triton.language as tl
 from triton import knobs
 from triton.runtime import driver
+
+# Python isolated mode omits the validation scripts' directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from triton_cache_snapshot_882 import report_error, snapshot, validation_root
+
+stage = "setup"
 
 
 @triton.autotune(
@@ -39,21 +43,11 @@ def groups(root):
     return by_arch
 
 
-def snapshot(root):
-    # Intentional full-content checks on this small, isolated fixture only.
-    return {
-        p: p.readlink() if p.is_symlink() else hashlib.sha256(p.read_bytes()).digest()
-        for p in root.glob("*/*")
-        if p.is_file()
-    }
-
-
 def main():
+    global stage
     phase = os.environ["PHASE"]
     arch = {"zhenwu_m890": 89, "zhenwu_810e": 80}[os.environ["BOARD"]]
-    root = Path(os.environ["TEST_ROOT"])
-    assert re.fullmatch(r"/nas_aisw/vllmci_validation/triton-882-\d+-\d+", str(root))
-    assert os.statvfs(root).f_flag & os.ST_RDONLY
+    root = validation_root()
     mount = Path("/var/cache/vllm-ci/triton")
     directory = Path(os.environ["TRITON_CACHE_DIR"])
     assert directory.parent.parent == mount and Path(knobs.cache.dir) == directory
@@ -67,6 +61,7 @@ def main():
     assert torch.cuda.device_count() == 1
     assert torch.cuda.get_device_capability() == divmod(arch, 10)
 
+    stage = "check_initial_groups"
     original = groups(source)
     expected = {"cold": set(), "mixed": {89}, "warm": {80, 89}, "seed": {80, 89}}
     assert set(original) == expected[phase]
@@ -75,7 +70,7 @@ def main():
         assert before == {arch: original[arch]}
         assert not list(directory.glob("*/*.autotune.json"))
         assert not list(directory.glob("*/*.so"))
-        frozen = snapshot(source)
+        frozen = os.environ["TRITON_NAS_BEFORE"]
     old_keys = before.get(arch, set())
     old_extensions = {p: p.stat().st_mtime_ns for p in directory.glob("*/*.so")}
     target = driver.active.get_current_target()
@@ -92,8 +87,10 @@ def main():
             assert Path(files["probe_882.hgbin"]).parent.parent == directory
             loaded.add(key)
 
+    auditing = False
+
     def on_file(event, args):
-        if event == "open" and isinstance(args[0], str):
+        if auditing and event == "open" and isinstance(args[0], str):
             path = Path(args[0])
             if path.name == "probe_882.autotune.json" and args[1] == "r":
                 assert path.parent.parent == directory
@@ -106,13 +103,21 @@ def main():
     y = torch.empty_like(x)
 
     def run(add):
-        probe_882[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
-            x, y, x.numel(), add
-        )
-        torch.cuda.synchronize()
+        nonlocal auditing
+        # Observe only kernel activity, never the probe's own NAS reads.
+        auditing = True
+        try:
+            probe_882[lambda meta: (triton.cdiv(x.numel(), meta["BLOCK"]),)](
+                x, y, x.numel(), add
+            )
+            torch.cuda.synchronize()
+        finally:
+            auditing = False
         assert torch.equal(y, x + add)
 
+    stage = "first_launch"
     run(1)
+    stage = "check_reuse"
     assert loaded and loaded == hits | compiled
     assert loaded <= groups(directory)[arch]
     assert list(directory.glob("*/probe_882.autotune.json"))
@@ -127,15 +132,19 @@ def main():
     if phase == "warm":
         assert all(p.stat().st_mtime_ns == old_extensions[p] for p in launchers)
     if seed:
+        stage = "local_compile"
         run(2)
         assert compiled - old_keys and compiled <= loaded
-        assert snapshot(source) == frozen
+        stage = "snapshot_after_run"
+        assert snapshot(root) == frozen
     print(
         f"[triton-probe] phase={phase} arch={arch} sdk={directory.parent.name[4:]} "
         f"triton={directory.name[7:]} targets_before={len(original)} "
         f"loaded={len(loaded)} old_hits={len(hits & old_keys)} "
         f"compiled={len(compiled)} autotune_reads={len(tuned)} "
-        f"mapped_launchers={len(launchers)} verified=1",
+        f"mapped_launchers={len(launchers)} "
+        + ("nas_unchanged=1 " if seed else "")
+        + "verified=1",
         flush=True,
     )
 
@@ -144,11 +153,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        trace = exc.__traceback__
-        while trace.tb_next and trace.tb_next.tb_frame.f_code.co_filename == __file__:
-            trace = trace.tb_next
-        print(
-            f"[triton-probe] error={type(exc).__name__} line={trace.tb_lineno}",
-            flush=True,
-        )
+        report_error(exc, stage)
         raise

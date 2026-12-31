@@ -91,8 +91,15 @@ jobs:
             set -eu
             mode=shared
             if [ "$PHASE" = seed ] || [ "$PHASE" = switch ]; then mode=seed; fi
+            if [ "$PHASE" = seed ]; then
+              TRITON_NAS_BEFORE="$(python -I -B "$SOURCE_DIR/scripts/ci/triton_cache_snapshot_882.py")"
+              export TRITON_NAS_BEFORE
+            fi
             helper="$SOURCE_DIR/scripts/ci/ppu_k8s_triton_cache.py"
-            TRITON_CACHE_DIR="$(timeout -k 2s 45s python -I -B "$helper" "$mode" "$BOARD" "$TEST_ROOT" /var/cache/vllm-ci/triton)"
+            TRITON_CACHE_DIR="$(timeout -k 2s 45s python -I -B "$helper" "$mode" "$BOARD" "$TEST_ROOT" /var/cache/vllm-ci/triton)" || {
+              echo "[triton-probe] phase=$PHASE stage=prepare_cache error=helper_failed"
+              exit 1
+            }
             export TRITON_CACHE_DIR
             if [ "$PHASE" = switch ]; then
               python -I -B "$SOURCE_DIR/scripts/ci/triton_cache_switch_882.py"
@@ -107,4 +114,5 @@ jobs:
           JOB_NAME: ${{ steps.worker.outputs.job_name }}
         run: |
           [[ "$JOB_NAME" =~ ^[a-z0-9-]+$ ]]
+          grep -Eo '\[triton-cache\] seed status=[a-zA-Z0-9_.+= -]+' "$LOG_DIR/$JOB_NAME/monitor.log" || true
           grep -Eo '\[triton-probe\] [a-zA-Z0-9_.+= -]+' "$LOG_DIR/$JOB_NAME/monitor.log"
