@@ -38,26 +38,56 @@ def _on_timeout(signum, frame):
     raise _SeedTimeout
 
 
-def _candidates(source: Path, nested: bool):
-    with os.scandir(source) as entries:
-        for entry in entries:
-            if entry.name.startswith((".", "tmp")) or entry.name == "cache":
-                continue
-            if nested and not entry.name.startswith("kernel."):
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if stat.S_ISDIR(info.st_mode) or (
-                not nested and stat.S_ISREG(info.st_mode)
+def _candidates(source: Path):
+    if not stat.S_ISDIR(source.lstat().st_mode):
+        raise NotADirectoryError
+    folder = source / "cache"
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError
+        yield info.st_mtime_ns, folder
+        return
+
+    # Older flat exports have no cache/ folder.
+    for entry in _entries(source):
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
+            yield info.st_mtime_ns, entry
+
+
+def _folder_plan(folder):
+    # Validate both wheel formats before budgeting and publishing cache/ as a
+    # single unit. Do not let an incomplete kernel shadow a local JIT miss.
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError
+    plan = [(folder, info)]
+    kernels = invalid = 0
+    for child in _entries(folder):
+        items = list(_inventory(child))
+        if not items:
+            continue
+        if child.name.startswith("kernel."):
+            files = {p: s.st_size for p, s in items if stat.S_ISREG(s.st_mode)}
+            if not files.get(child / "kernel.cu") or not (
+                files.get(child / "kernel.cubin") or files.get(child / "kernel.hgbin")
             ):
-                yield info.st_mtime_ns, Path(entry.path)
+                invalid += 1
+                continue
+            kernels += 1
+        plan.extend(items)
+    return plan, kernels, invalid
 
 
 def _publish(entry, plan, pending, destination):
-    # Build privately and publish just this entry. A sibling can be replaced
-    # on the NAS without invalidating this kernel.
+    # Publish only after rechecking the whole snapshot, including the root.
     for path, info in plan:
         target = pending / path.relative_to(entry)
         if stat.S_ISDIR(info.st_mode):
@@ -68,35 +98,24 @@ def _publish(entry, plan, pending, destination):
                 raise OSError("cache file changed while copying")
     for path, info in plan:
         current = path.lstat()
-        if current.st_ino != info.st_ino or current.st_mtime_ns != info.st_mtime_ns:
+        if (
+            current.st_ino != info.st_ino
+            or current.st_mtime_ns != info.st_mtime_ns
+            or current.st_size != info.st_size
+        ):
             raise OSError("cache entry changed while copying")
     pending.replace(destination / entry.name)
 
 
-def seed(source: Path, cache: Path, budget: int = 512 * 1024 * 1024) -> None:
+def seed(source: Path, cache: Path, budget: int = 1024 * 1024 * 1024) -> None:
     start = time.monotonic()
     candidates = []
-    copied = copied_bytes = over_budget = invalid = errors = 0
+    copied = copied_bytes = copied_kernels = over_budget = invalid = errors = 0
     status, phase = "ok", "scan"
     pending = cache / "pending_dir"
     try:
-        # DeepGEMM looks up $DG_JIT_CACHE_DIR/cache/kernel.<name>.<digest>.
-        # Keep the flat layout for older exports without a cache/ directory.
         destination = cache / "warm"
-        if not stat.S_ISDIR(source.lstat().st_mode):
-            raise NotADirectoryError
-        try:
-            mode = (source / "cache").lstat().st_mode
-        except FileNotFoundError:
-            nested = False
-        else:
-            if not stat.S_ISDIR(mode):
-                raise NotADirectoryError
-            nested = True
-            source /= "cache"
-            destination /= "cache"
-            destination.mkdir()
-        candidates.extend(_candidates(source, nested))
+        candidates.extend(_candidates(source))
         candidates.sort(reverse=True)
         for index, (_, entry) in enumerate(candidates):
             if copied_bytes == budget:
@@ -104,21 +123,13 @@ def seed(source: Path, cache: Path, budget: int = 512 * 1024 * 1024) -> None:
                 break
             try:
                 phase = "inventory"
-                plan = list(_inventory(entry))
-                files = {p: s.st_size for p, s in plan if stat.S_ISREG(s.st_mode)}
-                size = sum(files.values())
-                # DeepGEMM wheels use either binary name alongside kernel.cu.
-                if not size or (
-                    nested
-                    and not (
-                        files.get(entry / "kernel.cu")
-                        and (
-                            files.get(entry / "kernel.cubin")
-                            or files.get(entry / "kernel.hgbin")
-                        )
-                    )
-                ):
-                    invalid += 1
+                if entry.name == "cache":
+                    plan, kernels, skipped = _folder_plan(entry)
+                    invalid += skipped
+                else:
+                    plan, kernels = list(_inventory(entry)), 0
+                size = sum(s.st_size for _, s in plan if stat.S_ISREG(s.st_mode))
+                if not size:
                     continue
                 if size > budget - copied_bytes:
                     over_budget += 1
@@ -128,6 +139,7 @@ def seed(source: Path, cache: Path, budget: int = 512 * 1024 * 1024) -> None:
                 _publish(entry, plan, pending / entry.name, destination)
                 copied += 1
                 copied_bytes += size
+                copied_kernels += kernels
             except OSError:
                 # A concurrent writer may have changed or evicted this entry.
                 errors += 1
@@ -142,6 +154,7 @@ def seed(source: Path, cache: Path, budget: int = 512 * 1024 * 1024) -> None:
         print(
             f"[dgcache] seed status={status} phase={phase} scanned={len(candidates)} "
             f"copied={copied} copied_bytes={copied_bytes} budget_bytes={budget} "
+            f"copied_kernels={copied_kernels} "
             f"skipped_budget={over_budget} invalid={invalid} errors={errors} "
             f"elapsed_ms={int((time.monotonic() - start) * 1000)}",
             file=sys.stderr,

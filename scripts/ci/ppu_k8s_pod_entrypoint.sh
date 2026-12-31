@@ -697,15 +697,15 @@ PY
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
-        # A timed-out seed leaves only complete kernels in the writable tree.
-        local cache seed_rc=0
+        # Stage the entire cache folder before publishing it in the pod.
+        local cache seed_rc=0 seed_timeout_s=180
         dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        timeout -k 2s 10s python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        timeout -k 2s "${seed_timeout_s}s" python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
         case "$seed_rc" in
             0) ;;
-            124|137) echo "[dgcache] seed deadline exceeded limit_s=10 exit=$seed_rc" >&2 ;;
+            124|137) echo "[dgcache] seed deadline exceeded limit_s=$seed_timeout_s exit=$seed_rc" >&2 ;;
             *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
         esac
         rm -rf -- "$cache/pending_dir"

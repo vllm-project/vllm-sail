@@ -21,15 +21,14 @@ def _kernel(source, name, mtime, size=4096, binary="kernel.hgbin"):
     return entry
 
 
-def test_nested_seed_fits_individual_kernels_and_preserves_layout(tmp_path, capsys):
+def test_nested_seed_publishes_one_folder_at_exact_budget(tmp_path, capsys):
     source, cache = tmp_path / "nas", tmp_path / "local"
     warm = cache / "warm" / "cache"
     warm.parent.mkdir(parents=True)
-    _kernel(source, "z-old", 1)
     keep = [_kernel(source, "b", 2), _kernel(source, "a", 3, binary="kernel.cubin")]
-    _kernel(source, "oversize", 4, size=8193)
     (source / "cache" / "kernel.link").symlink_to(keep[0])
-    (source / "cache" / "other").mkdir()
+    (source / "cache" / "tmp-partial").mkdir()
+    (source / "cache" / ".scratch").write_bytes(b"ignored")
     (source / "unrelated").write_text("ignored")
 
     dgcache.seed(source, cache, budget=8192)
@@ -40,9 +39,28 @@ def test_nested_seed_fits_individual_kernels_and_preserves_layout(tmp_path, caps
         for path in entry.iterdir():
             assert (warm / entry.name / path.name).read_bytes() == path.read_bytes()
     log = capsys.readouterr().err
-    assert "status=ok phase=done scanned=4 copied=2 copied_bytes=8192" in log
-    assert "skipped_budget=2 invalid=0 errors=0" in log
+    assert "status=ok phase=done scanned=1 copied=1 copied_bytes=8192" in log
+    assert "copied_kernels=2" in log
+    assert "skipped_budget=0 invalid=0 errors=0" in log
     assert "elapsed_ms=" in log and str(source) not in log and keep[0].name not in log
+
+
+def test_nested_seed_skips_whole_folder_over_budget(tmp_path, capsys, monkeypatch):
+    source, cache = tmp_path / "nas", tmp_path / "local"
+    (cache / "warm").mkdir(parents=True)
+    _kernel(source, "older", 1)
+    _kernel(source, "newer", 2, binary="kernel.cubin")
+
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail("an over-budget folder must be skipped before copying")
+
+    monkeypatch.setattr(dgcache.shutil, "copyfile", unexpected_copy)
+    dgcache.seed(source, cache, budget=8191)
+    assert not list((cache / "warm").iterdir())
+    assert not (cache / "pending_dir").exists()
+    log = capsys.readouterr().err
+    assert "copied=0 copied_bytes=0" in log and "copied_kernels=0" in log
+    assert "skipped_budget=1" in log
 
 
 @pytest.mark.parametrize("binary", ["kernel.cubin", "kernel.hgbin"])
@@ -75,7 +93,7 @@ def test_nested_seed_skips_incomplete_kernels_and_symlinked_cache(
 
 
 def test_scan_timeout_reports_partial_inventory(tmp_path, monkeypatch, capsys):
-    def interrupt(source, nested):
+    def interrupt(source):
         yield 1, source / "kernel.first"
         raise dgcache._SeedTimeout
 
@@ -84,29 +102,43 @@ def test_scan_timeout_reports_partial_inventory(tmp_path, monkeypatch, capsys):
     assert "status=timeout phase=scan scanned=1 copied=0" in capsys.readouterr().err
 
 
-def test_timeout_retains_published_kernel_and_reports_progress(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("failure", ["timeout", "copy", "mutation", "addition"])
+def test_interrupted_copy_never_publishes_partial_folder(
+    tmp_path, monkeypatch, capsys, failure
 ):
     source, cache = tmp_path / "nas", tmp_path / "local"
     warm = cache / "warm" / "cache"
     warm.parent.mkdir(parents=True)
-    interrupted = _kernel(source, "interrupted", 1)
-    good = _kernel(source, "good", 2)
+    _kernel(source, "one", 1)
+    _kernel(source, "two", 2)
     copyfile = dgcache.shutil.copyfile
+    copies = []
 
     def interrupt(path, target, **kwargs):
         copyfile(path, target, **kwargs)
-        if path.parent == interrupted:
-            dgcache._on_timeout(None, None)
+        assert not warm.exists()
+        copies.append(path)
+        if len(copies) == 4:
+            if failure == "timeout":
+                dgcache._on_timeout(None, None)
+            if failure == "copy":
+                raise OSError
+            if failure == "mutation":
+                os.utime(copies[0], (1, 1))
+            if failure == "addition":
+                _kernel(source, "three", 3)
 
     monkeypatch.setattr(dgcache.shutil, "copyfile", interrupt)
     dgcache.seed(source, cache)
-    assert list(warm.iterdir()) == [warm / good.name]
+    assert len(copies) == 4
+    assert not warm.exists()
     assert not (cache / "pending_dir").exists()
-    assert (
-        "status=timeout phase=copy scanned=2 copied=1 copied_bytes=4096"
-        in capsys.readouterr().err
-    )
+    log = capsys.readouterr().err
+    assert "scanned=1 copied=0 copied_bytes=0" in log and "copied_kernels=0" in log
+    if failure == "timeout":
+        assert "status=timeout phase=copy" in log
+    else:
+        assert "errors=1" in log
 
 
 def _event(wd, mask, name=b""):

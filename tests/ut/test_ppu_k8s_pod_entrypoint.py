@@ -492,7 +492,8 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     elif extra_env.get("TEST_CACHE") == "timeout":
         _write_exec(
             bin_dir / "timeout",
-            '#!/usr/bin/env bash\nmkdir -p "${!#}/pending_dir/kernel"\n'
+            '#!/usr/bin/env bash\n[[ "$1 $2 $3" == "-k 2s 180s" ]] || exit 2\n'
+            'mkdir -p "${!#}/pending_dir/kernel"\n'
             'touch "${!#}/pending_dir/kernel/partial" "$TMPDIR/timed-out"\nexit 124\n',
         )
     res = subprocess.run(
@@ -501,9 +502,11 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     assert res.returncode == 0, res.stderr
     if extra_env.get("TEST_CACHE") == "timeout":
         assert (tmp_path / "timed-out").exists()
-        assert "seed deadline exceeded limit_s=10 exit=124" in res.stderr
+        assert "seed deadline exceeded limit_s=180 exit=124" in res.stderr
     elif extra_env.get("TEST_CACHE") == "warm":
         assert "scanned=1 copied=1 copied_bytes=10" in res.stderr
+        assert "budget_bytes=1073741824" in res.stderr
+        assert "copied_kernels=1" in res.stderr
     elif extra_env.get("TEST_CACHE") == "cold":
         assert "seed status=unavailable" in res.stderr
     assert ("[dgcache] jit_attempts=" in res.stderr) == (mode == "recipe-sanity")
