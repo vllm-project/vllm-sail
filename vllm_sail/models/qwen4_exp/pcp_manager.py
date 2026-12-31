@@ -16,20 +16,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata, PCPManager
 
+from vllm_sail import envs
 from vllm_sail.models.qwen4_exp.pcp_policy import (
     QWEN4_EXP_PCP_ARCHITECTURES,
+    is_qwen4_max_pcp,
     num_tokens_for_dummy_run,
     qwen4_exp_pcp_unsupported_reason,
 )
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+
+def use_qwen4_max_pcp(config: VllmConfig | None) -> bool:
+    """Use the same opt-in for model construction and worker scheduling."""
+    return is_qwen4_max_pcp(config, enabled=envs.VLLM_SAIL_Q4MAX_MXFP4_PCP)
 
 
 def qwen4_exp_pcp_gate_reason(
@@ -50,6 +58,7 @@ def qwen4_exp_pcp_gate_reason(
         kv_cache_dtype=vllm_config.cache_config.cache_dtype,
         indexer_kv_dtype=vllm_config.attention_config.resolve_indexer_kv_dtype("bf16"),
         quantization=model_config.quantization,
+        max_mxfp4=use_qwen4_max_pcp(vllm_config),
         speculative=vllm_config.speculative_config is not None,
         enable_lora=vllm_config.lora_config is not None,
         multimodal=supports_mm_inputs
@@ -168,8 +177,36 @@ class Qwen4ExpPCPManager(PCPManager):
         return block_tables, slot_mappings
 
 
+class Qwen4MaxPCPManager(Qwen4ExpPCPManager):
+    """Keep every pipeline peer active during short prefills and decode."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The pin assigns replicated requests to a single owner when this
+        # flag is set. Max needs all ranks to receive the same short rows.
+        self.shard_decode_requests = False
+
+    def replicated_requests(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> np.ndarray:
+        replicated = super().replicated_requests(num_scheduled_tokens, is_prefilling)
+        return replicated | (num_scheduled_tokens < self.pcp_world_size)
+
+    def get_num_tokens_for_dummy_run(
+        self, global_token_budget: int, max_num_reqs: int
+    ) -> int:
+        return num_tokens_for_dummy_run(
+            global_token_budget,
+            self.pcp_world_size,
+            max_num_reqs,
+            replicate_short_queries=True,
+        )
+
+
 __all__ = [
     "Qwen4ExpPCPBatchMetadata",
     "Qwen4ExpPCPManager",
+    "Qwen4MaxPCPManager",
     "qwen4_exp_pcp_gate_reason",
+    "use_qwen4_max_pcp",
 ]

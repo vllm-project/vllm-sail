@@ -9,6 +9,8 @@ composition.
 
 from __future__ import annotations
 
+from types import SimpleNamespace as NS
+
 import pytest
 
 from vllm_sail.models.qwen4_exp.pcp_policy import (
@@ -17,6 +19,7 @@ from vllm_sail.models.qwen4_exp.pcp_policy import (
     QWEN4_EXP_PCP_ARCHITECTURES,
     fa3_pcp_reason,
     global_metadata_key,
+    is_qwen4_max_pcp,
     num_tokens_for_dummy_run,
     qwen4_exp_pcp_unsupported_reason,
 )
@@ -68,6 +71,108 @@ def test_offline_fp8_quantization_passes():
         qwen4_exp_pcp_unsupported_reason(**{**_SUPPORTED, "quantization": "fp8"})
         is None
     )
+
+
+@pytest.fixture
+def max_config():
+    return NS(
+        model_config=NS(
+            architecture="Qwen4ExpForConditionalGeneration",
+            quantization="mxfp4",
+            hf_text_config=NS(
+                hidden_size=8192,
+                num_hidden_layers=60,
+                num_experts=768,
+                num_attention_heads=64,
+                num_key_value_heads=4,
+                head_dim=256,
+                linear_num_key_heads=16,
+                linear_num_value_heads=128,
+                split_ngram_parts=128,
+                ple_embed_dim=8192,
+                ple_layer_ids=[2],
+            ),
+        ),
+        parallel_config=NS(
+            prefill_context_parallel_size=8,
+            pipeline_parallel_size=4,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+        ),
+        engram_config=NS(
+            cpu_offload=True,
+            disk_offload=False,
+            dp_shared_memory=False,
+            peer_group_size=0,
+            embedding_across_dp=False,
+        ),
+        kernel_config=NS(moe_backend="ppu_deep_gemm"),
+    )
+
+
+def test_max_requires_opt_in_and_keeps_common_guards(max_config):
+    assert not is_qwen4_max_pcp(None, enabled=True)
+    assert not is_qwen4_max_pcp(max_config, enabled=False)
+    assert is_qwen4_max_pcp(max_config, enabled=True)
+    args = dict(
+        _SUPPORTED,
+        architecture=max_config.model_config.architecture,
+        pcp_size=8,
+        quantization="mxfp4",
+    )
+    assert qwen4_exp_pcp_unsupported_reason(**args)
+    args["max_mxfp4"] = True
+    assert qwen4_exp_pcp_unsupported_reason(**args) is None
+    for override in (
+        {"pcp_size": 4},
+        {"quantization": "awq"},
+        {"indexer_kv_dtype": "fp8"},
+        {"multimodal": True},
+        {"speculative": True},
+        {"cudagraph_mode": "FULL"},
+    ):
+        assert qwen4_exp_pcp_unsupported_reason(**(args | override))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("model_config.quantization", "fp8"),
+        ("model_config.architecture", "Qwen4ExpForCausalLM"),
+        ("model_config.hf_text_config.num_experts", 256),
+        ("model_config.hf_text_config.ple_layer_ids", [2, 33]),
+        ("parallel_config.pipeline_parallel_size", 1),
+        ("parallel_config.prefill_context_parallel_size", 4),
+        ("parallel_config.tensor_parallel_size", 8),
+        ("parallel_config.enable_expert_parallel", False),
+        ("parallel_config.all2all_backend", "deepep_high_throughput"),
+        ("kernel_config.moe_backend", "auto"),
+        ("engram_config", None),
+        ("engram_config.cpu_offload", False),
+        ("engram_config.disk_offload", True),
+        ("engram_config.dp_shared_memory", True),
+        ("engram_config.embedding_across_dp", True),
+        ("engram_config.peer_group_size", 2),
+    ],
+)
+def test_max_opt_in_rejects_other_layouts(max_config, field, value):
+    owner = max_config
+    *parents, name = field.split(".")
+    for parent in parents:
+        owner = getattr(owner, parent)
+    setattr(owner, name, value)
+    assert not is_qwen4_max_pcp(max_config, enabled=True)
+
+
+def test_max_profile_covers_mixed_short_and_long_requests():
+    # Fifteen replicated 7-token requests plus a split 8087-token prefill.
+    # The busiest rank owns two ceil(8087 / 16) chunks of the latter.
+    budget = num_tokens_for_dummy_run(8192, 8, 16, replicate_short_queries=True)
+    assert 15 * 7 + 2 * 506 <= budget < 8192
+    assert num_tokens_for_dummy_run(7, 8, 1, replicate_short_queries=True) == 7
 
 
 @pytest.mark.parametrize(
