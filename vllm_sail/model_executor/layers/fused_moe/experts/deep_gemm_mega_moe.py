@@ -499,7 +499,13 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
             padding = get_forward_context().is_padding
             if padding is not None:
-                topk_ids = torch.where(padding[:tokens, None], -1, topk_ids)
+                mask_route = getattr(self, "_sail_mask_route", None)
+                if mask_route is None:
+                    topk_ids = torch.where(padding[:tokens, None], -1, topk_ids)
+                else:
+                    topk_ids = mask_route(
+                        self, hidden_states, topk_weights, topk_ids, padding
+                    )
         state = self.eplb_state
         if state.logical_to_physical_map is not None:
             if self.mma_type == "int8xint8" and not self._transformed:
