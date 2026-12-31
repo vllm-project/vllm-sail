@@ -21,7 +21,10 @@ def operators(modules):
         custom_ops = importlib.import_module(package)
         platform = NS(device_name="cuda", is_ppu=lambda: True)
         modules("vllm.platforms", current_platform=platform)
+        install = Mock()
+        modules("vllm_sail.patch", install=install)
         custom_ops.register()
+        install.assert_not_called()
         assert not any(name.startswith(package + ".") for name in sys.modules)
 
         registered = {}
@@ -29,6 +32,7 @@ def operators(modules):
         class Base:
             @classmethod
             def register_oot(cls, impl):
+                install.assert_called()
                 assert cls.__name__ not in registered
                 registered[cls.__name__] = impl
                 return impl
