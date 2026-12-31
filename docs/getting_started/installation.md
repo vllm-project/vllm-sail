@@ -100,7 +100,7 @@ Keep the actual vLLM revision with your environment records.
 Clone the repository, then install its build dependencies in the same environment:
 
 ```bash
-git clone https://github.com/t-head/vllm-sail.git
+git clone https://github.com/vllm-project/vllm-sail.git
 cd vllm-sail
 python -m pip install -r requirements/build.txt -r requirements/ppu.txt
 ```
