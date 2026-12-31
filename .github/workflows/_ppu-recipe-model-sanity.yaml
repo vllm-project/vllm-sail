@@ -400,6 +400,7 @@ jobs:
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           HARDWARE: ${{ inputs.hardware }}
           PPU_TRITON_NIGHTLY_WRITERS: ${{ vars.PPU_TRITON_NIGHTLY_WRITERS }}
+          PPU_TRITON_PR_NIGHTLY_READERS: ${{ vars.PPU_TRITON_PR_NIGHTLY_READERS }}
           REQUEST_WRITE: ${{ inputs.request_triton_write }}
           PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
           PR_MODE: ${{ inputs.pr_mode }}

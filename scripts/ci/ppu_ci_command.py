@@ -35,6 +35,8 @@ CI_REUSE_FILES = set(
         "scripts/ci/ppu_k8s_dgcache.py",
         "scripts/ci/ppu_k8s_dgcache_path.py",
         "scripts/ci/ppu_k8s_triton_cache.py",
+        "scripts/ci/ppu_k8s_triton_seed.py",
+        "scripts/ci/ppu_triton_cache_policy.py",
         "scripts/ci/ppu_fast_sanity_cluster.py",
     },
 )

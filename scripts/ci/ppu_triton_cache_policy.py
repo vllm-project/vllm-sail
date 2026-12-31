@@ -45,6 +45,29 @@ def _trusted_trigger(env: Mapping[str, str]) -> bool:
 def cache_mode(env: Mapping[str, str]) -> str:
     hardware = env.get("HARDWARE", "")
     workflow = env.get("GITHUB_WORKFLOW_REF")
+    if env.get("FAST_SANITY") == "true":
+        # Includes Preview. Multi-node seeding has a separate startup budget.
+        if env.get("PR_MODE") != "true" or env.get("VLLM_REF_OVERRIDE") != "":
+            return "off"
+        nodes = env.get("NODES")
+        if nodes == "1":
+            readers = env.get("PPU_TRITON_FAST_READERS", "")
+        elif hardware == "zhenwu_m890" and nodes in {"2", "3", "4"}:
+            readers = env.get("PPU_TRITON_MULTINODE_READERS", "")
+        else:
+            return "off"
+        return "seed" if _enabled(hardware, readers) else "off"
+
+    # PR Nightly uses non-PR wheel verification but still runs candidate code.
+    if env.get("PR_CANDIDATE") == "true":
+        if (
+            env.get("REQUEST_WRITE") == "false"
+            and workflow == f"{WORKFLOWS}/ppu-pr-nightly.yaml@{MAIN}"
+            and _enabled(hardware, env.get("PPU_TRITON_PR_NIGHTLY_READERS", ""))
+        ):
+            return "seed"
+        return "off"
+
     sha = env.get("GITHUB_SHA", "")
     run = env.get("GITHUB_RUN_ID", "")
     if not (

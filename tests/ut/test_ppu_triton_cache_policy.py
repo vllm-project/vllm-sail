@@ -152,3 +152,52 @@ def test_recipe_cache_mode_precedes_candidate_checkout(writer, tmp_path):
         check=True,
     )
     assert output.read_text() == "mode=shared\n"
+
+
+def test_pr_nightly_is_read_only_despite_non_pr_wheels(writer):
+    writer.update(
+        GITHUB_WORKFLOW_REF=REF + "ppu-pr-nightly.yaml@refs/heads/main",
+        PR_CANDIDATE="true",
+        REQUEST_WRITE="false",
+    )
+    assert cache_mode(writer) == "off"
+    writer["PPU_TRITON_PR_NIGHTLY_READERS"] = "zhenwu_m890"
+    assert cache_mode(writer) == "seed"
+    assert cache_mode(dict(writer, REQUEST_WRITE="true")) == "off"
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "pull_request"])
+def test_fast_sanity_and_preview_readers_are_opt_in_per_topology(event):
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    policy = find_step(steps, id="triton-cache")
+    worker = find_step(steps, id="recipe")
+    mounts = find_step(steps, id="mounts")
+    assert steps.index(find_step(steps, id="verify-trusted")) < steps.index(policy)
+    assert steps.index(policy) < steps.index(mounts)
+    assert policy["env"]["TRUSTED_DIR"] == mounts["env"]["TRUSTED_DIR"]
+    assert policy["env"]["NODES"] == worker["env"]["PPU_CI_RECIPE_NODES"]
+    assert policy["env"]["HARDWARE"] == worker["env"]["PPU_CI_RECIPE_HARDWARE"]
+    for step in (worker, mounts):
+        assert (
+            step["env"]["PPU_CI_TRITON_CACHE_MODE"]
+            == "${{ steps.triton-cache.outputs.mode || 'off' }}"
+        )
+    env = {
+        "FAST_SANITY": "true",
+        "GITHUB_EVENT_NAME": event,
+        "PR_MODE": "true",
+        "HARDWARE": "zhenwu_m890",
+        "NODES": "1",
+        "VLLM_REF_OVERRIDE": "",
+        "PPU_TRITON_NIGHTLY_WRITERS": "zhenwu_m890",
+    }
+    assert cache_mode(env) == "off"
+    env["PPU_TRITON_FAST_READERS"] = "zhenwu_m890"
+    assert cache_mode(env) == "seed"
+    assert cache_mode(dict(env, PR_MODE="false")) == "off"
+    assert cache_mode(dict(env, VLLM_REF_OVERRIDE=SHA)) == "off"
+    assert cache_mode(dict(env, HARDWARE="zhenwu_810e")) == "off"
+    assert cache_mode(dict(env, NODES="4")) == "off"
+    env["PPU_TRITON_MULTINODE_READERS"] = "zhenwu_m890"
+    assert cache_mode(dict(env, NODES="4")) == "seed"
+    assert cache_mode(dict(env, NODES="0")) == "off"

@@ -769,6 +769,7 @@ def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
         env={
             **env,
             "PR_CANDIDATE": "true",
+            "PPU_CI_TRITON_CACHE_MODE": "seed",
             "MOUNT_LOG_DIR": str(log_dir),
             "MOUNT_JOB_NAME": job.name,
         },

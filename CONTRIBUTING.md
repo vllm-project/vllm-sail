@@ -344,6 +344,18 @@ mount. Recheck native extension loading and performance baselines on image
 changes, even when both versions match. If compatibility fails, disable
 sharing on both boards before investigating. Never clear a live directory.
 
+Readers use the same board list format. Enable each path separately after
+measuring the full time to readiness, including scanning and copying.
+
+- `PPU_TRITON_FAST_READERS` controls single-node PR Fast Sanity and Preview.
+- `PPU_TRITON_MULTINODE_READERS` controls multi-node Fast Sanity and Preview.
+- `PPU_TRITON_PR_NIGHTLY_READERS` controls PR Nightly.
+
+Readers copy complete JIT groups for the worker target into a private
+directory at the same absolute path used by writers. Host extensions and
+autotuning results stay local on PRs. Missing or unusable sources allow
+a cold start. Clear the corresponding variable to disable copying.
+
 ### On-demand lightweight performance regression
 
 In the **PPU accuracy nightly** Action, set `models` to

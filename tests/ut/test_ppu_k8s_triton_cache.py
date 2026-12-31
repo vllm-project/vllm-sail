@@ -133,3 +133,40 @@ def test_local_path_cannot_redirect_writes_to_source(tmp_path, stack, alias):
     link.symlink_to(nas)
     assert cache.prepare(root, source=nas).parent == tmp_path
     assert not list(nas.iterdir())
+
+
+@pytest.mark.parametrize("hardware, arch", [("zhenwu_m890", 89), ("zhenwu_810e", 80)])
+def test_seed_selects_groups_for_current_board(tmp_path, stack, hardware, arch):
+    from tests.ut.test_ppu_k8s_triton_seed import _group
+
+    nas, root = tmp_path / "nas", tmp_path / "local"
+    source = nas / cache.partition()
+    dest = root / cache.partition()
+    groups = {a: _group(source, dest, tag=a, arch=a) for a in (89, 80)}
+    selected = cache.prepare(root, source=nas, hardware=hardware)
+    assert selected == dest
+    assert [entry.name for entry in selected.iterdir()] == [groups[arch].name]
+    assert len(list(source.iterdir())) == 2
+
+
+@pytest.mark.parametrize("failure", ["alias", "timeout", "budget"])
+def test_seed_failure_never_exposes_existing_groups(
+    tmp_path, stack, monkeypatch, failure
+):
+    root, nas = tmp_path / "local", tmp_path / "nas"
+    source = nas / cache.partition()
+    source.parent.mkdir(parents=True)
+    if failure == "alias":
+        source.symlink_to(tmp_path)
+    else:
+        source.mkdir()
+
+    def failed(*args, **kwargs):
+        assert failure != "alias"
+        if failure == "timeout":
+            raise TimeoutError
+        raise OSError
+
+    monkeypatch.setattr(cache, "seed", failed)
+    selected = cache.prepare(root, source=nas, hardware="zhenwu_m890")
+    assert selected.parent == tmp_path and not list(selected.iterdir())

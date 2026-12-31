@@ -12,10 +12,12 @@ from pathlib import Path
 
 if __package__:
     from . import ppu_k8s_dgcache_path as versions
+    from .ppu_k8s_triton_seed import seed
 else:
     # The entrypoint runs this trusted checkout with Python isolated mode.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ppu_k8s_dgcache_path as versions
+    from ppu_k8s_triton_seed import seed
 
 
 def partition() -> Path:
@@ -42,7 +44,7 @@ def _shared_directory(root: Path, suffix: Path) -> Path:
     return path
 
 
-def _local_directory(root: Path, source: Path, suffix: Path) -> Path:
+def _local_directory(root: Path, source: Path, suffix: Path, hardware: str) -> Path:
     # Only the reader has a pod-local execution root. The NAS is mounted
     # elsewhere, read-only. Never merge a seed with a pre-existing directory.
     if root.resolve() != root or root.is_mount() or root == source:
@@ -52,11 +54,30 @@ def _local_directory(root: Path, source: Path, suffix: Path) -> Path:
     path = root / suffix
     path.parent.mkdir(exist_ok=True)
     versions.check_directory(path.parent, allow_missing=False)
-    path.mkdir()
+    for directory in (source, source / suffix.parent, source / suffix):
+        try:
+            versions.check_directory(directory, allow_missing=False)
+        except FileNotFoundError:
+            path.mkdir()
+            print("[triton-cache] seed status=unavailable", file=sys.stderr)
+            return path
+    # The entrypoint has already verified the visible devices with Torch.
+    # PPUDriver.get_current_target uses the CUDA capability and a 32-lane warp.
+    arch = {"zhenwu_m890": 89, "zhenwu_810e": 80}.get(hardware)
+    if arch is None:
+        raise ValueError("unknown PPU target")
+    # Conservative trial limits until measured startup savings justify rollout.
+    seed(
+        source / suffix,
+        path,
+        target=("cuda", arch, 32),
+        max_bytes=256 << 20,
+        timeout_s=30,
+    )
     return path
 
 
-def prepare(root: Path, *, source: Path | None = None) -> Path:
+def prepare(root: Path, *, source: Path | None = None, hardware: str = "") -> Path:
     start = time.monotonic()
     phase = "versions"
     try:
@@ -66,7 +87,7 @@ def prepare(root: Path, *, source: Path | None = None) -> Path:
             path = _shared_directory(root, suffix)
         else:
             phase = "seed"
-            path = _local_directory(root, source, suffix)
+            path = _local_directory(root, source, suffix, hardware)
         status = f"{phase} partition={suffix}"
     except (
         OSError,
@@ -92,4 +113,10 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("root", type=Path)
     args = parser.parse_args()
-    print(prepare(args.root, source=args.source if args.mode == "seed" else None))
+    print(
+        prepare(
+            args.root,
+            source=args.source if args.mode == "seed" else None,
+            hardware=args.hardware,
+        )
+    )

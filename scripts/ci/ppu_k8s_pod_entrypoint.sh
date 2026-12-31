@@ -162,6 +162,7 @@ PY
     # PR Nightly runs with non-PR wheel verification but is still a candidate.
     case "${PPU_CI_TRITON_CACHE_MODE:-off}" in
         off) ;;
+        seed) [[ "$PR_CANDIDATE" == true ]] || exit 2 ;;
         shared)
             [[ "$mode" == recipe-mounts && "$PR_CANDIDATE" == false ]] || exit 2
             volumes+=",${triton_nas_root}:${triton_exec_root}:rw"
