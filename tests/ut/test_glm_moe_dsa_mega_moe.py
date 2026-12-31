@@ -263,7 +263,7 @@ def test_dsa_platform_mxfp4_scope(modules, model, target, dtype, accepted):
     config = NS(
         kernel_config=NS(moe_backend=MEGA),
         model_config=NS(hf_text_config=text),
-        parallel_config=NS(use_ubatching=False, numa_bind=False),
+        parallel_config=NS(use_ubatching=False),
         quant_config=NS(get_name=lambda: "mxfp4"),
         compilation_config=NS(custom_ops=[]),
         attention_config=NS(),

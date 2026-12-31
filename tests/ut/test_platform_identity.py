@@ -149,22 +149,22 @@ def test_platform_preserves_flashinfer_sampler_setting(
 
 
 @pytest.mark.parametrize(
-    ("requested", "nodes", "cpus", "expected"),
+    ("requested", "nodes", "cpus"),
     [
-        (None, None, None, False),
-        (True, None, None, True),
-        (False, None, None, False),
+        (None, None, None),
+        (True, None, None),
+        (False, None, None),
         # ParallelConfig promotes explicit lists to numa_bind=True.
-        (True, [0, 1], None, True),
-        (True, None, ["0-3", "4-7"], True),
-        (True, [0, 1], ["0-3", "4-7"], True),
-        # Even before normalization, lists must never imply an opt-out.
-        (None, [0, 1], None, None),
-        (None, None, ["0-3", "4-7"], None),
+        (True, [0, 1], None),
+        (True, None, ["0-3", "4-7"]),
+        (True, [0, 1], ["0-3", "4-7"]),
+        # Even before normalization, lists stay untouched.
+        (None, [0, 1], None),
+        (None, None, ["0-3", "4-7"]),
     ],
 )
-def test_ppu_numa_binding_is_opt_in(
-    platform_classes, modules, monkeypatch, requested, nodes, cpus, expected
+def test_ppu_preserves_upstream_numa_bind_default(
+    platform_classes, modules, monkeypatch, requested, nodes, cpus
 ):
     platform, _ = platform_classes
     modules("vllm_sail.ops")
@@ -185,7 +185,7 @@ def test_ppu_numa_binding_is_opt_in(
     )
     for _ in range(2):
         platform.apply_config_platform_defaults(config)
-        assert parallel.numa_bind is expected
+        assert parallel.numa_bind is requested
         assert parallel.numa_bind_nodes is nodes
         assert parallel.numa_bind_cpus is cpus
 
