@@ -10,8 +10,6 @@ from vllm.v1.attention.backends.flash_attn import (
     FA4_SM90_FP8_HEAD_SIZES,
     DeviceCapability,
     FlashAttentionBackend,
-    flash_attn_supports_kv_cache_dtype,
-    get_flash_attn_version,
     is_quantized_kv_cache,
 )
 
@@ -36,6 +34,12 @@ class PPUFlashAttentionBackend(FlashAttentionBackend):
         use_mm_prefix: bool,
         device_capability: DeviceCapability,
     ) -> str | None:
+        # The backend may be imported before SAIL rebinds the FA helpers.
+        from vllm.v1.attention.backends.flash_attn import (
+            flash_attn_supports_kv_cache_dtype,
+            get_flash_attn_version,
+        )
+
         if (
             device_capability == DeviceCapability(9, 0)
             and kv_cache_dtype is not None

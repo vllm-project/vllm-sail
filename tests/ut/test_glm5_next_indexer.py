@@ -95,7 +95,16 @@ def installed(modules, request):
         "vllm_sail.attention.backends.glm5_next_indexer",
         PPUGlm5NextIndexerBackend=plugin.PPUGlm5NextIndexerBackend,
     )
-    load_patch("vllm_sail/patch/enhancement/models/glm5_next_indexer.py")
+    patch_path = "vllm_sail/patch/enhancement/models/glm5_next_indexer.py"
+    original = Cache.get_attn_backend
+    patch = load_patch(patch_path)
+    assert Cache.get_attn_backend is patch.get_attn_backend
+    target = (
+        "vllm.models.glm5next.common.attention.Glm5NextIndexerCache.get_attn_backend"
+    )
+    assert Cache.get_attn_backend.__vllm_sail_patch__[target] is original
+    with pytest.raises(RuntimeError, match="already patched"):
+        load_patch(patch_path)
     assert (
         Glm5NextIndexerBackend.get_supported_kernel_block_sizes()
         == UPSTREAM_BLOCK_SIZES
