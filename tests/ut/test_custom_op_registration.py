@@ -135,6 +135,27 @@ def test_ppu_registration_skips_unavailable_glm(operators):
     assert dense.forward_native() == "native"
 
 
+@pytest.mark.upstream_source
+def test_pla_prefill_bare_op_uses_registered_class(
+    operators, modules, upstream_source_root
+):
+    registered, _, _ = operators
+    gdn = modules("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
+    resolve = function(
+        upstream_source_root / "vllm/model_executor/custom_op.py",
+        "maybe_get_oot_by_class",
+        {"op_registry_oot": registered},
+    )
+    bare_op = function(
+        "tests/e2e/gdn/test_gdn_pla_prefill.py",
+        "_bare_op",
+        {"gdn_mod": gdn, "maybe_get_oot_by_class": resolve},
+    )
+    op = bare_op()
+    assert type(op) is registered["ChunkGatedDeltaRule"]
+    assert op.forward_pla() == "pla"
+
+
 @pytest.mark.parametrize(
     "name,mode,kwargs",
     [

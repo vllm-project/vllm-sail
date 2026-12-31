@@ -37,6 +37,7 @@ vllm_sail.register_out_of_tree()
 pytestmark = pytest.mark.ppu
 
 import torch.nn.functional as F
+from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn_mod
 from vllm.platforms import current_platform
 
@@ -226,7 +227,9 @@ def _bare_op() -> gdn_mod.ChunkGatedDeltaRule:
     so the backend selection in ``__init__`` (which needs a live VllmConfig)
     can be skipped entirely.
     """
-    return object.__new__(gdn_mod.ChunkGatedDeltaRule)
+    op_cls = maybe_get_oot_by_class(gdn_mod.ChunkGatedDeltaRule)
+    assert op_cls is not gdn_mod.ChunkGatedDeltaRule, "PPU GDN op was not registered"
+    return object.__new__(op_cls)
 
 
 def _make_gate(mode: str, total: int, num_v_heads: int, rng) -> torch.Tensor:
