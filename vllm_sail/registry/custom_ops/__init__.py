@@ -11,6 +11,12 @@ def register() -> None:
     if not is_ppu(current_platform):
         return
 
+    # GDN and the indexers reuse bodies bound by the enhancement patches.
+    # A direct caller must follow the same category order as the general hook.
+    from vllm_sail.patch import install
+
+    install()
+
     # PPU advertises CUDA. vLLM handles enablement, compilation and accounting
     # before selecting the subclass's forward_cuda or forward_native method.
     # The registry owns the once-per-process guard and partial failure handling.

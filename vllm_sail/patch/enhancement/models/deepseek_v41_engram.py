@@ -38,6 +38,9 @@ def _create_embedding(self, layout, layer_hash_index):
         if int8 or name in (quant.get("fp8_channelwise_layers") or []):
             from vllm_sail.models.deepseek_v41.engram import ChannelwiseEngramEmbedding
 
+            # Standalone model construction can bypass WorkerWrapperBase.
+            # The upstream lookup interprets FP32 row scales as exponent bytes.
+            current_platform.register_triton_kernel_overrides()
             config = vllm_config.engram_config
             # FP8 channelwise keeps the defaults: E4M3 values, no THP packing.
             int8_storage = (

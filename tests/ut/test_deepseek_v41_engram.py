@@ -105,6 +105,7 @@ def patched_engram(modules):
         current_platform=SimpleNamespace(
             is_ppu=lambda: platform.ppu,
             is_device_capability=lambda cap: False,
+            register_triton_kernel_overrides=Mock(),
         ),
     )
     cuda = SimpleNamespace(
@@ -189,7 +190,12 @@ def test_engram_factory_keeps_offload_and_original_layouts(patched_engram, modul
     )
     embedding = kernel.Engram()
     assert embedding._create_embedding(layout, 0) is original
+    register = modules(
+        "vllm.platforms"
+    ).current_platform.register_triton_kernel_overrides
+    register.assert_not_called()
     embedding._create_embedding(layout, 1)
+    register.assert_called_once_with()
     assert calls == [
         ((20, 256, (8, 12)), {"cpu_offload": True, "dp_shared_memory": False})
     ]
