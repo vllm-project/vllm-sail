@@ -5,7 +5,7 @@
 Ports the enablement scope of upstream vLLM PR #70326 to SAIL's first
 milestone: text-only Qwen3.8-Flash-Next, TP=DP=DCP=1, PCP>=2 with expert
 parallelism, eager (``cudagraph_mode=NONE``), BF16 compute and caches.
-Flash-Next supports offline FP8 and optional PLE offload. Qwen4-Max MXFP4
+Flash-Next supports offline FP8 and optional PLE offload. The MXFP4 path
 requires explicit opt-in, a fixed parallel topology and CPU PLE offload.
 Both use BF16 compute and caches.
 

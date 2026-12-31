@@ -564,7 +564,7 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=False,
         description=(
-            "Enable experimental Qwen4-Max MXFP4 inference with PCP8, PP4, "
+            "Enable experimental MXFP4 inference with PCP8, PP4, "
             "expert parallelism and a CPU-offloaded PLE table sharded across PCP ranks."
         ),
     ),

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import ast
 import pathlib
-from types import SimpleNamespace as NS
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -80,7 +80,7 @@ def test_attention_order_keeps_gdn_pcp_between_gdn_and_gdn_decode() -> None:
 
 
 def test_max_ple_shards_before_allocation_and_keeps_global_ids():
-    group = NS(world_size=8)
+    group = SimpleNamespace(world_size=8)
     original = Mock(return_value=None)
     allocate = Mock()
     init = function(
@@ -91,11 +91,13 @@ def test_max_ple_shards_before_allocation_and_keeps_global_ids():
             "use_qwen4_max_pcp": lambda config: enabled,
             "_upstream_ple_init": original,
             "get_pcp_group": lambda: group,
-            "get_tp_group": lambda: NS(world_size=1),
-            "_ngram": NS(PLEVocabParallelEmbedding=NS(__init__=allocate)),
+            "get_tp_group": lambda: SimpleNamespace(world_size=1),
+            "_ngram": SimpleNamespace(
+                PLEVocabParallelEmbedding=SimpleNamespace(__init__=allocate)
+            ),
         },
     )
-    layer, method = NS(), object()
+    layer, method = SimpleNamespace(), object()
     options = dict(embedding_method=method, max_total_tokens=8192, num_ngram_heads=128)
     enabled = False
     init(layer, 64, 8, **options)
@@ -151,6 +153,73 @@ def test_max_keeps_short_pipeline_peers_active():
     assert manager.get_num_tokens_for_dummy_run(8192, 16) >= 15 * 7 + 2 * 506
 
 
+@pytest.mark.parametrize(
+    "partitioned,builder_idx",
+    [(False, None), (True, None), (False, 1)],
+    ids=["non-pcp", "local-pcp", "global-pcp"],
+)
+def test_mamba_metadata_and_replayssm_rows(partitioned, builder_idx) -> None:
+    """The global batch uses builder 1 but has no local PCP partition."""
+    build = Mock(return_value={"gdn": object()})
+    rows = Mock(return_value=[True])
+    upload = Mock()
+    prepare = function(
+        _ENHANCEMENT / "models/qwen4_exp_pcp_worker.py",
+        "prepare_attn",
+        {
+            "CUDAGraphMode": SimpleNamespace(FULL=object()),
+            "torch": SimpleNamespace(
+                bool=bool,
+                from_numpy=lambda x: x,
+                zeros=lambda n, **kwargs: [False] * n,
+            ),
+            "MambaHybridAttnMetadata": SimpleNamespace,
+            "build_attn_metadata": build,
+            "async_tensor_h2d": upload,
+        },
+    )
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=2,
+        query_start_loc=[0, 2],
+        query_start_loc_np=[0, 2],
+        max_query_len=2,
+        seq_lens_cpu_upper_bound=[2],
+        is_prefilling_np=[True],
+        prefill_runs_as_decode_np=None,
+        mamba_prefill_checkpoints=None,
+        seq_lens=[2],
+        dcp_local_seq_lens=None,
+        positions=[0, 1],
+        prompt_lens=[2],
+        pcp=object() if partitioned else None,
+    )
+    state = SimpleNamespace(
+        max_model_len=32,
+        prefix_caching=False,
+        _use_replayssm_trackers=True,
+        _mamba_ctx=SimpleNamespace(replayssm=SimpleNamespace(prefilling_rows=rows)),
+        _is_prefilling_gpu=[False],
+        recoverssm=None,
+    )
+    result = prepare(
+        state,
+        batch,
+        None,
+        (),
+        None,
+        [],
+        None,
+        for_capture=True,
+        metadata_builder_idx=builder_idx,
+    )
+    assert build.call_args.kwargs["pcp_partitioned"] is partitioned
+    assert build.call_args.kwargs["ubatch_idx"] == (builder_idx or 0)
+    rows.assert_called_once_with(result, batch.num_reqs)
+    assert state._replayssm_query_start_loc is batch.query_start_loc
+    upload.assert_called_once_with(rows.return_value, out=state._is_prefilling_gpu)
+
+
 # ---------------------------------------------------------------------------
 # Source contracts (VLLM_SOURCE_ROOT)
 # ---------------------------------------------------------------------------
@@ -163,6 +232,42 @@ def test_max_keeps_short_pipeline_peers_active():
             "ple_embedding_init",
             "models/qwen4_exp/common/ngram_embedding",
             "Qwen4ExpPLEEmbedding.__init__",
+        ),
+        (
+            "models/qwen4_exp_pcp_worker",
+            "check_attention_cp_compatibility",
+            "v1/worker/gpu/cp_utils",
+            "check_attention_cp_compatibility",
+        ),
+        (
+            "models/qwen4_exp_pcp_worker",
+            "prepare_attn",
+            "v1/worker/gpu/model_states/mamba_hybrid",
+            "MambaHybridModelState.prepare_attn",
+        ),
+        (
+            "attention/gdn_pcp",
+            "qwen_gdn_init",
+            "model_executor/layers/mamba/gdn/qwen_gdn_linear_attn",
+            "QwenGatedDeltaNetAttention.__init__",
+        ),
+        (
+            "models/qwen4_exp_pcp",
+            "decoder_layer_forward",
+            "models/qwen4_exp/nvidia/model",
+            "Qwen4ExpDecoderLayer.forward",
+        ),
+        (
+            "models/qwen4_exp_pcp",
+            "model_forward",
+            "models/qwen4_exp/nvidia/model",
+            "Qwen4ExpModel.forward",
+        ),
+        (
+            "models/qwen4_exp_pcp",
+            "conditional_generation_forward",
+            "models/qwen4_exp/nvidia/model",
+            "Qwen4ExpForConditionalGeneration.forward",
         ),
         (
             "models/qwen4_exp_pcp_qsa_prepare",
@@ -259,7 +364,7 @@ def test_model_runner_check_attention_cp_compatibility_is_rebound(
     from vllm_sail.patch.utils import PATCH_MARKER
 
     mr = importlib.import_module("vllm.v1.worker.gpu.model_runner")
-    cp_utils = importlib.import_module("vllm.v1.worker.cp_utils")
+    cp_utils = importlib.import_module("vllm.v1.worker.gpu.cp_utils")
     target = "vllm.v1.worker.gpu.model_runner.check_attention_cp_compatibility"
     fn = mr.check_attention_cp_compatibility
     assert getattr(fn, PATCH_MARKER, {}).get(target) is not None

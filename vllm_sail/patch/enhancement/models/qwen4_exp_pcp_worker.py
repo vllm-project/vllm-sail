@@ -12,7 +12,6 @@ second (global-batch) builder via ``metadata_builder_idx``.
 
 from __future__ import annotations
 
-import sys
 from importlib import import_module
 
 from vllm_sail.models.qwen4_exp.pcp_manager import (
@@ -107,7 +106,7 @@ def create_metadata_builders(
     )
 
 
-_cp_utils = import_module("vllm.v1.worker.cp_utils")
+_cp_utils = import_module("vllm.v1.worker.gpu.cp_utils")
 _upstream_check_attention_cp_compatibility = _cp_utils.check_attention_cp_compatibility
 
 
@@ -178,15 +177,14 @@ def check_attention_cp_compatibility(
 
 
 check_attention_cp_compatibility = patch(
-    "vllm.v1.worker.cp_utils",
+    "vllm.v1.worker.gpu.cp_utils",
     "check_attention_cp_compatibility",
     reason=_REASON,
     remove_when=_REMOVE_WHEN,
 )(bind_body(check_attention_cp_compatibility, _cp_utils))
 
-# model_runner from-imports this name (gpu/model_runner.py:104) and is
-# its sole caller; hand it the patched body too, mirroring the build_attn_metadata
-# consumer rebind below, or the GDN/PLE exemption never reaches the call site.
+# Rebind model_runner's module-level import so its compatibility check sees
+# the GDN/PLE exemption.
 if (
     getattr(_model_runner, "check_attention_cp_compatibility", None)
     is _upstream_check_attention_cp_compatibility
@@ -197,188 +195,6 @@ if (
         reason=_REASON,
         remove_when=_REMOVE_WHEN,
     )(check_attention_cp_compatibility)
-
-_attn_utils = import_module("vllm.v1.worker.gpu.attn_utils")
-_upstream_build_attn_metadata = _attn_utils.build_attn_metadata
-
-
-def build_attn_metadata(
-    attn_groups: list[list[AttentionGroup]],
-    num_reqs: int,
-    num_tokens: int,
-    query_start_loc_gpu: torch.Tensor,
-    query_start_loc_cpu: torch.Tensor,
-    max_query_len: int,
-    seq_lens: torch.Tensor,
-    max_seq_len: int,
-    block_tables: Sequence[torch.Tensor],
-    slot_mappings: torch.Tensor,
-    kv_cache_config: KVCacheConfig,
-    seq_lens_cpu_upper_bound: torch.Tensor | None = None,
-    dcp_local_seq_lens: torch.Tensor | None = None,
-    dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None,
-    positions: torch.Tensor | None = None,
-    is_prefilling: torch.Tensor | None = None,
-    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
-    model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
-    for_cudagraph_capture: bool = False,
-    causal: bool | torch.Tensor | Mapping[int, bool] = True,
-    rswa_prefix_lens: torch.Tensor | None = None,
-    ubatch_idx: int = 0,
-    fast_prefill: FastPrefillBatchMetadata | None = None,
-    req_idx: np.ndarray | None = None,
-    # PPU MODIFICATION: begin
-    metadata_builder_idx: int | None = None,
-    # PPU MODIFICATION: end
-) -> dict[str, Any]:
-    seq_lens = seq_lens[:num_reqs]
-    if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
-        # FULL graphs include inactive padded requests. Their prompt lengths
-        # must be zero, just like the padded sequence lengths and slot mapping.
-        rswa_prefix_lens = torch.nn.functional.pad(
-            rswa_prefix_lens, (0, num_reqs - rswa_prefix_lens.shape[0])
-        )
-    if dcp_local_seq_lens is not None:
-        dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
-    if dcp_local_seq_lens_cpu_upper_bound is not None:
-        dcp_local_seq_lens_cpu_upper_bound = dcp_local_seq_lens_cpu_upper_bound[
-            :num_reqs
-        ]
-    if seq_lens_cpu_upper_bound is not None:
-        seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
-
-    attn_metadata: dict[str, Any] = {}
-    token_to_req_indices: torch.Tensor | None = None
-    # Mamba groups with the same spec and builder differ only in their state
-    # indices (when no detached prefill checkpoints are attached), so later
-    # groups re-gather those from the first group's metadata. Also at capture,
-    # so FULL graphs share the batch-level buffers.
-    cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
-    num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
-    for i in range(num_kv_cache_groups):
-        groups = groups_with_metadata_builders(attn_groups[i])
-        if not groups:
-            continue
-        block_table = block_tables[i]
-        slot_mapping = slot_mappings[i]
-        # Per-group causal for hybrid drafters (mixed SWA/full attention).
-        group_causal = (
-            causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)
-        )
-
-        common_attn_metadata_extra_kwargs = (
-            model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
-            if model_specific_attn_metadata is not None
-            else {}
-        )
-        # Model-specific metadata (e.g. Mamba hybrid) may supply its own
-        # padding-aware is_prefilling, which takes precedence over the default.
-        group_is_prefilling = common_attn_metadata_extra_kwargs.pop(
-            "is_prefilling", is_prefilling
-        )
-        if fast_prefill is not None:
-            common_attn_metadata_extra_kwargs.update(
-                logits_indices_padded=fast_prefill.logits_indices_padded,
-                num_logits_indices=fast_prefill.num_logits_indices,
-                max_logits_per_req=fast_prefill.max_logits_per_req,
-            )
-        common_attn_metadata = CommonAttentionMetadata(
-            query_start_loc=query_start_loc_gpu,
-            query_start_loc_cpu=query_start_loc_cpu,
-            seq_lens=seq_lens,
-            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
-            max_seq_len=max_seq_len,
-            num_reqs=num_reqs,
-            num_actual_tokens=num_tokens,
-            max_query_len=max_query_len,
-            block_table_tensor=block_table,
-            slot_mapping=slot_mapping,
-            causal=group_causal,
-            dcp_local_seq_lens=dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
-            positions=positions,
-            is_prefilling=group_is_prefilling,
-            mm_req_doc_ranges=mm_req_doc_ranges,
-            rswa_prefix_lens=rswa_prefix_lens,
-            req_idx=req_idx,
-            _token_to_req_indices_cache=token_to_req_indices,
-            **common_attn_metadata_extra_kwargs,
-        )
-
-        for attn_group in groups:
-            # PPU MODIFICATION: begin
-            builder_idx = (
-                ubatch_idx if metadata_builder_idx is None else metadata_builder_idx
-            )
-            attn_metadata_builder = attn_group.get_metadata_builder(builder_idx)
-            # PPU MODIFICATION: end
-            reuse_key = None
-            if (
-                attn_metadata_builder.supports_update_block_table
-                and isinstance(attn_group.kv_cache_spec, MambaSpec)
-                and common_attn_metadata.mamba_prefill_checkpoints is None
-            ):
-                reuse_key = (attn_group.kv_cache_spec, type(attn_metadata_builder))
-            if reuse_key in cached_metadata:
-                metadata = attn_metadata_builder.update_block_table(
-                    cached_metadata[reuse_key], block_table, slot_mapping
-                )
-            elif for_cudagraph_capture:
-                metadata = attn_group.build_metadata_for_cudagraph_capture(
-                    # PPU MODIFICATION: begin
-                    common_attn_metadata,
-                    builder_idx,
-                    # PPU MODIFICATION: end
-                )
-            else:
-                attn_metadata_extra_kwargs = (
-                    model_specific_attn_metadata.get_extra_attn_kwargs(
-                        attn_metadata_builder,
-                        num_reqs,
-                    )
-                    if model_specific_attn_metadata is not None
-                    else {}
-                )
-                metadata = attn_group.build_metadata(
-                    # PPU MODIFICATION: begin
-                    common_attn_metadata,
-                    builder_idx,
-                    # PPU MODIFICATION: end
-                    **attn_metadata_extra_kwargs,
-                )
-            if reuse_key is not None and reuse_key not in cached_metadata:
-                cached_metadata[reuse_key] = metadata
-            for layer_name in attn_group.layer_names:
-                attn_metadata[layer_name] = metadata
-        token_to_req_indices = common_attn_metadata._token_to_req_indices_cache
-    return attn_metadata
-
-
-build_attn_metadata = patch(
-    "vllm.v1.worker.gpu.attn_utils",
-    "build_attn_metadata",
-    reason=_REASON,
-    remove_when=_REMOVE_WHEN,
-)(bind_body(build_attn_metadata, _attn_utils))
-
-# Consumers that imported build_attn_metadata by name keep the original
-# reference; hand them the patched body too (the added kwarg is optional).
-for _consumer in (
-    "vllm.v1.worker.gpu.model_states.default",
-    "vllm.v1.worker.gpu.model_states.encoder_decoder",
-    "vllm.v1.worker.gpu.model_states.mamba_hybrid",
-    "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
-    "vllm.v1.worker.gpu.spec_decode.speculator",
-):
-    _module = sys.modules.get(_consumer)
-    if (
-        _module is not None
-        and getattr(_module, "build_attn_metadata", None)
-        is _upstream_build_attn_metadata
-    ):
-        patch(
-            _consumer, "build_attn_metadata", reason=_REASON, remove_when=_REMOVE_WHEN
-        )(build_attn_metadata)
 
 _mamba_hybrid = import_module("vllm.v1.worker.gpu.model_states.mamba_hybrid")
 
@@ -400,6 +216,11 @@ def prepare_attn(
 ) -> dict[str, Any]:
     assert ubatch_idx == 0, "DBO is not supported"
     assert model_specific_attn_metadata is None
+    # PPU MODIFICATION: begin
+    # The upstream builder uses ubatch_idx to select both the metadata builder
+    # and its kernel block table. PCP needs a separate slot for the global batch.
+    builder_idx = ubatch_idx if metadata_builder_idx is None else metadata_builder_idx
+    # PPU MODIFICATION: end
     if cudagraph_mode == CUDAGraphMode.FULL:
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
@@ -469,9 +290,6 @@ def prepare_attn(
         for group_idx, group_id in enumerate(ctx.mamba_group_ids):
             for group in attn_groups[group_id]:
                 # PPU MODIFICATION: begin
-                builder_idx = (
-                    ubatch_idx if metadata_builder_idx is None else metadata_builder_idx
-                )
                 builder = group.get_metadata_builder(builder_idx)
                 # PPU MODIFICATION: end
                 if hasattr(builder, "mamba_aligned_state_indices"):
@@ -516,26 +334,23 @@ def prepare_attn(
         model_specific_attn_metadata=mamba_attn_metadata,
         for_cudagraph_capture=for_capture,
         rswa_prefix_lens=input_batch.prompt_lens,
+        pcp_partitioned=input_batch.pcp is not None,
         # PPU MODIFICATION: begin
-        metadata_builder_idx=metadata_builder_idx,
+        ubatch_idx=builder_idx,
         # PPU MODIFICATION: end
     )
     if self._use_replayssm_trackers:
         self._replayssm_query_start_loc = None
-        mamba_metadata = next(
-            (
-                metadata
-                for metadata in attn_metadata.values()
-                if isinstance(metadata, Mamba2AttentionMetadata)
-            ),
-            None,
-        )
+        ctx = self._mamba_ctx
+        replayssm = None if ctx is None else ctx.replayssm
         # Autotune dummy runs and draft capture can omit Mamba metadata.
-        if mamba_metadata is not None:
+        replayssm_prefilling = (
+            None
+            if replayssm is None
+            else replayssm.prefilling_rows(attn_metadata, num_reqs)
+        )
+        if replayssm_prefilling is not None:
             self._replayssm_query_start_loc = input_batch.query_start_loc
-            replayssm_prefilling = (
-                torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
-            )
             async_tensor_h2d(
                 replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
             )

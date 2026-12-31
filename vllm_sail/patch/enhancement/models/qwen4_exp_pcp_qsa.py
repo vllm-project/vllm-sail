@@ -704,7 +704,13 @@ def owner_init(
         vllm_config,
         config.indexer_budget // config.indexer_compress_ratio,
         config.indexer_compress_ratio,
-        row_width=self.num_kv_heads * 2 * self.head_dim,
+        row_width=self.num_kv_heads
+        * 2
+        * (
+            nvfp4_kv_cache_full_dim(self.head_dim)
+            if self.kv_cache_dtype == "nvfp4"
+            else self.head_dim
+        ),
         kv_cache_dtype=self.kv_cache_dtype,
         device=topk_indices_buffer.device,
     )
@@ -745,7 +751,6 @@ def owner_init(
         # PPU MODIFICATION: begin — no FlashInfer under PCP (PR #70326).
         not self.use_pcp
         # PPU MODIFICATION: end
-        and index_group is None
         and not self.impl.is_nvfp4
         and is_flashinfer_qsa_supported(
             self.kv_cache_torch_dtype,
@@ -758,8 +763,7 @@ def owner_init(
     )
     # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
     # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-    # them take the separate kernels. The fused writer receives an fp8
-    # pointer, which Triton cannot lower below sm_89.
+    # them take the separate kernels. FP8 caches need Triton fp8 support.
     self.use_fused_qsa_prepare = (
         # PPU MODIFICATION: begin — the fused main prepare writes local
         # slots only; PCP writes main K/V at global slots through the
@@ -769,8 +773,8 @@ def owner_init(
         and self.use_fused_qk_norm_rope_gate
         and self.indexer.use_fused_pre_indexer
         and (
-            self.kv_cache_torch_dtype != torch.uint8
-            or current_platform.has_device_capability(89)
+            self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+            or current_platform.supports_fp8()
         )
     )
     # Without a quant config here (BF16, or ModelOpt FP4, which keeps
@@ -854,6 +858,17 @@ def run_qsa(
                 block_size, self.indexer.compress_ratio
             )
             logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+            # Claim the largest split-K partials before the workspace is
+            # locked, so the profiler counts them and runtime never grows it.
+            reserve_qsa_splitk_partials(
+                self.impl.max_splitk_partial_rows(
+                    cfg.scheduler_config.max_num_batched_tokens,
+                    self.indexer.block_topk,
+                    self.indexer.compress_ratio,
+                ),
+                self.num_heads,
+                self.head_dim,
+            )
             if self.flashinfer_qsa_supported:
                 logits_bytes += get_workspace_size(
                     cfg.scheduler_config.max_num_batched_tokens,
@@ -949,8 +964,8 @@ def run_qsa(
             key = key.reshape(-1, self.num_kv_heads, self.head_dim).contiguous()
             value = value.reshape(-1, self.num_kv_heads, self.head_dim).contiguous()
             slot_mapping = global_main_metadata.slot_mapping
-        num_rows = global_main_metadata.num_actual_tokens
         # PPU MODIFICATION: end
+        num_rows = slot_mapping.shape[0]
         self.impl.do_kv_cache_update(
             self, key[:num_rows], value[:num_rows], main_kv_cache, slot_mapping
         )
