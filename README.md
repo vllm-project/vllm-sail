@@ -78,7 +78,7 @@ Prepare the [SAIL environment](docs/getting_started/installation.md), then clone
 and install the plugin:
 
 ```bash
-git clone https://github.com/t-head/vllm-sail.git
+git clone https://github.com/vllm-project/vllm-sail.git
 cd vllm-sail
 python -m pip install -r requirements/build.txt -r requirements/ppu.txt
 python -m pip install --no-build-isolation --no-deps -e .
