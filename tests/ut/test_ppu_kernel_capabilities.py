@@ -225,10 +225,10 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
         compute = function(path, "fused_allreduce_gemma_rms_norm_quant", namespace)
         assert compute(hidden, residual, weight, 1e-6, scale, "fp8") is None
 
-        def norm_quant(value, skip, gamma, eps, actual_scale, nvfp4, write_y):
+        def norm_quant(value, skip, gamma, eps, actual_scale, key, write_y, layout):
             assert value is reduced and skip is residual and gamma is weight
             assert eps == 1e-6 and actual_scale is scale
-            assert nvfp4 == "fp8" and write_y
+            assert key == "fp8" and write_y and layout is None
             calls.append("norm_quant")
             return codes, None, normed
 
@@ -240,7 +240,8 @@ def test_qwen35_real_budget_blocks_flashinfer_and_preserves_norm_fallback(
             source / "models/qwen3_5/nvidia/model.py",
             "Qwen3_5RMSNorm.forward_fused",
             dict(
-                _norm_quant_key=lambda _: "fp8",
+                _norm_quant_spec=lambda _: ("fp8", None),
+                kFp8StaticTensorSym="fp8",
                 kNvfp4Dynamic="nvfp4",
                 kFp8DynamicTokenSym="dynamic_fp8",
                 kFp8Dynamic128Sym="block_fp8",
@@ -463,6 +464,7 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
         "kimi_k3_triton_warmup": lambda worker: None,
         "watermark_sample_warmup": lambda worker: None,
         "qwen4_exp_qsa_triton_warmup": lambda worker: None,
+        "triton_moe_warmup": lambda worker: None,
         "_warmup_bf16x3_router_gemm": lambda model, tokens: None,
         "_warmup_ll_bf16_router_gemm": lambda model: None,
         "_warmup_gemm_rs_ar": lambda: None,
@@ -1382,7 +1384,7 @@ def test_pla_prefill_preserves_dense_state_contract(
     def legacy_kernel(*, output_final_state):
         return state if output_final_state else None
 
-    def kernel(*, output_final_state, is_inference=True):
+    def kernel(*, output_final_state, is_inference=True, raw_cu_seqlens=None):
         # PLA 1.2 returns an empty tensor for both settings in inference mode.
         if is_inference:
             return ()
@@ -1393,10 +1395,13 @@ def test_pla_prefill_preserves_dense_state_contract(
         chunk_gated_delta_rule_fwd=legacy_kernel if legacy else kernel,
     )
     modules("pla.prefill.flashqla.ops", SUPPORTED_HEAD_CONFIGS=frozenset({(8, 4)}))
+    assert resolver.pla_prefill_supports_raw_cu_seqlens() is (not legacy)
     fwd = resolver.get_sail_cuda_pla_prefill_fwd()
     assert fwd(output_final_state=True) is state
     assert fwd(output_final_state=False) is None
     assert resolver.get_sail_cuda_pla_prefill_fwd() is fwd
+    env.VLLM_SAIL_USE_PLA = False
+    assert not resolver.pla_prefill_supports_raw_cu_seqlens()
 
 
 @pytest.mark.parametrize(

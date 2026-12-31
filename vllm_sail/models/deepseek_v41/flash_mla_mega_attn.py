@@ -267,7 +267,7 @@ def _mxfp8_kv_view(cache: torch.Tensor) -> torch.Tensor:
     return cache.view(torch.float8_e4m3fn) if cache.dtype == torch.uint8 else cache
 
 
-def _call_fused(entry: str, **kwargs):
+def _call_fused(entry: str, *, metadata_inputs=None, **kwargs):
     """Call a fused entry point, naming the wheel requirement on a format error.
 
     A pre-PR#59 wheel hard-checks ``num_per_channels == 32`` and reports only
@@ -275,7 +275,36 @@ def _call_fused(entry: str, **kwargs):
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
     try:
-        return getattr(_fused_api(), entry)(**kwargs)
+        api = _fused_api()
+        # Only floating-point decode supplies these inputs. Integer KV can
+        # have identical record widths but must keep its own dispatch.
+        float_decode = entry == "decode" and metadata_inputs is not None
+        if float_decode and ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT:
+            from .fused_decode_metadata import decode_fp4_direct, fp4_direct_requested
+
+            if fp4_direct_requested(kwargs):
+                return decode_fp4_direct(api, **kwargs)
+        if float_decode and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE:
+            if getattr(api, "DECODE_METADATA_ABI", None) != 1:
+                logger.warning_once(
+                    "Fused attention metadata reuse requires FlashMLA metadata "
+                    "ABI 1; using uncached decode with the installed wheel."
+                )
+                return api.decode(**kwargs)
+
+            from vllm.forward_context import get_forward_context
+
+            from .fused_decode_metadata import decode_with_cached_metadata
+
+            layer, flashmla_metadata, swa_metadata = metadata_inputs
+            return decode_with_cached_metadata(
+                api,
+                get_forward_context(),
+                id(layer),
+                layer._decode_metadata_source_key(flashmla_metadata, swa_metadata),
+                **kwargs,
+            )
+        return getattr(api, entry)(**kwargs)
     except RuntimeError as exc:
         if kwargs.get("num_per_channels", 0) < 0 and "num_per_channels" in str(exc):
             raise RuntimeError(
@@ -771,7 +800,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 "raise the SWA packed block-stride alignment to "
                 "lcm(528,288)=3168, which can make the H64 packed decode fast "
                 "path ineligible (it requires stride_kv_s_kv == "
-                "page_block_size*528). Verify accuracy and decode latency separately for the current weight configuration."
+                "page_block_size*528). Mixed-width page padding is supported "
+                "by the H64 generic direct kernel. Verify accuracy and decode "
+                "latency separately for the current weight configuration."
             )
         if _per_token_scale():
             logger.warning_once(
@@ -1320,6 +1351,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
         out_data, out_sf, _lse = _call_fused(
             "decode",
+            metadata_inputs=(self, flashmla_metadata, swa_metadata),
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
             token_positions=positions_int32,
@@ -1344,6 +1376,23 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # may differ per alignment, copy_ handles that element-wise).
         self._store_attn_output(out, out_data, out_sf)
 
+    def _decode_metadata_source_key(self, flashmla_metadata, swa_metadata):
+        """Identify the inputs that produce this layer's compressed lengths."""
+        if self.compress_ratio == 0:
+            return None
+        from .fused_decode_metadata import tensor_key
+
+        return (
+            self.index_source_layer_id,
+            self.kv_source_layer_id,
+            tensor_key(self.topk_indices_buffer),
+            tensor_key(swa_metadata.token_to_req_indices),
+            tensor_key(swa_metadata.is_valid_token),
+            tensor_key(flashmla_metadata.block_table),
+            flashmla_metadata.block_size // self.compress_ratio,
+            swa_metadata.num_decodes,
+        )
+
     def _forward_prefill_mega(
         self,
         q: torch.Tensor,
@@ -1356,8 +1405,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
 
         Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        workspace and index combining); only the kernel call and the output
-        handling are PPU-specific.
+        workspace and index combining). Consumers of the same KV source can
+        share compressed columns outside piecewise graphs. SWA columns are
+        layer-local and are always refreshed.
         """
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
@@ -1387,26 +1437,68 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
-        for chunk_start, chunk_end, chunk_n, chunk_m in chunk_plan:
+        index_specs = (
+            ((self.max_num_batched_tokens, combined_topk), torch.int32),
+            ((self.max_num_batched_tokens,), torch.int32),
+        )
+        get_retained = getattr(workspace_manager, "get_retained", None)
+        forward_key = None
+        if not swa_only and get_retained is not None:
+            from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
+
+            # Captured kernels between eager attention calls can overwrite the
+            # workspace tail on replay without calling get_simultaneous().
+            if not in_piecewise_cudagraph():
+                # Metadata and paged-cache addresses can repeat across steps.
+                forward_key = get_forward_context().additional_kwargs.setdefault(
+                    "vllm_sail.dsv41.prefill_kv", object()
+                )
+        for chunk in chunk_plan:
+            chunk_start, chunk_end, chunk_n, chunk_m = chunk
             chunk_size = chunk_end - chunk_start
-            kv_ws, idx_ws, lens_ws = workspace_manager.get_simultaneous(
-                ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16),
-                ((self.max_num_batched_tokens, combined_topk), torch.int32),
-                ((self.max_num_batched_tokens,), torch.int32),
-            )
+            kv_spec = ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16)
+            intact = False
+            if forward_key is None:
+                kv_ws, idx_ws, lens_ws = workspace_manager.get_simultaneous(
+                    kv_spec, *index_specs
+                )
+            else:
+                assert flashmla_metadata is not None
+                idx_ws, lens_ws = workspace_manager.get_simultaneous(*index_specs)
+                # The inherited warmup reserves KV plus index scratch side by
+                # side. Put KV at the tail, away from small intervening scratch
+                # requests; the manager detects overwrite, growth and lane /
+                # microbatch changes. Retain only the latest source and chunk,
+                # so multi-chunk batches do not grow memory with context length.
+                kv_ws, intact = get_retained(
+                    (
+                        forward_key,
+                        self.compressed_cache_prefix,
+                        self.compress_ratio,
+                        flashmla_metadata.block_size,
+                        tuple(chunk),
+                        q.shape[-1],
+                    ),
+                    *kv_spec,
+                )
             if not swa_only:
                 assert flashmla_metadata is not None
-                dequantize_and_gather_k_cache(
-                    kv_ws[:chunk_size, :chunk_n],
-                    self._compressed_kv_cache(),
-                    seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
-                    gather_lens=None,
-                    block_table=flashmla_metadata.block_table[num_decodes:][
-                        chunk_start:chunk_end
-                    ],
-                    block_size=flashmla_metadata.block_size // self.compress_ratio,
-                    offset=0,
-                )
+                # Sources and the first local reader of a pipeline replica
+                # must refresh new rows. Older vLLM only marks sources.
+                if not intact or getattr(
+                    self, "always_gathers_compressed_kv", self.is_kv_source
+                ):
+                    dequantize_and_gather_k_cache(
+                        kv_ws[:chunk_size, :chunk_n],
+                        self._compressed_kv_cache(),
+                        seq_lens=seq_lens[chunk_start:chunk_end] // self.compress_ratio,
+                        gather_lens=None,
+                        block_table=flashmla_metadata.block_table[num_decodes:][
+                            chunk_start:chunk_end
+                        ],
+                        block_size=flashmla_metadata.block_size // self.compress_ratio,
+                        offset=0,
+                    )
             dequantize_and_gather_k_cache(
                 kv_ws[:chunk_size],
                 self.swa_cache_layer.kv_cache,

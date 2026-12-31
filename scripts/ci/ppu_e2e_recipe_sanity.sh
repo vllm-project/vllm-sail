@@ -28,6 +28,12 @@ MODEL_ID="${MODEL_ID:?MODEL_ID is required}"
 RECIPE_PATH="${RECIPE_PATH:?RECIPE_PATH is required}"
 POLICY_PATH="${POLICY_PATH:?POLICY_PATH is required}"
 TIER="${TIER:-fast_sanity}"
+if [[ "$TIER" == fast_sanity && "${REQUIRE_PR_ARTIFACT:-}" == true ]]; then
+    # The cache wrapper signals the entire recipe process group. Defer shell
+    # exit until the foreground runner has stopped its separate server group.
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+fi
 VARIANT="${VARIANT:-}"
 PRESET="${PRESET:-}"
 LAYER_MODE="${LAYER_MODE:-auto}"
@@ -59,6 +65,7 @@ verified_wheels="$(python -IB - "${ROOT_DIR}" "${CI_SCRIPT_DIR}" "${WHEELS_DIR}"
     "${PPU_CI_RUNTIME_IMAGE_ID:-}" <<'PY'
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -174,6 +181,10 @@ try:
             ),
         ],
     }
+    if tier == "fast_sanity" and os.environ.get("PPU_CI_RECIPE_NODES", "1") != "1":
+        provenance["runner_sources"].append(
+            source_record("scripts/ci/ppu_fast_sanity_cluster.py")
+        )
     if manifest is not None:
         provenance["commits"] = {name: manifest["commits"][name] for name in ("vllm", "vllm-sail")}
         provenance["wheels"] = manifest["wheels"]
@@ -361,6 +372,10 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 model_id, catalog_path, output_path = sys.argv[1:]
+if draft_id := os.environ.get("DRAFT_MODEL_ID"):
+    draft = Path(snapshot_download(repo_id=draft_id, local_files_only=True))
+    if not (draft / "config.json").is_file():
+        raise SystemExit("Missing offline draft configuration")
 try:
     snapshot_download(repo_id=model_id, local_files_only=True)
 except LocalEntryNotFoundError:

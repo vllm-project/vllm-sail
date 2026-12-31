@@ -14,32 +14,32 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
             "$1" != */ && "$1" != *//* && "$1/" != *'/../'* && "$1/" != *'/./'* ]]
     }
 
-    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
-        [[ "${MODEL_ID:-}" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$MODEL_ID" != *..* ]] || {
+    cache_for_model() {
+        local id=$1
+        [[ "$id" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$ && "$id" != *..* ]] || {
             echo 'Invalid mount probe input' >&2
             exit 2
         }
-        model_cache="$hf_home/hub/models--${MODEL_ID//\//--}"
+        printf '%s/hub/models--%s' "$hf_home" "${id//\//--}"
+    }
+
+    draft_cache=''
+    if [[ "$mode" == recipe-mount-probe || ( "$mode" == recipe-fast-mounts && "${PR_CANDIDATE:-}" == true ) ]]; then
+        model_cache=$(cache_for_model "${MODEL_ID:-}")
+        if [[ -n "${DRAFT_MODEL_ID:-}" ]]; then
+            draft_cache=$(cache_for_model "$DRAFT_MODEL_ID")
+            [[ "$draft_cache" != "$model_cache" ]] || exit 2
+        fi
     fi
 
-    # Only the trusted probe has the full read-only dataset mount. It emits
-    # the extra checkpoint path, if needed, into the private worker log.
-    if [[ "$mode" == recipe-mount-probe ]]; then
-        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
-            echo 'Invalid mount probe input' >&2
-            exit 2
-        }
-        rev=''
-        catalog_only=false
-        if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
-            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
-            exit 2
-        fi
+    # cluster-run mounts NAS roots read-only. The trusted probe resolves
+    # target and draft checkpoint mounts before candidate code is staged.
+    probe_snapshot() {
+        local model_cache=$1 rev='' snapshot catalog_only=false valid_revision=false
         # Local Hub snapshots may use a single-component alias instead of a SHA.
         { IFS= read -r rev < "$model_cache/refs/main" || true; } 2>/dev/null
         rev="${rev#"${rev%%[![:space:]]*}"}"
         rev="${rev%"${rev##*[![:space:]]}"}"
-        valid_revision=false
         if [[ "$rev" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ && "$rev" != *..* ]]; then
             valid_revision=true
         fi
@@ -53,7 +53,8 @@ if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == re
                     exit 2
                 fi
             fi
-        elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && ! -e "$model_cache" && ! -L "$model_cache" ]]; then
+        elif [[ "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_810e && "$model_cache" != "$draft_cache" &&
+                ! -e "$model_cache" && ! -L "$model_cache" ]]; then
             catalog_only=true
             SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
             if ! snapshot=$(python3 -I -B - "$MODEL_ID" "${dataset_root}/checkpoints" "${SCRIPT_DIR}/ppu_recipe_810e_checkpoints.json" <<'PY'
@@ -120,9 +121,38 @@ PY
         if [[ "${TIER:-}" == fast_sanity && "$catalog_only" == true ]]; then
             snapshot="catalog:$snapshot"
         fi
+        printf '%s' "$snapshot"
+    }
+
+    if [[ "$mode" == recipe-mount-probe ]]; then
+        [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ ]] || {
+            echo 'Invalid mount probe input' >&2
+            exit 2
+        }
+        if [[ ! -d "$hf_home" || ( "${TIER:-}" != fast_sanity && ! -d "$gsm" ) ]]; then
+            echo 'HF cache or GSM8K directory is unavailable in the mount probe' >&2
+            exit 2
+        fi
+        snapshot=$(probe_snapshot "$model_cache")
+        if [[ -n "$draft_cache" ]]; then
+            [[ "${TIER:-}" == fast_sanity ]] || exit 2
+            draft_snapshot=$(probe_snapshot "$draft_cache")
+            printf 'PPU_RECIPE_DRAFT_MOUNT %s %s\n' "$ART_NONCE" "$draft_snapshot"
+        fi
         printf 'PPU_RECIPE_MOUNT %s %s\n' "$ART_NONCE" "$snapshot"
         exit 0
     fi
+
+    read_mount() {
+        local prefix="[worker-0] $1 ${ART_NONCE} " snapshot
+        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
+            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
+            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "${snapshot#catalog:}"; }; then
+            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
+            exit 2
+        fi
+        printf '%s' "$snapshot"
+    }
 
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
     [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
@@ -130,13 +160,7 @@ PY
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
         log_file="${MOUNT_LOG_DIR:?}/${MOUNT_JOB_NAME}/monitor.log"
-        prefix="[worker-0] PPU_RECIPE_MOUNT ${ART_NONCE} "
-        if [[ ! -f "$log_file" || -L "$log_file" ]] ||
-            ! snapshot=$(awk -v prefix="$prefix" 'index($0, prefix) == 1 {sub(/\r$/, ""); print substr($0, length(prefix) + 1)}' "$log_file" | sort -u) ||
-            { [[ "$snapshot" != - ]] && ! valid_checkpoint_path "${snapshot#catalog:}"; }; then
-            echo 'Missing or invalid scoped PR model mounts from the probe' >&2
-            exit 2
-        fi
+        snapshot=$(read_mount PPU_RECIPE_MOUNT)
         if [[ "$mode" == recipe-fast-mounts ]]; then
             volumes="${dg_cache_root}:${dg_cache_root}:ro"
             if [[ "$snapshot" == catalog:* ]]; then
@@ -151,6 +175,23 @@ PY
         if [[ "$snapshot" != - ]]; then
             volumes+=",${snapshot}:${snapshot}:ro"
         fi
+        if [[ -n "$draft_cache" ]]; then
+            draft_snapshot=$(read_mount PPU_RECIPE_DRAFT_MOUNT)
+            [[ "$draft_snapshot" != catalog:* ]] || exit 2
+            volumes+=",${draft_cache}:${draft_cache}:ro"
+            if [[ "$draft_snapshot" != - && "$draft_snapshot" != "$snapshot" ]]; then
+                volumes+=",${draft_snapshot}:${draft_snapshot}:ro"
+            fi
+        fi
+    fi
+    # Only M890 multi-node workers require the IMEX and RDMA device directories.
+    # A missing read-only hostPath would prevent the pod from starting on 810E.
+    if [[ "$mode" == recipe-fast-mounts && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+          "${PPU_CI_RECIPE_NODES:-1}" =~ ^[2-4]$ ]]; then
+        for device_dir in /dev/alixpu-caps-imex-channels /dev/infiniband; do
+            volumes+=",${device_dir}:${device_dir}:ro"
+        done
+        printf 'm890_multinode=true\n' >> "${GITHUB_OUTPUT:?}"
     fi
     for value in "$dataset_root" "$dg_cache_root" "$volumes"; do
         printf '::add-mask::%s\n' "$value"
@@ -199,6 +240,18 @@ if [[ ! "${PPU_CI_DEVICE_COUNT}" =~ ^[1-9][0-9]?$ ]] ||
     (( PPU_CI_DEVICE_COUNT > max_device_count )); then
     echo "PPU_CI_DEVICE_COUNT must be between 1 and ${max_device_count}" >&2
     exit 2
+fi
+if [[ "$mode" == recipe-sanity && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
+    [[ "${TIER:-}" == fast_sanity && "${PPU_CI_RECIPE_HARDWARE:-}" == zhenwu_m890 &&
+       "$PPU_CI_RECIPE_NODES" =~ ^[2-4]$ && "${NNODES:-}" == "$PPU_CI_RECIPE_NODES" &&
+       "${NPROC_PER_NODE:-}" == "$PPU_CI_DEVICE_COUNT" &&
+       "${NODE_RANK:-}" =~ ^[0-3]$ && "$NODE_RANK" -lt "$NNODES" &&
+       -n "${MASTER_ADDR:-}" && -n "${MASTER_PORT:-}" ]] || {
+        echo 'Invalid multi-node Fast Sanity allocation' >&2
+        exit 2
+    }
+    export PCCL_MNNVL_ENABLE=1
+    printf 'Fast Sanity worker %s/%s: PCCL_MNNVL_ENABLE=%s\n' "$NODE_RANK" "$NNODES" "$PCCL_MNNVL_ENABLE"
 fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
@@ -491,7 +544,10 @@ PY
     fi
     exit "${code}"
 }
-trap cleanup_and_pack EXIT
+# The multi-node runner gathers worker diagnostics on rank zero.
+if [[ "$mode" != recipe-sanity || "${PPU_CI_RECIPE_NODES:-1}" == 1 || "$NODE_RANK" == 0 ]]; then
+    trap cleanup_and_pack EXIT
+fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -619,6 +675,7 @@ if [[ -n "${candidate_vllm_commit}" ]]; then
     export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${candidate_vllm_commit}"
 fi
 
+dg_cache_helper=""
 prepare_recipe_environment() {
     dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
     dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
@@ -635,17 +692,29 @@ if not actual or any(capability != expected for capability in actual):
 PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
+    local dg_access=writable dg_selector
     if [[ "$mode" == recipe-sanity && "${TIER:-fast_sanity}" == fast_sanity &&
           "$PPU_CI_REQUIRE_PR_ARTIFACT" == true ]]; then
+        dg_access=read-only
+    fi
+    # Inspect the image's installed package metadata from the trusted entrypoint.
+    dg_selector="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache_path.py"
+    dg_cache_root="$(python -I -B "$dg_selector" "$dg_access" "$dg_cache_root")"
+    if [[ "$dg_access" == read-only ]]; then
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
-        # A timed-out seed leaves only complete kernels in the writable tree.
-        local cache script_dir
-        script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+        # Stage the entire cache folder before publishing it in the pod.
+        local cache seed_rc=0 seed_timeout_s=180
+        dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        timeout 10s python3 -IS "$script_dir/ppu_k8s_dgcache.py" "$dg_cache_root" "$cache" || true
+        timeout -k 2s "${seed_timeout_s}s" python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        case "$seed_rc" in
+            0) ;;
+            124|137) echo "[dgcache] seed deadline exceeded limit_s=$seed_timeout_s exit=$seed_rc" >&2 ;;
+            *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
+        esac
         rm -rf -- "$cache/pending_dir"
         dg_cache_root="$cache/warm"
     fi
@@ -714,7 +783,23 @@ case "${mode}" in
             # Keep the artifact packer outside the workload's signal group.
             recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
         fi
-        "${recipe_command[@]}"
+        if [[ -n "$dg_cache_helper" ]]; then
+            # Bash defers traps for a foreground command. Use wait so a signal
+            # sent only to the entrypoint reaches the wrapper before packing.
+            stop_recipe() {
+                trap '' TERM INT
+                kill -s "$1" "$recipe_pid" 2>/dev/null || true
+                wait "$recipe_pid" || true
+                exit "$2"
+            }
+            python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}" &
+            recipe_pid=$!
+            trap 'stop_recipe TERM 143' TERM
+            trap 'stop_recipe INT 130' INT
+            wait "$recipe_pid"
+        else
+            "${recipe_command[@]}"
+        fi
         ;;
     ppu-probe-bisect)
         [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
