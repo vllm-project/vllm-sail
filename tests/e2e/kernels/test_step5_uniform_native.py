@@ -307,7 +307,9 @@ def _check_stock_graphs():
     from vllm.platforms import current_platform
     from vllm.plugins import load_general_plugins
 
-    assert current_platform.is_ppu()
+    from vllm_sail.platform_utils import is_ppu
+
+    assert is_ppu(current_platform)
     load_general_plugins()
     from vllm.compilation.cuda_graph import CUDAGraphWrapper
     from vllm.config import (

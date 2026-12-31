@@ -21,12 +21,13 @@ def check_runtime(cards):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
     sites = {Path(sysconfig.get_path(k)).resolve() for k in ("purelib", "platlib")}
     for package in (vllm, vllm_sail):
         if not sites.intersection(Path(package.__file__).resolve().parents):
             raise RuntimeError(f"Expected an installed wheel for {package.__name__}")
-    platform_ok = current_platform.is_ppu() if cards else current_platform.is_cpu()
+    platform_ok = is_ppu(current_platform) if cards else current_platform.is_cpu()
     if not platform_ok or torch.cuda.device_count() != cards:
         raise RuntimeError("Unexpected reuse platform or device visibility")
 

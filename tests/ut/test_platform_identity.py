@@ -165,6 +165,14 @@ def test_ppu_identity_exists_before_general_patches(platform_classes):
 
 
 def test_platform_helper_resolves_current_platform_lazily(platform_classes, modules):
+    class UnspecifiedPlatform:
+        device_type = ""
+
+        def __getattr__(self, name):
+            pytest.fail(f"Unexpected platform fallback for {name}")
+
+    assert not is_ppu(UnspecifiedPlatform())
+
     class CUDA:
         device_name = "cuda"
 

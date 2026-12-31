@@ -73,7 +73,9 @@ class TestHggcAllocator(unittest.TestCase):
         from vllm.device_allocator.sleep_mode_backend import CuMemBackend
         from vllm.platforms import current_platform
 
-        self.assertTrue(current_platform.is_ppu())
+        from vllm_sail.platform_utils import is_ppu
+
+        self.assertTrue(is_ppu(current_platform))
         self.assertTrue(current_platform.is_cumem_allocator_available())
         torch = self.torch
         allocator = get_mem_allocator_instance()

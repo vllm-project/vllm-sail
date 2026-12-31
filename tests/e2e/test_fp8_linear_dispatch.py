@@ -31,7 +31,9 @@ def test_fp8_linear_scale_granularity(activation_key, weight_key, with_bias):
     from vllm.model_executor.layers.quantization.utils import quant_utils
     from vllm.platforms import current_platform
 
-    assert current_platform.is_ppu()
+    from vllm_sail.platform_utils import is_ppu
+
+    assert is_ppu(current_platform)
     tokens, outputs, hidden = 7, 128, 256
     generator = torch.Generator().manual_seed(31)
     # Integer inputs remain exact after E4M3 quantization with a 2/448 scale.

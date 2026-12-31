@@ -264,10 +264,11 @@ import torch
 import vllm
 import vllm_sail
 from vllm.platforms import current_platform
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.compat import check_vllm_compatibility
 
 check_vllm_compatibility(force=True, strict=True)
-assert current_platform.is_ppu(), f"expected PPU platform, got {current_platform}"
+assert is_ppu(current_platform), f"expected PPU platform, got {current_platform}"
 assert torch.cuda.is_available(), "PPU device required"
 
 results_dir, skip_wheel_install, image_digest, image_id = sys.argv[1:5]

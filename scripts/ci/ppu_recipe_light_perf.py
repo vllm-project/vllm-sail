@@ -537,12 +537,14 @@ def _prepare_benchmark(args):
     from vllm.benchmarks.forward.shapes import parse_case
     from vllm.platforms import current_platform
 
+    from vllm_sail.platform_utils import is_ppu
+
     output = args.results_dir
     output.mkdir(parents=True, exist_ok=True)
     policy = _load_yaml(args.policy)
     resolved = _resolve_benchmark(args)
     groups = policy["tiers"]["light_perf"].get("groups")
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         raise ValueError("Lightweight performance regression requires a PPU platform")
     devices = [
         torch.cuda.get_device_name(rank) for rank in range(torch.cuda.device_count())

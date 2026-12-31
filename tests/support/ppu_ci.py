@@ -66,7 +66,9 @@ def inspect_runtime(isolated, checkout, requires):
         "effective PLA startup flag is not True",
     )
     torch = modules["torch"]
-    require(modules["vllm.platforms"].current_platform.is_ppu(), "not on PPU platform")
+    from vllm_sail.platform_utils import is_ppu
+
+    require(is_ppu(modules["vllm.platforms"].current_platform), "not on PPU platform")
     require(
         torch.cuda.is_available() and torch.cuda.device_count() == 1,
         "requires one available PPU device",

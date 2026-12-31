@@ -86,9 +86,10 @@ def runtime_environment(device: str = "810e", catalog_path: Path = CATALOG) -> d
 
     import vllm_sail
     from vllm_sail.compat import check_vllm_compatibility
+    from vllm_sail.platform_utils import is_ppu
 
     check_vllm_compatibility(force=True, strict=True)
-    if not current_platform.is_ppu() or not torch.cuda.is_available():
+    if not is_ppu(current_platform) or not torch.cuda.is_available():
         raise RuntimeError("sanity requires the PPU platform and a real device")
     for module in (vllm, vllm_sail):
         if "site-packages" not in Path(module.__file__).parts:
