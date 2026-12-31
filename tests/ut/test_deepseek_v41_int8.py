@@ -91,7 +91,6 @@ def installed(monkeypatch, patch_utils_module):
         return call
 
     platform = types.SimpleNamespace(ppu=True, capability=(8, 0))
-    platform.register_triton_kernel_overrides = lambda: None
     platform.is_ppu = lambda: platform.ppu
     platform.is_device_capability = lambda cap: cap == platform.capability
     module("vllm.platforms", current_platform=platform)

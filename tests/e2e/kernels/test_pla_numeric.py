@@ -53,6 +53,7 @@ from vllm.platforms import current_platform  # noqa: E402
 if not current_platform.is_ppu():
     pytest.skip("requires a PPU platform (is_ppu() is False)", allow_module_level=True)
 
+from vllm.model_executor.custom_op import maybe_get_oot_by_class  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
     ChunkGatedDeltaRule,
     _pla_prefill_supported,
@@ -72,6 +73,7 @@ from vllm_sail.attention import pla_decode, pla_kda, pla_prefill  # noqa: E402
 
 pytestmark = pytest.mark.ppu
 
+GDN_OP = maybe_get_oot_by_class(ChunkGatedDeltaRule)
 DEVICE = torch.device("cuda")
 
 # GDN head configuration: H key/query heads shared by HV value heads (GQA-style
@@ -163,12 +165,8 @@ def native_kernels():
 
     assert pla_decode.get_sail_cuda_pla_k_last() is not None, _NO_PLA
     assert pla_decode.get_sail_cuda_pla_k_last_packed() is not None, _NO_PLA
-    # The prefill routing hooks are patched in by vllm_sail; if the patch did
-    # not land, the dispatch assertions below would silently test upstream.
-    assert hasattr(ChunkGatedDeltaRule, "forward_pla"), (
-        "ChunkGatedDeltaRule.forward_pla was not patched in by "
-        "vllm_sail.register_out_of_tree()"
-    )
+    assert GDN_OP is not ChunkGatedDeltaRule, "PPU GDN op was not registered"
+    assert callable(GDN_OP.forward_pla)
     assert callable(_pla_prefill_supported)
     assert callable(_resolve_gdn_prefill_backend)
 
@@ -483,7 +481,7 @@ def test_forward_pla_requires_prenormalised_qk() -> None:
     """``forward_pla`` refuses to double-normalise q/k."""
     inp = _decode_inputs(1, 4, 128, seed=7)
     with pytest.raises(AssertionError, match="l2-normalized"):
-        ChunkGatedDeltaRule.forward_pla(
+        GDN_OP.forward_pla(
             None,
             inp.q,
             inp.k,
@@ -773,7 +771,7 @@ def _prefill_inputs(total: int, num_seqs: int, head_dim: int, seed: int):
 def test_gdn_prefill_native_matches_golden(total: int, num_seqs: int) -> None:
     """The Triton/FLA prefill kernel against the fp32 chunk golden."""
     inp = _prefill_inputs(total, num_seqs, 128, seed=7000 + total + num_seqs)
-    out, final_state = ChunkGatedDeltaRule.forward_native(
+    out, final_state = GDN_OP.forward_native(
         None,
         q=inp.q,
         k=inp.k,
@@ -822,7 +820,7 @@ def test_gdn_prefill_pla_matches_golden(total: int, num_seqs: int) -> None:
         return (xf * torch.rsqrt((xf * xf).sum(-1, keepdim=True) + 1e-6)).to(x.dtype)
 
     q, k = l2norm(inp.q).contiguous(), l2norm(inp.k).contiguous()
-    out, final_state = ChunkGatedDeltaRule.forward_pla(
+    out, final_state = GDN_OP.forward_pla(
         None,
         q,
         k,
