@@ -47,7 +47,7 @@ from vllm_sail.patch.enhancement import models  # noqa: F401
 # Shapes the fused attention's load-time permutation for per-channel scales;
 # must follow `models` (which imports the same upstream module).
 from vllm_sail.patch.enhancement import deepseek_v41_fused_layout  # noqa: F401
-from vllm_sail.patch.enhancement import mxfp4
+from vllm_sail.patch.enhancement import mxfp4, nvfp4
 from vllm_sail.patch.enhancement import residual  # noqa: F401
 
 # Leaf-style modules (like residual/): define their replacements without vLLM
@@ -59,6 +59,7 @@ deep_gemm_int8_profiling_warmup.install()
 fused_moe_ppu.install()
 mega_moe.install()
 mxfp4.install()
+nvfp4.install()
 
 # After generic quantization adapters, before runtime calls consume tuned configs.
 from vllm_sail.patch.enhancement import triton_moe  # noqa: F401
