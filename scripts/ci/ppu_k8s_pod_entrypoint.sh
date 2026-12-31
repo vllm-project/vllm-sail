@@ -675,6 +675,7 @@ if [[ -n "${candidate_vllm_commit}" ]]; then
     export VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT="${candidate_vllm_commit}"
 fi
 
+dg_cache_helper=""
 prepare_recipe_environment() {
     dataset_root="${PPU_CI_DATASET_ROOT:-${dataset_root}}"
     dg_cache_root="${PPU_CI_DG_CACHE_DIR:-${dg_cache_root}}"
@@ -696,12 +697,17 @@ PY
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
-        # A timed-out seed leaves only complete kernels in the writable tree.
-        local cache script_dir
-        script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+        # Stage the entire cache folder before publishing it in the pod.
+        local cache seed_rc=0 seed_timeout_s=180
+        dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
-        timeout 10s python3 -IS "$script_dir/ppu_k8s_dgcache.py" "$dg_cache_root" "$cache" || true
+        timeout -k 2s "${seed_timeout_s}s" python3 -IS "$dg_cache_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        case "$seed_rc" in
+            0) ;;
+            124|137) echo "[dgcache] seed deadline exceeded limit_s=$seed_timeout_s exit=$seed_rc" >&2 ;;
+            *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
+        esac
         rm -rf -- "$cache/pending_dir"
         dg_cache_root="$cache/warm"
     fi
@@ -770,7 +776,23 @@ case "${mode}" in
             # Keep the artifact packer outside the workload's signal group.
             recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
         fi
-        "${recipe_command[@]}"
+        if [[ -n "$dg_cache_helper" ]]; then
+            # Bash defers traps for a foreground command. Use wait so a signal
+            # sent only to the entrypoint reaches the wrapper before packing.
+            stop_recipe() {
+                trap '' TERM INT
+                kill -s "$1" "$recipe_pid" 2>/dev/null || true
+                wait "$recipe_pid" || true
+                exit "$2"
+            }
+            python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}" &
+            recipe_pid=$!
+            trap 'stop_recipe TERM 143' TERM
+            trap 'stop_recipe INT 130' INT
+            wait "$recipe_pid"
+        else
+            "${recipe_command[@]}"
+        fi
         ;;
     ppu-probe-bisect)
         [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {

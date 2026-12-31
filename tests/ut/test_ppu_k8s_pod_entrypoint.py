@@ -429,9 +429,11 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     ckpt_root = tmp_path / "checkpoints"
     ckpt_root.mkdir()
     dg_cache = tmp_path / "dg_cache"
-    dg_cache.mkdir()
-    (dg_cache / "warm").write_text("shared")
-    (dg_cache / "alias").symlink_to(dg_cache / "warm")
+    kernel = dg_cache / "cache" / "kernel.gemm.hash"
+    kernel.mkdir(parents=True)
+    (kernel / "kernel.cu").write_text("code")
+    (kernel / "kernel.hgbin").write_text("shared")
+    (kernel.parent / "kernel.alias").symlink_to(kernel)
 
     _write_exec(
         src / "scripts" / "ci" / inner_script,
@@ -446,13 +448,15 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
         '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
         '  test ! -e "$(dirname "$DG_CACHE_DIR")/pending_dir"\n'
+        '  kernel="$DG_CACHE_DIR/cache/kernel.gemm.hash"\n'
         '  if [[ "$TEST_CACHE" == warm ]]; then\n'
-        '    test "$(cat "$DG_CACHE_DIR/warm")" = shared\n'
+        '    test "$(cat "$kernel/kernel.hgbin")" = shared\n'
         "  else\n"
-        '    test ! -e "$DG_CACHE_DIR/warm"\n'
+        '    test ! -e "$kernel"\n'
+        '    mkdir -p "$kernel"\n'
         "  fi\n"
-        '  test ! -L "$DG_CACHE_DIR/alias"\n'
-        '  echo new > "$DG_CACHE_DIR/warm"\n'
+        '  test ! -e "$DG_CACHE_DIR/cache/kernel.alias"\n'
+        '  echo new > "$kernel/kernel.hgbin"\n'
         '  touch "$DG_CACHE_DIR/miss"\n'
         "fi\n"
         'out_dir="${UT_RESULTS_DIR:-${REUSE_RESULTS_DIR:-${RESULTS_DIR:-$(dirname "${SERVE_LOG}")}}}"\n'
@@ -488,7 +492,8 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     elif extra_env.get("TEST_CACHE") == "timeout":
         _write_exec(
             bin_dir / "timeout",
-            '#!/usr/bin/env bash\nmkdir -p "${!#}/pending_dir/kernel"\n'
+            '#!/usr/bin/env bash\n[[ "$1 $2 $3" == "-k 2s 180s" ]] || exit 2\n'
+            'mkdir -p "${!#}/pending_dir/kernel"\n'
             'touch "${!#}/pending_dir/kernel/partial" "$TMPDIR/timed-out"\nexit 124\n',
         )
     res = subprocess.run(
@@ -497,7 +502,15 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     assert res.returncode == 0, res.stderr
     if extra_env.get("TEST_CACHE") == "timeout":
         assert (tmp_path / "timed-out").exists()
-    assert (dg_cache / "warm").read_text() == "shared"
+        assert "seed deadline exceeded limit_s=180 exit=124" in res.stderr
+    elif extra_env.get("TEST_CACHE") == "warm":
+        assert "scanned=1 copied=1 copied_bytes=10" in res.stderr
+        assert "budget_bytes=1073741824" in res.stderr
+        assert "copied_kernels=1" in res.stderr
+    elif extra_env.get("TEST_CACHE") == "cold":
+        assert "seed status=unavailable" in res.stderr
+    assert ("[dgcache] jit_attempts=" in res.stderr) == (mode == "recipe-sanity")
+    assert (kernel / "kernel.hgbin").read_text() == "shared"
     assert not (dg_cache / "miss").exists()
     assert (Path(env["PPU_CI_HF_HOME"]) / "hub").is_dir()
 
@@ -1146,6 +1159,72 @@ def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
     assert res.returncode == 0, res.stderr
     members = _extract_stdout_bundle(res.stdout)
     assert members == {"serve.log": b"smoke-serve-ok\n"}
+
+
+@pytest.mark.parametrize("sig,code", [("TERM", 143), ("INT", 130)])
+def test_fast_sanity_waits_for_cancelled_runner_before_packing(tmp_path, sig, code):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
+    src = staged / ".ppu-test-source-100-1"
+    # Keep the real recipe shell's signal handling, replacing wheel installation
+    # and model execution with a foreground runner that signals only the pod.
+    script = ENTRYPOINT.with_name("ppu_e2e_recipe_sanity.sh")
+    setup, _, _ = script.read_text().partition("\nrecord_phase wheel_verification\n")
+    _write_exec(
+        src / "scripts/ci" / script.name,
+        setup
+        + """
+python - <<'PY'
+import os, signal, time
+from pathlib import Path
+def stop(signum, _):
+    time.sleep(0.1)
+    Path(os.environ["RESULTS_DIR"], "stopped.txt").write_text(str(signum))
+    raise SystemExit(128 + signum)
+
+signal.alarm(5)
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+os.kill(int(os.environ["POD_PID"]), getattr(signal, "SIG" + os.environ["TEST_SIGNAL"]))
+signal.pause()
+PY
+""",
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
+        "PPU_CI_HF_HOME": str(tmp_path / "hf"),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path / "missing"),
+        "CUDA_VISIBLE_DEVICES": "0",
+        "TIER": "fast_sanity",
+        "MODEL_ID": "org/model",
+        "RECIPE_PATH": "recipe",
+        "POLICY_PATH": "policy",
+        "TEST_SIGNAL": sig,
+    }
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'export POD_PID=$$; exec bash "$1" recipe-sanity',
+            "test",
+            ENTRYPOINT,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == code, res.stderr
+    assert res.stderr.count("[dgcache] jit_attempts=") == 1
+    assert _extract_stdout_bundle(res.stdout)["stopped.txt"] == str(code - 128).encode()
 
 
 def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
