@@ -777,9 +777,22 @@ case "${mode}" in
             recipe_command=(timeout --kill-after=15s "${SAIL_K8S_RECIPE_TIMEOUT_MINUTES}m" "${recipe_command[@]}")
         fi
         if [[ -n "$dg_cache_helper" ]]; then
-            recipe_command=(python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
+            # Bash defers traps for a foreground command. Use wait so a signal
+            # sent only to the entrypoint reaches the wrapper before packing.
+            stop_recipe() {
+                trap '' TERM INT
+                kill -s "$1" "$recipe_pid" 2>/dev/null || true
+                wait "$recipe_pid" || true
+                exit "$2"
+            }
+            python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}" &
+            recipe_pid=$!
+            trap 'stop_recipe TERM 143' TERM
+            trap 'stop_recipe INT 130' INT
+            wait "$recipe_pid"
+        else
+            "${recipe_command[@]}"
         fi
-        "${recipe_command[@]}"
         ;;
     ppu-probe-bisect)
         [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {

@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -87,7 +88,6 @@ def _folder_plan(folder):
 
 
 def _publish(entry, plan, pending, destination):
-    # Publish only after rechecking the whole snapshot, including the root.
     for path, info in plan:
         target = pending / path.relative_to(entry)
         if stat.S_ISDIR(info.st_mode):
@@ -98,11 +98,13 @@ def _publish(entry, plan, pending, destination):
                 raise OSError("cache file changed while copying")
     for path, info in plan:
         current = path.lstat()
-        if (
-            current.st_ino != info.st_ino
-            or current.st_mtime_ns != info.st_mtime_ns
-            or current.st_size != info.st_size
-        ):
+        if not os.path.samestat(current, info) or current.st_mode != info.st_mode:
+            raise OSError("cache entry replaced while copying")
+        # A concurrent writer can publish a sibling kernel under cache/.
+        # Keep the original inventory and strictly recheck every entry in it.
+        if path == entry and entry.name == "cache":
+            continue
+        if current.st_mtime_ns != info.st_mtime_ns or current.st_size != info.st_size:
             raise OSError("cache entry changed while copying")
     pending.replace(destination / entry.name)
 
@@ -150,7 +152,7 @@ def seed(source: Path, cache: Path, budget: int = 1024 * 1024 * 1024) -> None:
     except OSError:
         status = "unavailable"
     finally:
-        shutil.rmtree(pending, ignore_errors=True)
+        # timeout -k can kill the process during a large staging cleanup.
         print(
             f"[dgcache] seed status={status} phase={phase} scanned={len(candidates)} "
             f"copied={copied} copied_bytes={copied_bytes} budget_bytes={budget} "
@@ -158,7 +160,9 @@ def seed(source: Path, cache: Path, budget: int = 1024 * 1024 * 1024) -> None:
             f"skipped_budget={over_budget} invalid={invalid} errors={errors} "
             f"elapsed_ms={int((time.monotonic() - start) * 1000)}",
             file=sys.stderr,
+            flush=True,
         )
+        shutil.rmtree(pending, ignore_errors=True)
 
 
 # Linux inotify events on the two pod-local directories. Install the watches
@@ -222,15 +226,31 @@ def _jit_counts(fd: int) -> tuple[int, int]:
 
 
 def run_with_jit_stats(cache: Path, command: list[str]) -> int:
-    try:
-        fd = _watch_jit(cache)
-    except (AttributeError, ImportError, OSError):
-        fd = None
+    proc = None
+    pending_signal = None
 
+    def forward(signum, _frame):
+        nonlocal pending_signal
+        if proc is None:
+            pending_signal = signum
+        elif proc.returncode is None:
+            # The recipe shell runs the Python runner in the foreground.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signum)
+
+    previous = {
+        sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)
+    }
+    fd = None
     attempts = published = "unknown"
     try:
-        result = subprocess.run(command, check=False)
-        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+        with suppress(AttributeError, ImportError, OSError):
+            fd = _watch_jit(cache)
+        with subprocess.Popen(command, start_new_session=True) as proc:
+            if pending_signal is not None:
+                forward(pending_signal, None)
+            rc = proc.wait()
+        return rc if rc >= 0 else 128 - rc
     finally:
         if fd is not None:
             try:
@@ -240,8 +260,12 @@ def run_with_jit_stats(cache: Path, command: list[str]) -> int:
             finally:
                 os.close(fd)
         print(
-            f"[dgcache] jit_attempts={attempts} published={published}", file=sys.stderr
+            f"[dgcache] jit_attempts={attempts} published={published}",
+            file=sys.stderr,
+            flush=True,
         )
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

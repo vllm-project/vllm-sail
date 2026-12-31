@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
+import signal
 import struct
+import subprocess
 import sys
 
 import pytest
@@ -102,7 +104,51 @@ def test_scan_timeout_reports_partial_inventory(tmp_path, monkeypatch, capsys):
     assert "status=timeout phase=scan scanned=1 copied=0" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("failure", ["timeout", "copy", "mutation", "addition"])
+def test_seed_reports_timeout_before_staging_cleanup(tmp_path, monkeypatch, capsys):
+    source, cache = tmp_path / "nas", tmp_path / "local"
+    (cache / "warm").mkdir(parents=True)
+    _kernel(source, "one", 1)
+    cleanup = dgcache.shutil.rmtree
+
+    def interrupt(*args, **kwargs):
+        raise dgcache._SeedTimeout
+
+    def check_log(*args, **kwargs):
+        assert "seed status=timeout phase=copy" in capsys.readouterr().err
+        cleanup(*args, **kwargs)
+
+    monkeypatch.setattr(dgcache.shutil, "copyfile", interrupt)
+    monkeypatch.setattr(dgcache.shutil, "rmtree", check_log)
+    dgcache.seed(source, cache)
+    assert not (cache / "pending_dir").exists()
+
+
+def test_concurrent_sibling_does_not_invalidate_seed(tmp_path, monkeypatch, capsys):
+    source, cache = tmp_path / "nas", tmp_path / "local"
+    warm = cache / "warm" / "cache"
+    warm.parent.mkdir(parents=True)
+    keep = [_kernel(source, "one", 1), _kernel(source, "two", 2)]
+    new = _kernel(tmp_path / "staging", "three", 3)
+    copyfile = dgcache.shutil.copyfile
+
+    def publish_sibling(*args, **kwargs):
+        copyfile(*args, **kwargs)
+        if new.exists():
+            new.rename(source / "cache" / new.name)
+            os.utime(source / "cache", (5, 5))
+        assert not warm.exists()
+
+    monkeypatch.setattr(dgcache.shutil, "copyfile", publish_sibling)
+    dgcache.seed(source, cache, budget=8192)
+    assert {p.name for p in warm.iterdir()} == {p.name for p in keep}
+    log = capsys.readouterr().err
+    assert "copied=1 copied_bytes=8192" in log and "copied_kernels=2" in log
+    assert "errors=0" in log
+
+
+@pytest.mark.parametrize(
+    "failure", ["timeout", "copy", "mutation", "inside", "replace"]
+)
 def test_interrupted_copy_never_publishes_partial_folder(
     tmp_path, monkeypatch, capsys, failure
 ):
@@ -125,8 +171,14 @@ def test_interrupted_copy_never_publishes_partial_folder(
                 raise OSError
             if failure == "mutation":
                 os.utime(copies[0], (1, 1))
-            if failure == "addition":
-                _kernel(source, "three", 3)
+            if failure == "inside":
+                (copies[0].parent / "new").touch()
+            if failure == "replace":
+                # Keep the kernel inodes intact while replacing the root.
+                old = (source / "cache").rename(source / "old")
+                (source / "cache").mkdir()
+                for kernel in old.iterdir():
+                    kernel.rename(source / "cache" / kernel.name)
 
     monkeypatch.setattr(dgcache.shutil, "copyfile", interrupt)
     dgcache.seed(source, cache)
@@ -216,3 +268,40 @@ def test_jit_failure_preserves_single_execution_and_exit_code(
     err = capsys.readouterr().err
     assert "jit_attempts=unknown" in err
     assert "private detail" not in err
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_jit_wrapper_forwards_signal_and_waits_before_logging(tmp_path, sig):
+    code = """
+import os, signal, sys
+sig = int(sys.argv[1])
+def finish(*_):
+    print('received', file=sys.stderr, flush=True)
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+
+signal.alarm(5)
+signal.signal(sig, finish)
+os.kill(os.getppid(), sig)
+signal.pause()
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-IS",
+            dgcache.__file__,
+            "--run",
+            str(tmp_path),
+            sys.executable,
+            "-c",
+            code,
+            str(int(sig)),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 128 + sig, result.stderr
+    assert result.stderr.startswith("received\n[dgcache] jit_attempts=")
+    assert result.stderr.count("published=") == 1
+    assert "Traceback" not in result.stderr
