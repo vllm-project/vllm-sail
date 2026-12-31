@@ -14,8 +14,6 @@ from vllm_sail._custom_ops import (
 )
 from vllm_sail.platform_utils import is_ppu
 
-_original = _quant.QuantFP8.forward_cuda
-
 
 @_quant.QuantFP8.register_oot
 class PPUQuantFP8(_quant.QuantFP8):
@@ -44,7 +42,6 @@ class PPUQuantFP8(_quant.QuantFP8):
                 column_major_scales=self.column_major_scales,
             )
             return q, scales
-        # PPU MODIFICATION: begin
         # The opt-in row quantizer also supports an explicit scale upper bound.
         if (
             not self.is_group_quant
@@ -81,7 +78,6 @@ class PPUQuantFP8(_quant.QuantFP8):
             from vllm_sail._custom_ops import per_token_fp8_quant
 
             return per_token_fp8_quant(x)
-        # PPU MODIFICATION: end
         if (
             self.is_group_quant
             and is_ppu(current_platform)
@@ -104,4 +100,4 @@ class PPUQuantFP8(_quant.QuantFP8):
                 dtype=_quant._FP8_DTYPE,
                 use_ue8m0=self.use_ue8m0,
             )
-        return _original(self, x, scale, scale_ub, use_triton)
+        return super().forward_cuda(x, scale, scale_ub, use_triton)

@@ -29,6 +29,7 @@ from typing import Any
 import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
+from vllm.model_executor.layers.fusion import fused_act_quant
 
 from vllm_sail import envs as ppu_envs
 from vllm_sail.utils.deep_gemm import (
@@ -152,3 +153,14 @@ class PPUSituAndMul(SituAndMul):
             if fused is not None:
                 return fused
         return super().forward_cuda(x)
+
+
+# maybe_fused_act_quant looks up type(act_fn), so a registered subclass
+# needs both the producer and its eligibility check under the new key.
+for _table in (
+    fused_act_quant._FUSED_ACT_QUANT,
+    fused_act_quant._FUSED_ACT_QUANT_SUPPORT,
+):
+    for (_cls, _key), _fn in tuple(_table.items()):
+        if _cls is SiluAndMul:
+            _table.setdefault((PPUSiluAndMul, _key), _fn)
