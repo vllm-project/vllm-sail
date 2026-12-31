@@ -18,11 +18,13 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
 
 * kernel entry points come from ``flash_mla`` (lazy import; a baseline wheel
   without the fused API never breaks module import or the selector);
-* the PPU API allocates and *returns* ``(out_data, out_sf, ...)`` instead of
-  writing in place into caller-provided buffers, so results are copied into
-  the pre-allocated ``QuantizedActivation`` token slices (``copy_`` is
-  element-correct even when the per-chunk aligned strides differ). The scale
-  format follows the loaded ``wo_a`` or the existing
+* unpadded, decode-only steps hand the kernel's returned FP8 data and scales
+  directly to ``wo_a`` in eager execution and full CUDA
+  graphs. With FlashMLA ``PREFILL_OUTPUT_ABI=1``, prefill writes directly to
+  caller-owned data/scale slices, including mixed batches, padded steps and
+  partial graphs. Older wheels retain the prefill copy path and INT8 projection
+  retains its output conversion and storage contract. The scale format
+  follows the loaded ``wo_a`` or the existing
   ``VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE`` override;
 * ``backend_cls`` stays ``FLASHMLA_SPARSE_DSV41`` (metadata and KV geometry are unchanged).
   When ``uses_int8_w8a8(vllm_config)`` is True, the ``fp8_ds_mla`` raw-byte
@@ -30,6 +32,8 @@ through ``flash_mla_cuda``). This module mirrors the upstream layer for PPU:
   defaulting to MXFP8/528B for both SWA and compressed KV. Explicitly enabling
   ``VLLM_SAIL_PPU_KV_NVFP4`` (or a legacy alias) selects compressed NVFP4/288B.
   Device capability only checks whether the mode can run; it does not choose the KV type;
+* Floating-point prefill uses paged Decode for the active decoder SWA replay
+  batch, starting at the last KV source. Full batches retain gathered prefill.
 * capability gate mirrors the kernel's own hard check: PPU and
   ``(major, minor) in {(8, 0), (8, 9)}`` (PR#54
   csrc/api/fused_norm_rope_attn_rope_cast_fwd.cpp ``TORCH_CHECK``); arch
@@ -124,6 +128,7 @@ import importlib.util
 import os
 from dataclasses import replace
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import torch
 import vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn as _upstream_mega
@@ -138,6 +143,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
+    compute_global_topk_indices_and_lens,
     dequantize_and_gather_k_cache,
 )
 from vllm.models.deepseek_v41.common.ops.fused_layout import WV_GROUP_SIZE
@@ -159,6 +165,9 @@ from vllm_sail.models.deepseek_v41.kv_mode import (
     direct_int_kv_enabled,
     nvfp4_kv_enabled,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 
 # vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
 # has no handler and drops INFO records, which would hide the fused-gate and
@@ -267,13 +276,24 @@ def _mxfp8_kv_view(cache: torch.Tensor) -> torch.Tensor:
     return cache.view(torch.float8_e4m3fn) if cache.dtype == torch.uint8 else cache
 
 
-def _call_fused(entry: str, *, metadata_inputs=None, **kwargs):
+def _call_fused(
+    entry: str,
+    *,
+    metadata_inputs=None,
+    prefill_out: QuantizedActivation | None = None,
+    **kwargs,
+):
     """Call a fused entry point, naming the wheel requirement on a format error.
+
+    Return None when prefill wrote directly into the caller's FP8 slice.
+    Keep the optional ABI probe at the same lazy boundary as the wheel call.
 
     A pre-PR#59 wheel hard-checks ``num_per_channels == 32`` and reports only
     the failed condition. Re-raise that case with the actionable requirement;
     never swallow or fall back, so a mis-selected arm cannot pass unnoticed.
     """
+    if prefill_out is not None and entry != "prefill":
+        raise ValueError("prefill_out is only valid for the prefill entry")
     try:
         api = _fused_api()
         # Only floating-point decode supplies these inputs. Integer KV can
@@ -303,6 +323,17 @@ def _call_fused(entry: str, *, metadata_inputs=None, **kwargs):
                 id(layer),
                 layer._decode_metadata_source_key(flashmla_metadata, swa_metadata),
                 **kwargs,
+            )
+        if prefill_out is not None:
+            if getattr(api, "PREFILL_OUTPUT_ABI", None) == 1:
+                api.prefill(
+                    **kwargs, out_data=prefill_out.data, out_scale=prefill_out.scale
+                )
+                return None
+            logger.info_once(
+                "[vllm_sail] FlashMLA PREFILL_OUTPUT_ABI=1 is unavailable; "
+                "prefill retains output copies. Install a FlashMLA wheel with "
+                "caller-owned prefill output support to remove them."
             )
         return getattr(api, entry)(**kwargs)
     except RuntimeError as exc:
@@ -708,6 +739,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     # is only called by the ROCm platform. fused_gate is therefore the
     # authoritative guard for the weight-selected NVFP4 compressed record below.
     backend_cls = DeepseekV4FlashMLABackend
+    _decoder_replay: DecoderReplayLayers | None = None
 
     def forward_mqa(
         self,
@@ -716,7 +748,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         positions: torch.Tensor,
         output: QuantizedActivation,
     ) -> None:
-        """Upstream fused forward with PPU zeroing of the DP padding tail.
+        """Reuse whole decode outputs, otherwise fill the caller's buffers.
 
         PR#355 zeroed the DP-synchronized padding tail on the non-mega
         FlashMLA path (vllm_sail/models/deepseek_v41/flashmla.py), but this
@@ -731,19 +763,126 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         (hggcErrorLaunchFailure). Clear both the data and the scale tail
         here, mirroring PR#355 for the QuantizedActivation layout.
         """
+        from vllm.forward_context import get_forward_context
+
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        # Capture may run with warmup metadata and replay with a full decode.
+        if (
+            current_platform.is_ppu()
+            and self._can_rebind_decode_output(context, output)
+            and isinstance(metadata, dict)
+        ):
+            swa = metadata.get(self.swa_cache_layer.prefix)
+            if (
+                swa is not None
+                and swa.num_prefill_tokens == 0
+                and swa.num_decode_tokens > 0
+                and swa.num_decode_tokens == q.shape[0] == output.data.shape[0]
+                # INT8 may need packed scale conversion or FP8 requantization.
+                and not self._direct_int_kv
+                and not self._use_int8_wo_a()
+            ):
+                assert q.shape[1] == self.padded_heads
+                compressed = (
+                    metadata.get(self.compressed_cache_prefix)
+                    if self.compressed_cache_prefix is not None
+                    else None
+                )
+                # Mutate the *whole* activation wrapper the caller passes to
+                # _o_proj, not the temporary wrapper made by _token_slice.
+                # Full graphs capture the producer and consumer together;
+                # their allocator owns these returned tensors across replay.
+                output.data, output.scale = self._forward_decode_mega(
+                    q, positions, compressed, swa, None
+                )
+                return
+
         super().forward_mqa(q, kv, positions, output)
         if not current_platform.is_ppu():
             return
 
-        from vllm.forward_context import get_forward_context
-
-        metadata = get_forward_context().attn_metadata
         if isinstance(metadata, dict):
             swa = metadata.get(self.swa_cache_layer.prefix)
             if swa is not None:
                 num_tokens = swa.num_decode_tokens + swa.num_prefill_tokens
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
+
+    def _indexer_cls(self, k_cache):
+        base = super()._indexer_cls(k_cache)
+        if not self._nvfp4_kv or not ppu_envs.VLLM_SAIL_OPT_PER_TOKEN_FP8:
+            return base
+        from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+
+        from .joint_query import FlashIndexer
+
+        return FlashIndexer if base is DeepseekV4Indexer else base
+
+    def _wq_b_proj(self, qr, qr_scale=None):
+        if getattr(self, "_sail_joint_weights", None) is not None:
+            from .joint_query import ProjectedQueries
+
+            if isinstance(qr, ProjectedQueries):
+                return qr.main
+        return super()._wq_b_proj(qr, qr_scale)
+
+    def _prepare_and_attn(
+        self,
+        hidden_states,
+        qr,
+        kv,
+        qr_scale,
+        kv_score,
+        indexer_weights,
+        positions,
+        attn_out,
+    ):
+        params = getattr(self, "_sail_joint_weights", None)
+        if (
+            params is not None
+            and qr_scale is None
+            and isinstance(qr, torch.Tensor)
+            and qr.dtype == torch.bfloat16
+            and qr.ndim == 2
+            and qr.shape[1] == self.q_lora_rank
+            and qr.is_contiguous()
+            and qr.device == params[1].device
+        ):
+            from .flash_dispatch import verification_batch
+            from .joint_query import project_queries
+
+            if verification_batch(self, qr.shape[0]):
+                qr = project_queries(params, qr)
+        return super()._prepare_and_attn(
+            hidden_states,
+            qr,
+            kv,
+            qr_scale,
+            kv_score,
+            indexer_weights,
+            positions,
+            attn_out,
+        )
+
+    @staticmethod
+    def _can_rebind_decode_output(context, output: QuantizedActivation) -> bool:
+        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+        from vllm.config import CUDAGraphMode
+
+        mode = context.cudagraph_runtime_mode
+        if (
+            mode != CUDAGraphMode.FULL
+            and BreakableCUDAGraphCapture.current() is not None
+        ):
+            # eager_break_during_capture reuses the same weak_ref() tensors
+            # on replay, when current() is clear and mode can be NONE. Mark
+            # only that non-owning tensor so _o_proj keeps its static inputs.
+            output.data._sail_graph_output = True
+            return False
+        return mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL) and not getattr(
+            output.data, "_sail_graph_output", False
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         config = args[0] if args else kwargs["vllm_config"]
@@ -772,6 +911,26 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # baseline V4.1 class hardcodes).
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
+        self._sail_joint_weights = None
+        self._sail_flash_target = False
+        if (
+            self._nvfp4_kv
+            and not self._direct_int_kv
+            and getattr(ppu_envs, "VLLM_SAIL_OPT_PER_TOKEN_FP8", False)
+            and current_platform.is_ppu()
+            and current_platform.is_device_capability(89)
+        ):
+            from .flash_dispatch import decode_width, flash_target, text_config
+
+            if flash_target(config):
+                hf = text_config(config)
+                self._sail_target_layers = hf.num_hidden_layers
+                self._sail_flash_target = 0 <= self.layer_id < self._sail_target_layers
+                self._sail_decode_width = decode_width(config)
+                self._sail_replay_start = max(
+                    getattr(hf, "kv_source_layer_ids", None)
+                    or [self._sail_target_layers]
+                )
         if self._direct_int_kv:
             if self.kv_cache_dtype != "fp8_ds_mla" or not self.kv_mxfp8:
                 raise ValueError(
@@ -848,6 +1007,17 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             self.kv_cache = int_kv_cache_view(
                 self.kv_cache, self.compressed_bytes_per_token
             )
+
+    def forward_kv(self, positions, hidden_states):
+        if (
+            getattr(self, "_sail_flash_target", False)
+            and self.layer_id == self._sail_replay_start
+        ):
+            from .replay_kv import write_replay_kv
+
+            if write_replay_kv(self, hidden_states, positions):
+                return
+        return super().forward_kv(positions, hidden_states)
 
     def _use_int8_wo_a(self) -> bool:
         """INT8 weights always use INT8 projection; FP8/BF16 checkpoints retain their existing paths."""
@@ -971,6 +1141,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     ) -> None:
         """Select the projection after the linear loaders finalize wo_a."""
         self._uses_channelwise_o_proj = False
+        if getattr(self, "_sail_flash_target", False):
+            from .joint_query import joint_weights
+
+            self._sail_joint_weights = joint_weights(self)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
         rows = self.n_local_groups * self.o_lora_rank
@@ -1294,9 +1468,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         positions_int32: torch.Tensor,
         flashmla_metadata,
         swa_metadata,
-        out,
-    ) -> None:
-        """Fused decode over the paged records, copied into ``out``.
+        out: QuantizedActivation | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Fused decode; return its buffers when the whole step can use them.
 
         After INT KV dispatch, floating-point SWA uses 528B MXFP8; compressed records follow
         ``_nvfp4_kv`` pinned during construction. Non-INT8 weights default to
@@ -1313,13 +1487,12 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             flashmla_metadata, swa_metadata
         )
         assert swa_metadata.decode_swa_indices is not None
-        swa_kv_cache = self.swa_cache_layer.kv_cache
         indices = swa_metadata.decode_swa_indices.view(q.shape[0], -1)
         if getattr(self, "_direct_int_kv", False):
             return self._forward_decode_direct_int(
                 q,
                 positions_int32,
-                swa_kv_cache,
+                self.swa_cache_layer.kv_cache,
                 indices,
                 swa_metadata.decode_swa_lens,
                 extra_cache,
@@ -1327,6 +1500,33 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 extra_len,
                 out,
             )
+        return self._forward_paged_float(
+            q,
+            positions_int32,
+            indices,
+            swa_metadata.decode_swa_lens,
+            extra_cache,
+            extra_idx,
+            extra_len,
+            out,
+            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+        )
+
+    def _forward_paged_float(
+        self,
+        q: torch.Tensor,
+        positions_int32: torch.Tensor,
+        indices: torch.Tensor,
+        lengths: torch.Tensor,
+        extra_cache: torch.Tensor | None,
+        extra_idx: torch.Tensor | None,
+        extra_len: torch.Tensor | None,
+        out,
+        *,
+        metadata_inputs=None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run FlashMLA Decode on physical slots for either query segment."""
+        swa_kv_cache = self.swa_cache_layer.kv_cache
         float_kv_cache = _mxfp8_kv_view(swa_kv_cache)
         # Raw uint8 extra storage inherits main-cache FP8/FP4 encoding; 288B NVFP4 remains unchanged.
         extra_bytes = 0 if extra_cache is None else extra_cache.shape[-1]
@@ -1351,7 +1551,7 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 )
         out_data, out_sf, _lse = _call_fused(
             "decode",
-            metadata_inputs=(self, flashmla_metadata, swa_metadata),
+            metadata_inputs=metadata_inputs,
             enable_q_norm=False,  # V4.1 norms qr before wq_b
             rms_norm_eps=0.0,
             token_positions=positions_int32,
@@ -1366,15 +1566,28 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             sm_scale=self.scale,
             d_v=_HEAD_DIM_V,
             attn_sink=self.attn_sink,
-            topk_length=swa_metadata.decode_swa_lens,
+            topk_length=lengths,
             extra_k_cache=extra_cache,
             extra_indices_in_kvcache=extra_idx,
             extra_topk_length=extra_len,
         )
-        # The PPU API allocates its outputs; the contract with _o_proj is the
-        # shared step buffer, so copy this segment in (layouts match; strides
-        # may differ per alignment, copy_ handles that element-wise).
+        if out is None:
+            return out_data, out_sf
+        # A segment of a mixed/padded step or an eager graph break must fill
+        # the shared step buffer, including any required INT8 conversion.
         self._store_attn_output(out, out_data, out_sf)
+
+    def _is_replay_prefill(self, swa_metadata) -> bool:
+        # Replay may be enabled but unused for this step. The replay sub-batch
+        # has its own SWA metadata, also shared by its graph capture context.
+        replay = self._decoder_replay
+        if replay is None or replay.replay_batch is None:
+            return False
+        metadata = replay.replay_batch.forward_context.attn_metadata
+        return (
+            isinstance(metadata, dict)
+            and metadata.get(self.swa_cache_layer.prefix) is swa_metadata
+        )
 
     def _decode_metadata_source_key(self, flashmla_metadata, swa_metadata):
         """Identify the inputs that produce this layer's compressed lengths."""
@@ -1402,13 +1615,48 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         out,
         token_base: int,
     ) -> None:
-        """Fused prefill over gathered bf16 KV, per chunk, copied into ``out``.
+        """Use paged Decode for bounded replay, gathered BF16 elsewhere.
 
-        Body mirrors upstream ``_forward_prefill_mega`` (same chunk plan,
-        workspace and index combining). Consumers of the same KV source can
-        share compressed columns outside piecewise graphs. SWA columns are
-        layer-local and are always refreshed.
+        The gathered path can reuse compressed KV across consumers outside
+        piecewise graphs. Refresh SWA per layer and use caller-owned slices
+        where the FlashMLA prefill ABI supports them.
         """
+        if self._is_replay_prefill(swa_metadata):
+            n = swa_metadata.num_prefill_tokens
+            if not n:
+                return
+            assert swa_metadata.prefill_swa_indices is not None
+            assert swa_metadata.prefill_swa_lens is not None
+            extra_cache = extra_idx = extra_len = None
+            if self.compress_ratio:
+                assert flashmla_metadata is not None
+                assert self.topk_indices_buffer is not None
+                assert swa_metadata.token_to_req_indices is not None
+                assert swa_metadata.is_valid_token is not None
+                # Q and SWA indices are prefill-local, but the indexer and
+                # request IDs include the decode prefix and DP padding.
+                rows = slice(token_base, token_base + n)
+                extra_idx, extra_len = compute_global_topk_indices_and_lens(
+                    self.topk_indices_buffer[rows],
+                    swa_metadata.token_to_req_indices[rows],
+                    flashmla_metadata.block_table,
+                    flashmla_metadata.block_size // self.compress_ratio,
+                    swa_metadata.is_valid_token[rows],
+                )
+                extra_cache = self._compressed_kv_cache().unsqueeze(-2)
+            logger.info_once("[vllm_sail] SWA bounded replay prefill: paged Decode")
+            return self._forward_paged_float(
+                q[:n],
+                positions_int32[:n].to(torch.int32),
+                swa_metadata.prefill_swa_indices.view(n, -1),
+                swa_metadata.prefill_swa_lens,
+                extra_cache,
+                extra_idx,
+                extra_len,
+                _token_slice(out, token_base, token_base + n),
+            )
+
+        # Gathered prefill follows the upstream chunk plan and workspace.
         # Upstream v0.32.0 cast positions to int32 inside forward_mqa; vllm
         # main (8b10bda) dropped that cast and forwards the runner's int64
         # buffer. The PPU kernel enforces int32 (KU_CHECK_DTYPE), so cast
@@ -1435,6 +1683,8 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
             has_compressed=not swa_only,
         )
         assert chunk_plan, "prefill chunk plan must be non-empty when num_prefills > 0"
+        # The caller-owned ABI only supports FP8. INT8 still needs _store_attn_output.
+        use_int8 = self._use_int8_wo_a()
         workspace_manager = current_workspace_manager()
         combined_topk = round_up(top_k + self.window_size, 128)
         index_specs = (
@@ -1535,8 +1785,9 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 top_k,
                 self.swa_cache_layer.kv_cache.shape[-1],
             )
-            out_data, out_sf, _max_logits, _lse = _call_fused(
+            result = _call_fused(
                 "prefill",
+                prefill_out=None if use_int8 else chunk_out,
                 enable_q_norm=False,
                 rms_norm_eps=0.0,
                 token_positions=positions_int32[qs:qe],
@@ -1553,4 +1804,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 attn_sink=self.attn_sink,
                 topk_length=combined_lens,
             )
-            self._store_attn_output(chunk_out, out_data, out_sf)
+            # The output ABI writes the original allocation, not a rebound
+            # _token_slice wrapper. Every chunk owns a disjoint row range;
+            # mixed decode rows and DP padding are left to forward_mqa. This
+            # also preserves the addresses captured by a later graph segment.
+            if result is not None:
+                out_data, out_sf, _max_logits, _lse = result
+                self._store_attn_output(chunk_out, out_data, out_sf)
