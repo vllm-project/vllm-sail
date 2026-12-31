@@ -134,6 +134,7 @@ def patched_engram(modules):
     factory = modules("vllm.models.deepseek_v41.common.engram", Engram=Engram)
     kernel = modules(
         "vllm.models.deepseek_v41.common.engram",
+        _gather_engram_rows=lambda staged, num_tokens: "original",
         _engram_lookup_kernel=lambda: None,
         _engram_lookup_thresholds=lambda device: (123, None),
         ParallelEngramEmbedding=type("Embedding", (), {"lookup": lambda *args: None}),
@@ -469,3 +470,52 @@ def test_int8_thp_storage_and_pinned_fallback(
     else:
         assert [a[0] for a in state.allocations] == [(10, 256), (10, 1)]
         assert all((a[1].get("device") == "cpu") is offload for a in state.allocations)
+
+
+@pytest.mark.parametrize("size", [2, 8, 16])
+@pytest.mark.parametrize("live,slot", [(0, 0), (0, 3), (2, 3), (3, 3)])
+def test_engram_exchange_destination_rows(modules, size, live, slot):
+    from tests.support.source import function
+
+    group = SimpleNamespace(world_size=size, device_group=object())
+    calls = []
+    sources = [
+        [(src, dst, pos) for dst in range(size) for pos in range(slot)]
+        for src in range(size)
+    ]
+
+    def exchange(out, staged, *, group):
+        calls.append(group)
+        out.extend(
+            row for rows in sources for row in rows[dst * slot : (dst + 1) * slot]
+        )
+
+    def select(buf, out, width, offset, local):
+        assert (width, offset, local) == (slot, 0, 6)
+        out.extend([[buf[src * slot + t] for src in range(size)] for t in range(live)])
+
+    modules(
+        "vllm.models.deepseek_v41.common.engram",
+        _engram_select_rows=select,
+        get_engram_dp_group=lambda: group,
+    )
+    modules("vllm_sail.envs", VLLM_SAIL_ENGRAM_ROW_A2A=True)
+    gather = function(
+        "vllm_sail/patch/enhancement/models/deepseek_v41_engram.py",
+        "_gather_engram_rows",
+        dict(
+            current_platform=SimpleNamespace(
+                is_ppu=lambda: True, is_device_capability=lambda n: n == 89
+            ),
+            torch=SimpleNamespace(
+                empty_like=lambda _: [],
+                distributed=SimpleNamespace(all_to_all_single=exchange),
+            ),
+        ),
+    )
+    staged = SimpleNamespace(shape=(slot * size, 2, 3), new_empty=lambda shape: [])
+    for dst in range(size):
+        assert gather(staged, live) == [
+            [(src, dst, t) for src in range(size)] for t in range(live)
+        ]
+    assert calls == [group.device_group] * (size if slot else 0)

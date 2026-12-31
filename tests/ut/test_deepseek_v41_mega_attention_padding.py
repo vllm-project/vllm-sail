@@ -51,7 +51,7 @@ class QuantizedOutput:
 @pytest.mark.parametrize("ppu", [True, False])
 @pytest.mark.parametrize("metadata_present", [True, False])
 def test_mega_attention_initializes_only_padding_after_upstream(
-    modules, decode, prefill, capacity, ppu, metadata_present
+    modules, monkeypatch, decode, prefill, capacity, ppu, metadata_present
 ):
     calls = []
     active = decode + prefill
@@ -116,12 +116,11 @@ def test_mega_attention_initializes_only_padding_after_upstream(
         "vllm.forward_context",
         get_forward_context=lambda: SimpleNamespace(attn_metadata=metadata),
     )
-    modules(
-        "vllm_sail.envs",
-        VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE=False,
-        VLLM_SAIL_PPU_KV_NVFP4=False,
-        VLLM_SAIL_PPU_KV_MXFP8=False,
-    )
+    # kv_mode keeps its envs import across tests. Scope only the flags so
+    # later capability checks see the real module regardless of test order.
+    monkeypatch.setenv("VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE", "0")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_NVFP4", "0")
+    monkeypatch.setenv("VLLM_SAIL_PPU_KV_MXFP8", "0")
 
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
     # Exercise forward independently of constructor admission and cache allocation.
