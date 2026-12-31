@@ -253,20 +253,27 @@ def select_deepseek_v4_mxfp4_moe_backend(config):
     if _use_native_situ(config):
         import copy
 
-        from vllm.logger import init_logger
-
-        if config.moe_backend == "ppu_deep_gemm_w4a16":
-            init_logger(__name__).warning_once(
-                "V900 does not support grouped W4A16 for SiTU. "
-                "Using MXFP4 weights with MXFP8 activations (ppu_deep_gemm_w4a8)."
-            )
         # The oracle filters the explicit backend list before testing support.
         # Do not change the shared configuration used by other layers.
         native = copy.copy(config)
         native.moe_backend = "ppu_deep_gemm_w4a8"
-        return oracle.select_mxfp4_moe_backend(
-            native, activation_key=oracle.kMxfp8Dynamic
-        )
+        try:
+            selected = oracle.select_mxfp4_moe_backend(
+                native, activation_key=oracle.kMxfp8Dynamic
+            )
+        except ValueError:
+            # For auto, a rejected native candidate leaves the usual list open.
+            if config.moe_backend != "auto":
+                raise
+        else:
+            if config.moe_backend == "ppu_deep_gemm_w4a16":
+                from vllm.logger import init_logger
+
+                init_logger(__name__).warning_once(
+                    "V900 does not support grouped W4A16 for SiTU. "
+                    "Using MXFP4 weights with MXFP8 activations (ppu_deep_gemm_w4a8)."
+                )
+            return selected
     activation_key = None
     if not current_platform.is_device_capability((8, 0)):
         if config.moe_backend == "ppu_deep_gemm_w4a8":
@@ -285,10 +292,15 @@ def _use_native_situ(config):
         return False
     if getattr(getattr(config, "activation", None), "value", None) != "situ":
         return False
-    from vllm_sail.utils.deep_gemm import dg_has_renamed_entries, is_ppu_17
+    from vllm_sail.utils.deep_gemm import (
+        dg_has_renamed_entries,
+        is_deep_gemm_supported,
+        is_ppu_17,
+    )
 
     return (
         is_ppu_17()
+        and is_deep_gemm_supported()
         and dg_has_renamed_entries()
         and not config.use_batched_activation_format
     )

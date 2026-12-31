@@ -771,6 +771,35 @@ def test_weight_conversion_preserves_upstream_layout_choice(separated):
     }
 
 
+def test_native_mx_oracle_dispatch(modules, mxfp4_module):
+    backend = object()
+    modules(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4",
+        Mxfp4MoeBackend=SimpleNamespace(PPU_DEEPGEMM_MXFP4_MXFP8=backend),
+    )
+    modules(
+        "vllm.model_executor.layers.fused_moe.config",
+        mxfp4_mxfp8_moe_quant_config=lambda **kwargs: kwargs,
+    )
+    modules("vllm.utils.math_utils", round_up=lambda x, n: -(-x // n) * n)
+    namespace = {
+        "_ppu_backends": mxfp4_module._ppu_backends,
+        "_convert_ppu_weights": lambda *args: args,
+    }
+    make_config = function(MODULE_PATH, "install._make_quant_config", namespace)
+    assert make_config(backend, "s1", "s2") == {
+        "w1_scale": "s1",
+        "w2_scale": "s2",
+        "is_scale_swizzled": False,
+    }
+    weights = ("w13", "w2", "s1", "s2", None, None)
+    for name in ("_convert_weight", "_convert_gpt_oss_weight"):
+        convert = function(MODULE_PATH, f"install.{name}", namespace)
+        assert convert(backend, object(), *weights) == weights
+    round_sizes = function(MODULE_PATH, "install._round_up_sizes", namespace)
+    assert round_sizes(backend, 65, 129) == (96, 160)
+
+
 @pytest.mark.parametrize(
     "ppu,sm80,backend,expected",
     [
@@ -829,14 +858,18 @@ def test_replacements_accept_upstream_keywords(
     )
 
 
-@pytest.mark.parametrize(
-    "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
-)
-def test_native_situ_selection(monkeypatch, backend):
+@pytest.fixture
+def native_situ(monkeypatch):
     path = "vllm_sail/registry/moe_backends/mxfp4.py"
-    dg = SimpleNamespace(is_ppu_17=lambda: True, dg_has_renamed_entries=lambda: True)
+    dg = SimpleNamespace(
+        is_ppu_17=lambda: True,
+        dg_has_renamed_entries=lambda: True,
+        is_deep_gemm_supported=lambda: True,
+    )
     monkeypatch.setitem(sys.modules, "vllm_sail.utils.deep_gemm", dg)
-    platform = SimpleNamespace(is_ppu=lambda: True)
+    platform = SimpleNamespace(
+        is_ppu=lambda: True, is_device_capability=lambda _: False
+    )
     monkeypatch.setitem(
         sys.modules, "vllm.platforms", SimpleNamespace(current_platform=platform)
     )
@@ -847,6 +880,7 @@ def test_native_situ_selection(monkeypatch, backend):
     )
     oracle = SimpleNamespace(
         kMxfp8Dynamic="mx8",
+        kMxfp4Dynamic="mx4",
         select_mxfp4_moe_backend=lambda config, activation_key: (
             config.moe_backend,
             activation_key,
@@ -856,13 +890,22 @@ def test_native_situ_selection(monkeypatch, backend):
     select = function(
         path,
         "select_deepseek_v4_mxfp4_moe_backend",
-        {"oracle": oracle, "_use_native_situ": enabled},
+        {"oracle": oracle, "_use_native_situ": enabled, "kFp8DynamicTokenSym": "fp8"},
     )
     config = SimpleNamespace(
-        moe_backend=backend,
+        moe_backend="auto",
         activation=SimpleNamespace(value="situ"),
         use_batched_activation_format=False,
     )
+    return config, dg, oracle, enabled, select, warnings
+
+
+@pytest.mark.parametrize(
+    "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
+)
+def test_native_situ_selection(native_situ, backend):
+    config, dg, _, enabled, select, warnings = native_situ
+    config.moe_backend = backend
     assert select(config) == ("ppu_deep_gemm_w4a8", "mx8")
     assert config.moe_backend == backend
     assert bool(warnings) == (backend == "ppu_deep_gemm_w4a16")
@@ -874,3 +917,45 @@ def test_native_situ_selection(monkeypatch, backend):
     dg.dg_has_renamed_entries = lambda: True
     dg.is_ppu_17 = lambda: False
     assert not enabled(config)
+
+
+@pytest.mark.parametrize(
+    "backend,key",
+    [("auto", "mx4"), ("ppu_deep_gemm_w4a16", None), ("ppu_deep_gemm_w4a8", "fp8")],
+)
+def test_native_situ_disabled_deep_gemm(native_situ, backend, key):
+    config, dg, _, enabled, select, warnings = native_situ
+    config.moe_backend = backend
+    dg.is_deep_gemm_supported = lambda: False
+    assert not enabled(config)
+    assert select(config) == (backend, key)
+    assert not warnings
+
+
+@pytest.mark.parametrize(
+    "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
+)
+def test_native_situ_rejection_only_falls_back_for_auto(native_situ, backend):
+    config, _, oracle, _, select, warnings = native_situ
+    config.moe_backend = backend
+    config.has_bias = True
+    calls = []
+
+    def probe(candidate, activation_key):
+        calls.append((candidate.moe_backend, activation_key))
+        if candidate.has_bias and activation_key == "mx8":
+            raise ValueError("unsupported bias")
+        assert candidate is config
+        return "portable"
+
+    oracle.select_mxfp4_moe_backend = probe
+    expected = [("ppu_deep_gemm_w4a8", "mx8")]
+    if backend == "auto":
+        assert select(config) == "portable"
+        expected.append(("auto", "mx4"))
+    else:
+        with pytest.raises(ValueError, match="unsupported bias"):
+            select(config)
+    assert calls == expected
+    assert not warnings
+    assert config.moe_backend == backend

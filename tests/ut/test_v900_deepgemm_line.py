@@ -265,16 +265,17 @@ def _round_up(value: int, multiple: int) -> int:
 
 @pytest.mark.requires_runtime
 @pytest.mark.parametrize(
-    ("ppu17", "renamed", "block_m", "aligned"),
+    ("ppu17", "renamed", "block_m", "row_alignment", "aligned"),
     [
-        pytest.param(True, True, 4, True, id="v900-unified"),
-        pytest.param(True, False, 4, False, id="v900-2.6-line"),
-        pytest.param(False, True, 4, False, id="pre-v900"),
-        pytest.param(True, True, 1, False, id="v900-block-m-1"),
+        pytest.param(True, True, 4, None, True, id="v900-unified"),
+        pytest.param(True, True, 2, 4, True, id="v900-mx-larger-tile"),
+        pytest.param(True, False, 4, None, False, id="v900-2.6-line"),
+        pytest.param(False, True, 4, None, False, id="pre-v900"),
+        pytest.param(True, True, 1, None, False, id="v900-block-m-1"),
     ],
 )
 def test_permute_rounds_counts_and_marks_padding_only_on_unified(
-    ppu17: bool, renamed: bool, block_m: int, aligned: bool
+    ppu17: bool, renamed: bool, block_m: int, row_alignment: int | None, aligned: bool
 ) -> None:
     torch = pytest.importorskip("torch")
 
@@ -317,6 +318,7 @@ def test_permute_rounds_counts_and_marks_padding_only_on_unified(
         local_num_experts=2,
         expert_map=None,
         expert_tokens_meta=None,
+        row_alignment=row_alignment,
     )
 
     expected_counts = [4, 4] if aligned else [3, 1]
@@ -336,6 +338,22 @@ def test_permute_rounds_counts_and_marks_padding_only_on_unified(
         # Raw counts: the scatter labels exactly the real rows; no rewrite.
         assert rows[0:3] == [0, 0, 0]
         assert rows[3] == 1
+
+
+@pytest.mark.parametrize("alignment", [0, -128, 192])
+def test_permute_rejects_invalid_row_alignment(alignment):
+    permute = function(
+        UTILS,
+        "deepgemm_moe_permute",
+        {
+            "torch": types.SimpleNamespace(uint8="uint8"),
+            "get_mk_alignment_for_contiguous_layout": lambda **kwargs: (128, 128),
+        },
+    )
+    aq = types.SimpleNamespace(ndim=2, size=lambda dim: 128, device="cpu", dtype="bf16")
+    ids = types.SimpleNamespace(dtype=types.SimpleNamespace(is_signed=True))
+    with pytest.raises(AssertionError):
+        permute(aq, None, ids, 2, None, None, row_alignment=alignment)
 
 
 # ---------------------------------------------------------------------------

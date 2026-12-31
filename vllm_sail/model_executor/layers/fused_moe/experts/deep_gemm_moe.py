@@ -1296,6 +1296,7 @@ class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
 
         # The generic fallback materializes full FP32 routed activations.
         # Fuse the per-group reduction and cast into a single kernel.
+        assert x.ndim == 2 and x.shape[1] % 32 == 0
         a = _mxfp8_e4m3_quantize_triton(x)
         m_grouped_fp4_gemm_nt_nopad(
             a,
@@ -1358,12 +1359,16 @@ class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
         scratch = workspace13[tokens:]
         for start in range(0, tokens, self._CHUNK_SIZE):
             sl = slice(start, start + self._CHUNK_SIZE)
+            weights = topk_weights[sl]
+            if apply_router_weight_on_input:
+                # prepare() already scaled the input for this route.
+                weights = torch.ones_like(weights)
             self._apply_chunk(
                 output[sl],
                 hidden_states[sl],
                 w1,
                 w2,
-                topk_weights[sl],
+                weights,
                 topk_ids[sl],
                 activation,
                 expert_map,
