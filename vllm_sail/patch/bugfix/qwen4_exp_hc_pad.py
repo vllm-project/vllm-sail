@@ -15,7 +15,7 @@ because there is no corresponding checkpoint tensor.
 
 Leaf-style module: importable on a bare CPU runner, patches install when
 ``install()`` runs. The body is copied verbatim from upstream except for the
-``pad_size`` computation and bound to the upstream module's globals, so live
+padding and fused-kernel guards and bound to the upstream module's globals, so live
 helper lookups keep working.
 """
 
@@ -138,6 +138,9 @@ def install() -> None:
             self._use_hc_down_silu = (
                 weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
+                # PPU MODIFICATION: begin
+                and not current_platform.is_ppu()
+                # PPU MODIFICATION: end
                 and current_platform.has_device_capability(90)
             )
         else:

@@ -96,7 +96,7 @@ class _RecordingLinear:
             output_sizes if isinstance(output_sizes, list) else [output_sizes]
         )
         self.kwargs = kwargs
-        self.weight = NS(shape=(input_size, sum(self.output_sizes)), dtype=BF16)
+        self.weight = NS(shape=(sum(self.output_sizes), input_size), dtype=BF16)
 
 
 def _stub_hyperconnection(
@@ -262,6 +262,7 @@ def test_ppu_with_cuda_capability_only_declares_checkpoint_shards(
     mixer = hc.GatedResidual(_config())
     assert mixer.pad_size == 0
     assert mixer.input_mix_weight_down_block_inject.output_sizes == [320, 4]
+    assert mixer._use_hc_down_silu is False
 
 
 def test_cap90_keeps_the_padding_shard(
@@ -274,7 +275,7 @@ def test_cap90_keeps_the_padding_shard(
     assert mixer.pad_size == 12
     merged = mixer.input_mix_weight_down_block_inject
     assert merged.output_sizes == [320, 4, 12]
-    # 336 rows stay 8-aligned and bf16, so the fused down+SiLU path is eligible.
+    # The input dimension is 8-aligned and the weights are BF16.
     assert mixer._use_hc_down_silu is True
 
 
@@ -332,6 +333,19 @@ def test_copied_body_matches_pinned_upstream(upstream_source_root) -> None:
     )
     up_stmts = upstream_init.body
     lo_stmts = local_init.body
+    # Strip exactly the PPU guard before comparing the entire use_combine branch.
+    fused = next(
+        node
+        for node in ast.walk(local_init)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Attribute) and t.attr == "_use_hc_down_silu"
+            for t in node.targets
+        )
+    )
+    assert isinstance(fused.value, ast.BoolOp)
+    guard = fused.value.values.pop(-2)
+    assert ast.unparse(guard) == "not current_platform.is_ppu()"
     assert len(up_stmts) == len(lo_stmts)
     differing = [
         index

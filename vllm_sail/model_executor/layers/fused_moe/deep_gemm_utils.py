@@ -22,6 +22,34 @@ from vllm_sail.utils.deep_gemm import (
 logger = init_logger(__name__)
 
 
+def is_deep_gemm_moe_supported_config(
+    cls, moe_config, weight_key, activation_key, activation_format
+) -> tuple[bool, str | None]:
+    """Check the common requirements of contiguous and masked grouped GEMMs."""
+    supported, reason = mk.FusedMoEExperts.is_supported_config(
+        cls, moe_config, weight_key, activation_key, activation_format
+    )
+    if not supported:
+        return supported, reason
+    # Both BF16 grouped GEMMs require K aligned to 64 on V900.
+    # The down projection consumes the local shard after activation.
+    if (
+        weight_key is None
+        and activation_key is None
+        and moe_config.in_dtype == torch.bfloat16
+        and is_ppu_17()
+        and (
+            moe_config.hidden_dim % 64
+            or moe_config.intermediate_size_per_partition % 64
+        )
+    ):
+        return (
+            False,
+            "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
+        )
+    return True, None
+
+
 def expert_num_tokens_round_up_and_sum(
     expert_num_tokens: torch.Tensor, alignment: int
 ) -> int:

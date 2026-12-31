@@ -7,31 +7,50 @@ import pytest
 
 from tests.support.source import function
 
+MOE = "vllm_sail/model_executor/layers/fused_moe"
+
 
 @pytest.mark.parametrize(
-    "v900,hidden,shard,weight,expected",
+    "module,expert",
     [
-        (True, 2560, 80, None, False),
-        (True, 2560, 128, None, True),
-        (True, 2576, 128, None, False),
-        (False, 2560, 80, None, True),
-        (True, 2560, 80, "quantized", True),
+        ("deep_gemm_moe", "PPUDeepGemmExperts"),
+        ("batched_deep_gemm_moe", "PPUBatchedDeepGemmExperts"),
     ],
 )
-def test_local_gemm_alignment(v900, hidden, shard, weight, expected):
+@pytest.mark.parametrize(
+    "v900,hidden,shard,dtype,weight,activation,expected",
+    [
+        (True, 2560, 80, "bf16", None, None, False),
+        (True, 2560, 128, "bf16", None, None, True),
+        (True, 2576, 128, "bf16", None, None, False),
+        (False, 2560, 80, "bf16", None, None, True),
+        (True, 2560, 80, "fp16", None, None, True),
+        (True, 2560, 80, "bf16", "quantized", None, True),
+        (True, 2560, 80, "bf16", None, "quantized", True),
+    ],
+)
+def test_local_gemm_alignment(
+    module, expert, v900, hidden, shard, dtype, weight, activation, expected
+):
     base = NS(is_supported_config=lambda *_: (True, None))
-    check = function(
-        "vllm_sail/model_executor/layers/fused_moe/experts/deep_gemm_moe.py",
-        "PPUDeepGemmExperts.is_supported_config",
+    support = function(
+        f"{MOE}/deep_gemm_utils.py",
+        "is_deep_gemm_moe_supported_config",
         {
             "mk": NS(FusedMoEExperts=base),
             "torch": NS(bfloat16="bf16"),
             "is_ppu_17": lambda: v900,
         },
     )
-    config = NS(
-        in_dtype="bf16", hidden_dim=hidden, intermediate_size_per_partition=shard
+    check = function(
+        f"{MOE}/experts/{module}.py",
+        f"{expert}.is_supported_config",
+        {"is_deep_gemm_moe_supported_config": support},
     )
-    assert check(None, config, weight, None, None)[0] is expected
+    config = NS(
+        in_dtype=dtype, hidden_dim=hidden, intermediate_size_per_partition=shard
+    )
+    args = (expert, config, weight, activation, None)
+    assert check(*args)[0] is expected
     base.is_supported_config = lambda *_: (False, "unsupported format")
-    assert check(None, config, weight, None, None) == (False, "unsupported format")
+    assert check(*args) == (False, "unsupported format")

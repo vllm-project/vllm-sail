@@ -49,6 +49,7 @@ from vllm_sail.model_executor.layers.fused_moe.deep_gemm_utils import (
     compute_aligned_M,
     deepgemm_moe_permute,
     deepgemm_unpermute_and_reduce,
+    is_deep_gemm_moe_supported_config,
 )
 from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
     ScaleFormat,
@@ -291,28 +292,9 @@ class PPUDeepGemmExperts(mk.FusedMoEExpertsModular):
     def is_supported_config(
         cls, moe_config, weight_key, activation_key, activation_format
     ):
-        supported, reason = mk.FusedMoEExperts.is_supported_config(
+        return is_deep_gemm_moe_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
-        if not supported:
-            return supported, reason
-        # Both BF16 grouped GEMMs require K aligned to 64 on V900.
-        # The down projection consumes the local shard after activation.
-        if (
-            weight_key is None
-            and activation_key is None
-            and moe_config.in_dtype == torch.bfloat16
-            and is_ppu_17()
-            and (
-                moe_config.hidden_dim % 64
-                or moe_config.intermediate_size_per_partition % 64
-            )
-        ):
-            return (
-                False,
-                "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
-            )
-        return True, None
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
