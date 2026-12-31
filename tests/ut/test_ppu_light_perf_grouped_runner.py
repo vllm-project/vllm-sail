@@ -2,6 +2,7 @@
 """Verify coalescing, rank evidence and independent preset verdicts on CPU."""
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -32,8 +33,9 @@ def parse_case(raw):
     return SimpleNamespace(name=name, requests=[Request(int(q), int(k or q))])
 
 
-def result(raw):
+def result(raw, devices):
     case = parse_case(raw)
+    timer = "graph_events" if devices == 1 else "graph_events_rank_max"
     return {
         "case": case.name,
         "requests": [asdict(r) for r in case.requests],
@@ -45,13 +47,13 @@ def result(raw):
                 "num_tokens": case.requests[0].query_len,
                 "finite": True,
                 "latency_us": {
-                    "timer": "graph_events_rank_max",
+                    "timer": timer,
                     "median": 100.25,
                     "count": 4,
                     "samples_us": [100.25] * 4,
                 },
             }
-            for _ in range(2)
+            for _ in range(devices)
         ],
     }
 
@@ -100,6 +102,7 @@ def bench(tmp_path, monkeypatch):
     )
     state = SimpleNamespace(
         runner=runner,
+        devices=2,
         args=args,
         presets=presets,
         overrides={},
@@ -114,8 +117,8 @@ def bench(tmp_path, monkeypatch):
             "model_id": model,
             "hf_model_id": model,
             "preset": preset,
-            "topology": {"kind": "single_node"},
-            "ppu_count": 2,
+            "topology": {"kind": "single_node", "devices_per_node": state.devices},
+            "ppu_count": state.devices,
             "dp_size": 1,
             "dp_size_local": 1,
             "hardware": "zhenwu_m890",
@@ -147,7 +150,7 @@ def bench(tmp_path, monkeypatch):
     for module, stub in {
         "torch": SimpleNamespace(
             cuda=SimpleNamespace(
-                device_count=lambda: 2, get_device_name=lambda _: "ZW-M890P"
+                device_count=lambda: state.devices, get_device_name=lambda _: "ZW-M890P"
             )
         ),
         "vllm.platforms": SimpleNamespace(
@@ -163,14 +166,14 @@ def bench(tmp_path, monkeypatch):
     def launch(argv, env, log, *, cwd):
         cli = parser.parse_args(argv[argv.index("forward") + 1 :])
         assert cli.model == str(checkpoint)
-        assert "--nproc-per-node=2" in argv
+        assert f"--nproc-per-node={state.devices}" in argv
         assert cwd != args.results_dir and args.results_dir not in cwd.parents
         state.launches.append((cli.case, cwd))
         # Reusing the combined log here would let a previous OOM poison this run.
         with Path(log.name).open("rb") as stream:
             runner._check_benchmark_oom(stream)
         log.write(f"launch {len(state.launches)}\n")
-        rows = [result(raw) for raw in cli.case]
+        rows = [result(raw, state.devices) for raw in cli.case]
         if len(state.launches) == 1:
             if state.invalid == "oom":
                 log.write("[rank0]: torch.OutOfMemoryError: test\n")
@@ -194,7 +197,9 @@ def read(bench, filename):
     return json.loads((bench.args.results_dir / filename).read_text())
 
 
-def test_merge_only_identical_arguments_and_split_evidence(bench):
+@pytest.mark.parametrize("devices", [1, 2])
+def test_merge_only_identical_arguments_and_split_evidence(bench, devices):
+    bench.devices = devices
     assert bench.runner.run_grouped(bench.args) == 0
     assert [cases for cases, _ in bench.launches] == [
         ["small=128", "medium=256", "small=1@64"],
@@ -213,10 +218,19 @@ def test_merge_only_identical_arguments_and_split_evidence(bench):
         "TP_decode_only",
     ]
     raw = read(bench, "forward.json")["presets"]
-    assert raw["TP_decode_only"] == [result("small=1@64")]
-    assert raw["TP_prefill_only"] == [result("small=128"), result("medium=256")]
+    assert raw["TP_decode_only"] == [result("small=1@64", devices)]
+    assert raw["TP_prefill_only"] == [
+        result("small=128", devices),
+        result("medium=256", devices),
+    ]
     measurements = read(bench, "measurement.json")["presets"]
     assert set(measurements["TP_decode_only"]["metrics"]) == {"small"}
+    assert set(measurements["TP_decode_only"]["config"]["checkpoint_files_sha256"]) == {
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+    }
     assert (
         "small=1@64"
         not in measurements["TP_prefill_only"]["config"]["benchmark_args"][
@@ -228,21 +242,74 @@ def test_merge_only_identical_arguments_and_split_evidence(bench):
     assert all(r["status"] == "captured" for r in summary["presets"].values())
 
 
+@pytest.mark.parametrize("missing", [None, "tiktoken.model", "tokenization_qwen4.py"])
+def test_qwen4_native_tokenizer_hashes(bench, tmp_path, missing):
+    bench.devices = 1
+    bench.overrides = {
+        name: {
+            "model_id": "Qwen/Qwen4-35B-A3B",
+            "hf_model_id": "Qwen/Qwen4-35B-A3B-FP8",
+        }
+        for name in bench.presets
+    }
+    checkpoint = tmp_path / "checkpoint"
+    compat = checkpoint / "tokenizer-compat"
+    compat.mkdir()
+    (checkpoint / "tokenizer.json").rename(compat / "tokenizer.json")
+    bench.runner.write_json(
+        checkpoint / "config.json",
+        {
+            "model_type": "qwen4_moe",
+            "text_config": {
+                "num_hidden_layers": 40,
+                "indexer_compress_ratio": 4,
+                "indexer_budget": 2048,
+            },
+            "quantization_config": {
+                "quant_method": "fp8",
+                "weight_block_size": [128, 128],
+            },
+        },
+    )
+    (checkpoint / "tiktoken.model").write_bytes(b"vocabulary")
+    (checkpoint / "tokenization_qwen4.py").write_bytes(b"raise AssertionError")
+    if missing:
+        (checkpoint / missing).unlink()
+        with pytest.raises(FileNotFoundError) as error:
+            bench.runner.run_grouped(bench.args)
+        assert Path(error.value.filename) == checkpoint / missing
+        assert not bench.launches
+        return
+
+    assert bench.runner.run_grouped(bench.args) == 0
+    expected = {
+        file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+        for file in checkpoint.iterdir()
+        if file.is_file()
+    }
+    measurements = read(bench, "measurement.json")["presets"]
+    for name in bench.presets:
+        assert measurements[name]["config"]["checkpoint_files_sha256"] == expected
+
+
 @pytest.mark.parametrize("capture", [True, False])
-def test_tep_group_has_its_own_baseline_and_public_verdict(bench, capture):
-    bench.args.presets = "TEP_decode_only"
+@pytest.mark.parametrize("topology, devices", [("TP", 1), ("TEP", 2)])
+def test_group_baseline_and_public_verdict(bench, capture, topology, devices):
+    bench.devices = devices
+    preset = f"{topology}_decode_only"
+    bench.args.presets = preset
     bench.args.capture_baseline = capture
-    bench.presets["TEP_decode_only"] = ["--case", "small=1@64"]
+    bench.presets[preset] = ["--case", "small=1@64"]
     if not capture:
         bench.baseline.mkdir(parents=True)
         bench.runner.write_json(
-            bench.baseline / "example-tep-decode-only-light-perf.json",
+            bench.baseline / f"example-{topology.lower()}-decode-only-light-perf.json",
             {"schema_version": 1, "metrics": {"small": {"median_us": 100}}},
         )
     assert bench.runner.run_grouped(bench.args) == 0
     report = read(bench, "summary.json")
     assert report["status"] == ("captured" if capture else "pass")
-    expected = {"TEP_decode_only": ["small"]}
+    expected = {preset: ["small"]}
     assert (
         bench.runner._grouped_summary(bench.args.results_dir, report, expected, capture)
         == report
