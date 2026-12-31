@@ -1,5 +1,5 @@
 name: PPU recipe fast sanity dispatch
-run-name: "M890 DeepSeek-V4.1-Flash Fast Sanity · #842 cubin + hgbin A/B"
+run-name: "M890 DeepSeek-V4.1-Flash Fast Sanity · #842 cache folder 180s 1024 MiB A/B"
 
 on:
   workflow_dispatch:

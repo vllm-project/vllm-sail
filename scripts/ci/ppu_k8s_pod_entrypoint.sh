@@ -642,25 +642,25 @@ PY
         # to checkpoints so the offline asset resolver finds the same path.
         mkdir -p "$HF_HOME/hub"
         # A timed-out seed leaves only complete kernels in the writable tree.
-        local cache seed_rc=0
+        local cache seed_rc=0 seed_timeout_s=180
         dg_cache_helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_dgcache.py"
         cache="$(mktemp -d "${TMPDIR:-/tmp}/ppu-dgcache.XXXXXX")"
         mkdir "$cache/warm"
         local seed_helper="$dg_cache_helper"
         case "$DG_TEST_ARM" in
-            before) seed_helper="${dg_cache_helper%/*}/dgcache_baseline_842.py" ;;
+            before) seed_helper="${dg_cache_helper%/*}/dgcache_baseline_842.py"; seed_timeout_s=10 ;;
             after) ;;
             *) exit 2 ;;
         esac
         echo "[dg-ab] arm=$DG_TEST_ARM" >&2
-        timeout -k 2s 10s python3 -IS "$seed_helper" "$dg_cache_root" "$cache" || seed_rc=$?
+        timeout -k 2s "${seed_timeout_s}s" python3 -IS "$seed_helper" "$dg_cache_root" "$cache" || seed_rc=$?
         case "$seed_rc" in
             0) ;;
-            124|137) echo "[dgcache] seed deadline exceeded limit_s=10 exit=$seed_rc" >&2 ;;
+            124|137) echo "[dgcache] seed deadline exceeded limit_s=$seed_timeout_s exit=$seed_rc" >&2 ;;
             *) echo "[dgcache] seed failed exit=$seed_rc" >&2 ;;
         esac
         rm -rf -- "$cache/pending_dir"
-        export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1
+        export DG_JIT_PRINT_LOAD_TIME=1 DG_JIT_PRINT_COMPILER_COMMAND=1 PYTHONUNBUFFERED=1
         python3 -IS "${dg_cache_helper%/*}/dgcache_measure_842.py" seed "$cache/warm" "$dg_cache_root"
         dg_cache_root="$cache/warm"
     fi
@@ -731,6 +731,7 @@ case "${mode}" in
         fi
         if [[ -n "$dg_cache_helper" ]]; then
             recipe_command=(python3 -IS "$dg_cache_helper" --run "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
+            recipe_command=(python3 -IS "${dg_cache_helper%/*}/dgcache_measure_842.py" watch "$DG_JIT_CACHE_DIR" "${recipe_command[@]}")
         fi
         recipe_rc=0
         "${recipe_command[@]}" || recipe_rc=$?
