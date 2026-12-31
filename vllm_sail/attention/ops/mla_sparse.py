@@ -729,6 +729,40 @@ def _paged_decode_inputs(
     return contexts, tables, request_ids if fp4 else None, schedule
 
 
+@triton.jit
+def _prepare_flat_indexer_rows(
+    seq, lengths, owners, contexts, request_ids, rows, BLOCK: tl.constexpr
+):
+    # SGLang SAIL #977. vLLM uses decode length to identify padding.
+    # A live row can legitimately have a zero compressed context.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < rows
+    active = tl.load(lengths + i, mask=mask, other=0) > 0
+    ctx = tl.load(seq + i, mask=mask, other=0)
+    owner = tl.load(owners + i, mask=mask, other=0)
+    tl.store(contexts + i, tl.where(active, ctx, 0), mask=mask)
+    tl.store(request_ids + i, tl.where(active, owner, -1 - i), mask=mask)
+
+
+def _can_prepare_flat_indexer_rows(seq, table, lengths, owners):
+    rows = lengths.shape[0]
+    return (
+        owners is not None
+        and seq.shape == (rows, 1)
+        and lengths.shape == owners.shape == (rows,)
+        and table.ndim == 2
+        and table.shape[0] == rows
+        and table.shape[1] > 0
+        and all(
+            x.dtype == torch.int32 and x.is_cuda and x.device == seq.device
+            for x in (seq, table, lengths, owners)
+        )
+        and all(x.is_contiguous() for x in (seq, lengths, owners))
+        and current_platform.is_ppu()
+        and current_platform.is_device_capability(89)
+    )
+
+
 def _paged_decode_rows(
     seq_lens,
     block_table,
@@ -742,6 +776,27 @@ def _paged_decode_rows(
     """Request-major [Q,1] rows, including safe, separately labelled padding."""
     batch = decode_lens.shape[0]
     device = seq_lens.device
+    if (
+        need_request_ids
+        and next_n == 1
+        and 0 < batch < 2**31 - 128
+        and _can_prepare_flat_indexer_rows(seq_lens, block_table, decode_lens, indices)
+    ):
+        contexts = torch.empty((batch, 1), dtype=torch.int32, device=device)
+        request_ids = torch.empty((batch,), dtype=torch.int32, device=device)
+        _prepare_flat_indexer_rows[(triton.cdiv(batch, 128),)](
+            seq_lens,
+            decode_lens,
+            indices,
+            contexts,
+            request_ids,
+            batch,
+            BLOCK=128,
+            num_warps=1,
+        )
+        # Keep the original independent table storage and schedule lifetime.
+        return contexts, block_table.repeat_interleave(1, dim=0), request_ids
+
     positions = torch.arange(next_n, device=device, dtype=torch.int32)
     if seq_lens.numel() == batch * next_n:
         contexts = seq_lens.reshape(batch, next_n)

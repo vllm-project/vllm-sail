@@ -118,6 +118,14 @@ def test_mxfp4_rejects_nonpositive_window_capacity(capacity):
     assert not calls
 
 
+def _cpu_paged_decode_rows(torch):
+    scope = {"torch": torch, "current_platform": NS(is_ppu=lambda: False)}
+    scope["_can_prepare_flat_indexer_rows"] = function(
+        INDEXER, "_can_prepare_flat_indexer_rows", scope
+    )
+    return function(INDEXER, "_paged_decode_rows", scope)
+
+
 @pytest.mark.requires_runtime
 @pytest.mark.parametrize(
     "contexts,lengths,expected",
@@ -129,7 +137,7 @@ def test_mxfp4_rejects_nonpositive_window_capacity(capacity):
 )
 def test_ragged_verify_keeps_request_contexts(contexts, lengths, expected):
     torch = pytest.importorskip("torch")
-    fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})
+    fn = _cpu_paged_decode_rows(torch)
     lens, tables, ids = fn(
         torch.tensor(contexts, dtype=torch.int32),
         torch.tensor([[11, 12], [21, 22]], dtype=torch.int32),
@@ -145,7 +153,7 @@ def test_ragged_verify_keeps_request_contexts(contexts, lengths, expected):
 @pytest.mark.requires_runtime
 def test_upstream_flattened_mtp_recovers_true_request_ownership():
     torch = pytest.importorskip("torch")
-    fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})
+    fn = _cpu_paged_decode_rows(torch)
     _, _, ids = fn(
         torch.tensor([[8], [9], [10], [7], [9], [10]], dtype=torch.int32),
         torch.zeros((6, 2), dtype=torch.int32),
@@ -160,7 +168,7 @@ def test_upstream_flattened_mtp_recovers_true_request_ownership():
 @pytest.mark.requires_runtime
 def test_varlen_device_rows_preserve_explicit_request_ids_and_padding():
     torch = pytest.importorskip("torch")
-    fn = function(INDEXER, "_paged_decode_rows", {"torch": torch})
+    fn = _cpu_paged_decode_rows(torch)
     contexts = torch.tensor([[8], [9], [10], [7], [9], [10], [0]], dtype=torch.int32)
     tables = torch.arange(14, dtype=torch.int32).reshape(7, 2)
     request_ids = torch.tensor([0, 0, 0, 1, 2, 2, 3], dtype=torch.int32)
@@ -175,3 +183,40 @@ def test_varlen_device_rows_preserve_explicit_request_ids_and_padding():
     assert torch.equal(lens, contexts)
     assert torch.equal(expanded_tables, tables)
     assert torch.equal(ids, request_ids)
+
+
+@pytest.mark.parametrize("rows", [64, 128])
+def test_flat_verify_rows_require_device_owners(rows):
+    platform = NS(is_ppu=lambda: True, is_device_capability=lambda cap: cap == 89)
+    allowed = function(
+        INDEXER,
+        "_can_prepare_flat_indexer_rows",
+        {"current_platform": platform, "torch": NS(int32="i32")},
+    )
+
+    def tensor(*shape):
+        return NS(
+            shape=shape,
+            ndim=len(shape),
+            is_contiguous=lambda: True,
+            dtype="i32",
+            is_cuda=True,
+            device=0,
+        )
+
+    seq, table = tensor(rows, 1), tensor(rows, 1024)
+    lens, ids = tensor(rows), tensor(rows)
+    assert allowed(seq, table, lens, ids)
+    assert not allowed(seq, table, lens, None)
+    assert not allowed(seq, table, lens, tensor(rows - 1))
+    assert not allowed(seq, tensor(rows, 0), lens, ids)
+    for value in (seq, table, lens, ids):
+        for field, bad in (("dtype", "i64"), ("device", 1), ("is_cuda", False)):
+            good = getattr(value, field)
+            setattr(value, field, bad)
+            assert not allowed(seq, table, lens, ids)
+            setattr(value, field, good)
+    ids.is_contiguous = lambda: False
+    assert not allowed(seq, table, lens, ids)
+    platform.is_ppu = lambda: False
+    assert not allowed(seq, table, lens, tensor(rows))
