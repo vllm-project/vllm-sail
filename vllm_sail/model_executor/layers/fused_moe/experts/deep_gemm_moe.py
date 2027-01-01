@@ -1230,7 +1230,10 @@ class PPUDeepGemmExpertsMXFP4MXFP8(PPUDeepGemmExpertsMXFP4):
 
     @staticmethod
     def _gemm(x, weight, scale, output, expert_ids):
-        assert x.ndim == 2 and x.shape[1] % 32 == 0
+        if x.ndim != 2 or x.shape[1] % 32:
+            raise ValueError(
+                f"MXFP8 input must be a matrix with K divisible by 32, got {x.shape}"
+            )
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
             _mxfp8_e4m3_quantize_triton,
         )

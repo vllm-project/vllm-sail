@@ -13,10 +13,10 @@ SOURCE = f"{ROOT}/experts/deep_gemm_moe.py"
 EXPERT = "PPUDeepGemmExpertsMXFP4MXFP8"
 
 
-@pytest.mark.parametrize("shape", [(2, 31), (1, 2, 32)])
+@pytest.mark.parametrize("shape", [(32,), (2, 31), (1, 2, 32)])
 def test_mx_gemm_rejects_incomplete_groups(shape):
     gemm = function(SOURCE, f"{EXPERT}._gemm", {})
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="matrix with K divisible by 32"):
         gemm(np.empty(shape), None, None, None, None)
 
 
