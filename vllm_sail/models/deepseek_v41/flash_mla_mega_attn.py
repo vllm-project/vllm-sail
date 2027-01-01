@@ -285,6 +285,21 @@ def _call_fused(entry: str, *, metadata_inputs=None, **kwargs):
 
             if fp4_direct_requested(kwargs):
                 return decode_fp4_direct(api, **kwargs)
+        if (
+            float_decode
+            and getattr(ppu_envs, "VLLM_SAIL_DSV41_HS64", False)
+            and not ppu_envs.VLLM_SAIL_FUSED_ATTN_FP4_DIRECT
+            and getattr(api, "DECODE_METADATA_ABI", None) in (None, 0)
+            and callable(getattr(api, "decode", None))
+        ):
+            from .flash_dispatch import verification_batch
+
+            layer = metadata_inputs[0]
+            q = kwargs["q"]
+            if verification_batch(layer, q.shape[0]):
+                from .hs64_kv import compact_target
+
+                kwargs = compact_target(layer, kwargs)
         if float_decode and ppu_envs.VLLM_SAIL_FUSED_ATTN_METADATA_CACHE:
             if getattr(api, "DECODE_METADATA_ABI", None) != 1:
                 logger.warning_once(
@@ -746,6 +761,62 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
                 output.data[num_tokens:].zero_()
                 output.scale[num_tokens:].zero_()
 
+    def _indexer_cls(self, k_cache):
+        base = super()._indexer_cls(k_cache)
+        if not self._nvfp4_kv or not ppu_envs.VLLM_SAIL_OPT_PER_TOKEN_FP8:
+            return base
+        from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+
+        from .joint_query import FlashIndexer
+
+        return FlashIndexer if base is DeepseekV4Indexer else base
+
+    def _wq_b_proj(self, qr, qr_scale=None):
+        if getattr(self, "_sail_joint_weights", None) is not None:
+            from .joint_query import ProjectedQueries
+
+            if isinstance(qr, ProjectedQueries):
+                return qr.main
+        return super()._wq_b_proj(qr, qr_scale)
+
+    def _prepare_and_attn(
+        self,
+        hidden_states,
+        qr,
+        kv,
+        qr_scale,
+        kv_score,
+        indexer_weights,
+        positions,
+        attn_out,
+    ):
+        params = getattr(self, "_sail_joint_weights", None)
+        if (
+            params is not None
+            and qr_scale is None
+            and isinstance(qr, torch.Tensor)
+            and qr.dtype == torch.bfloat16
+            and qr.ndim == 2
+            and qr.shape[1] == self.q_lora_rank
+            and qr.is_contiguous()
+            and qr.device == params[1].device
+        ):
+            from .flash_dispatch import verification_batch
+            from .joint_query import project_queries
+
+            if verification_batch(self, qr.shape[0]):
+                qr = project_queries(params, qr)
+        return super()._prepare_and_attn(
+            hidden_states,
+            qr,
+            kv,
+            qr_scale,
+            kv_score,
+            indexer_weights,
+            positions,
+            attn_out,
+        )
+
     def __init__(self, *args, **kwargs) -> None:
         config = args[0] if args else kwargs["vllm_config"]
         # Resolve and pin the mode before the parent constructor reads packed_kv_cache_dtype.
@@ -773,6 +844,32 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
         # baseline V4.1 class hardcodes).
         self._einsum_recipe = _PPU_EINSUM_RECIPE
         self._tma_aligned_scales = False
+        self._sail_joint_weights = None
+        self._sail_flash_target = False
+        if (
+            self._nvfp4_kv
+            and not self._direct_int_kv
+            and getattr(ppu_envs, "VLLM_SAIL_OPT_PER_TOKEN_FP8", False)
+            and current_platform.is_ppu()
+            and current_platform.is_device_capability(89)
+        ):
+            from .flash_dispatch import decode_width, flash_target, text_config
+
+            if flash_target(config):
+                hf = text_config(config)
+                self._sail_target_layers = hf.num_hidden_layers
+                self._sail_flash_target = 0 <= self.layer_id < self._sail_target_layers
+                self._sail_decode_width = decode_width(config)
+                scheduler = config.scheduler_config
+                self._sail_hs64_capacity = min(
+                    scheduler.max_num_batched_tokens,
+                    scheduler.max_num_seqs * (self._sail_decode_width or 1),
+                )
+                self._sail_index_topk = getattr(hf, "index_topk", 0)
+                self._sail_replay_start = max(
+                    getattr(hf, "kv_source_layer_ids", None)
+                    or [self._sail_target_layers]
+                )
         if self._direct_int_kv:
             if self.kv_cache_dtype != "fp8_ds_mla" or not self.kv_mxfp8:
                 raise ValueError(
@@ -972,6 +1069,10 @@ class PPUDeepseekV4MegaAttnAttention(DeepseekV4MegaAttnAttention):
     ) -> None:
         """Select the projection after the linear loaders finalize wo_a."""
         self._uses_channelwise_o_proj = False
+        if getattr(self, "_sail_flash_target", False):
+            from .joint_query import joint_weights
+
+            self._sail_joint_weights = joint_weights(self)
         weight = self.wo_a.weight
         scale = getattr(self.wo_a, "weight_scale", None)
         rows = self.n_local_groups * self.o_lora_rank
