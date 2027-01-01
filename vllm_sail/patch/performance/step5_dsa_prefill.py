@@ -15,6 +15,7 @@ from vllm_sail import envs
 from vllm_sail.models.step5.ops import dsa_native as modern
 from vllm_sail.models.step5.ops import score_pipeline
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _ADAPTER = "vllm.models.step5.nvidia.flashinfer_sparse"
 _ATTENTION = "vllm.models.step5.nvidia.sparse_attention"
@@ -78,7 +79,7 @@ def backend():
 
 
 def enabled():
-    return (not _REFERENCE.get() and current_platform.is_ppu()
+    return (not _REFERENCE.get() and is_ppu(current_platform)
             and backend() != "flashinfer")
 
 

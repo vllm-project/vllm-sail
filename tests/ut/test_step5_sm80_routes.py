@@ -1,30 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for SM80 installation routing, without torch, vLLM or Triton."""
 
-import ast
 import functools
-from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from tests.support.modules import load_patch
+from tests.support.source import ROOT, function
+
 QK_PATCH = ROOT / "vllm_sail/patch/performance/step5_qknorm_rope_cache.py"
 QK_OPS = ROOT / "vllm_sail/models/step5/ops/qknorm_rope_cache.py"
 ROUTER_PATCH = ROOT / "vllm_sail/patch/performance/step5_fused_router.py"
-
-
-def _load(path, name, namespace):
-    tree = ast.parse(path.read_text())
-    node = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name
-    )
-    node.decorator_list = []
-    node.body = [n for n in node.body if not isinstance(n, ast.ImportFrom)]
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    return namespace[name]
 
 
 def _platform(capability, ppu=True):
@@ -38,8 +26,6 @@ def _platform(capability, ppu=True):
 def test_paged_sm80_baseline_accepts_both_storage_without_changing_sm89(
     monkeypatch, capability, ppu, storage
 ):
-    import sys
-
     calls = []
 
     def software(*args, **kwargs):
@@ -55,7 +41,7 @@ def test_paged_sm80_baseline_accepts_both_storage_without_changing_sm89(
         "vllm_sail.models.step5.ops.soft_fp8",
         SimpleNamespace(paged_mqa_logits_sm90=software),
     )
-    route = _load(
+    route = function(
         ROOT / "vllm_sail/patch/performance/step5_dsa.py",
         "_paged_baseline",
         {"current_platform": _platform(capability, ppu)},
@@ -69,7 +55,7 @@ def test_paged_sm80_baseline_accepts_both_storage_without_changing_sm89(
 
 @pytest.mark.parametrize("capability,ppu", [(89, True), (90, True), (80, False)])
 def test_qk_sm89_keeps_the_same_callable(capability, ppu):
-    select = _load(
+    select = function(
         QK_PATCH,
         "_select_cache_route",
         {
@@ -89,7 +75,7 @@ def _sm80_qk_route(calls, *, enabled=True, supported=True):
         calls.append(("sm80", args))
         return "q", "k"
 
-    select = _load(
+    select = function(
         QK_PATCH,
         "_select_cache_route",
         {
@@ -182,17 +168,19 @@ def test_qk_sm80_accepts_quantized_q_keywords(q_dtype, q_scale, fast):
 
 
 @pytest.mark.parametrize("capability,expected", [(80, "sm80"), (89, "sm89")])
-def test_qk_registration_selects_once_and_keeps_mutations(capability, expected):
+def test_qk_registration_selects_once_and_keeps_mutations(
+    modules, capability, expected
+):
+    modules("vllm.platforms", current_platform=_platform(capability))
     records = []
     namespace = {
         "_registered": False,
-        "current_platform": _platform(capability),
         "_fused_prepare": "sm89",
         "_fused_prepare_sm80": "sm80",
         "_fused_prepare_fake": "fake",
         "direct_register_custom_op": lambda **kwargs: records.append(kwargs),
     }
-    register = _load(QK_OPS, "register_ops", namespace)
+    register = function(QK_OPS, "register_ops", namespace)
     register()
     register()
     assert len(records) == 1
@@ -202,26 +190,26 @@ def test_qk_registration_selects_once_and_keeps_mutations(capability, expected):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_sm80_router_never_installs_megamoe(enabled):
+def test_sm80_router_never_installs_megamoe(modules, enabled):
+    modules("vllm.platforms", current_platform=_platform(80))
     calls = []
     namespace = {
         "_installed": False,
-        "current_platform": _platform(80),
         "envs": SimpleNamespace(VLLM_SAIL_STEP5_FUSED_ROUTER=enabled),
         "_install_independent_topk_sm80": lambda: calls.append("sm80"),
     }
-    install = _load(ROUTER_PATCH, "install", namespace)
+    install = function(ROUTER_PATCH, "install", namespace)
     install()
     install()
     assert calls == (["sm80"] if enabled else [])
     assert namespace["_installed"]
 
 
-def test_sm89_disabled_router_does_not_install_independent_topk():
+def test_sm89_disabled_router_does_not_install_independent_topk(modules):
+    modules("vllm.platforms", current_platform=_platform(89))
     calls = []
     namespace = {
         "_installed": False,
-        "current_platform": _platform(89),
         "envs": SimpleNamespace(
             VLLM_SAIL_STEP5_FUSED_ROUTER=False,
             VLLM_SAIL_STEP5_MEGA_MOE_OVERLAP=False,
@@ -229,30 +217,21 @@ def test_sm89_disabled_router_does_not_install_independent_topk():
         ),
         "_install_independent_topk": lambda: calls.append("topk"),
     }
-    install = _load(ROUTER_PATCH, "install", namespace)
+    install = function(ROUTER_PATCH, "install", namespace)
     install()
     install()
     assert namespace["_installed"] and calls == []
 
 
 def test_sm89_installed_topk_delegates_after_switch_is_disabled():
-    node = next(
-        n
-        for n in ast.walk(ast.parse(ROUTER_PATCH.read_text()))
-        if isinstance(n, ast.FunctionDef) and n.name == "topk_sigmoid"
-    )
-    node.decorator_list = []
     calls = []
     namespace = {
         "envs": SimpleNamespace(VLLM_SAIL_STEP5_FUSED_ROUTER=False),
         "original": lambda *args: calls.append(args) or "native",
     }
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(ROUTER_PATCH), "exec"),
-        namespace,
-    )
+    topk = function(ROUTER_PATCH, "_install_independent_topk.topk_sigmoid", namespace)
     inputs = (object(), object(), object(), SimpleNamespace(shape=(1, 352)))
-    assert namespace["topk_sigmoid"](*inputs, True, "bias", 2.0) == "native"
+    assert topk(*inputs, True, "bias", 2.0) == "native"
     assert calls == [(*inputs, True, "bias", 2.0)]
 
 
@@ -267,9 +246,9 @@ def test_qk_enabled_after_disabled_start_keeps_upstream_when_op_is_missing(capab
         "torch": SimpleNamespace(ops=SimpleNamespace(vllm=SimpleNamespace())),
     }
     if capability == 80:
-        route = _load(QK_PATCH, "_select_cache_route", namespace)(object())
+        route = function(QK_PATCH, "_select_cache_route", namespace)(object())
     else:
-        route = _load(QK_PATCH, "fused_qknorm_rope_cache", namespace)
+        route = function(QK_PATCH, "fused_qknorm_rope_cache", namespace)
     args = (QKV(), *([None] * 7), 16, 1, 192, 64, 1e-6, 1.0)
     assert route(*args) == "native"
     assert calls[0][0] == args
@@ -308,10 +287,10 @@ def test_sm89_qk_large_token_grid_keeps_second_axis_bounded(rows, paired):
     tensors = [Tensor() for _ in range(8)]
     if paired:
         path = ROOT / "vllm_sail/models/step5/ops/sliding_qknorm_rope_cache.py"
-        launch = _load(path, "sliding_paired", namespace)
+        launch = function(path, "sliding_paired", namespace)
         launch(*tensors, 16, 1, 192, 192, 1e-6, 1.0, tile=1)
     else:
-        launch = _load(QK_OPS, "_fused_prepare", namespace)
+        launch = function(QK_OPS, "_fused_prepare", namespace)
         launch(*tensors, 16, 1, 64, 1e-6, 1.0)
     grid, kwargs = records[0]
     assert grid == ((rows, 18) if rows > 65535 else (18, rows))
@@ -332,7 +311,7 @@ def test_sm89_qk_large_token_grid_keeps_second_axis_bounded(rows, paired):
     ],
 )
 def test_sm80_qk_tiles_keep_second_grid_bounded(rows, rotary, expected):
-    config = _load(QK_OPS, "_sm80_launch_config", {})
+    config = function(QK_OPS, "_sm80_launch_config", {})
     assert config(rows, rotary) == expected
     assert (rows + expected[0] - 1) // expected[0] <= 65535
 
@@ -341,13 +320,12 @@ def test_sm80_qk_tiles_keep_second_grid_bounded(rows, rotary, expected):
     "rows,warps", [(1, 8), (64, 8), (65, 4), (384, 4), (385, 1), (512, 1)]
 )
 def test_sm80_router_uses_its_measured_buckets(rows, warps):
-    config = _load(ROUTER_PATCH, "_sm80_topk_warps", {})
+    config = function(ROUTER_PATCH, "_sm80_topk_warps", {})
     assert config(rows) == warps
 
 
 def _indexer_fixture(monkeypatch, *, tokens=2048, heads=4, capability=80, enabled=True):
     import math
-    import sys
 
     class Tensor:
         def __init__(self, shape, dtype="bf16"):
@@ -409,15 +387,8 @@ def _indexer_fixture(monkeypatch, *, tokens=2048, heads=4, capability=80, enable
         "envs": SimpleNamespace(VLLM_SAIL_STEP5_INDEXER_PER_TOKEN=enabled),
     }
     path = ROOT / "vllm_sail/models/step5/ops/soft_fp8.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "ByteFP8Launch"
-    )
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    launcher = namespace["ByteFP8Launch"](
+    launch = function(path, "ByteFP8Launch", namespace)
+    launcher = launch(
         Kernel("upstream"), Kernel("baseline"), (8,), optimize_indexer=True
     )
     args = [
@@ -564,7 +535,7 @@ def test_sm80_and_sm89_admission_covers_both_phases(capability, name, prefill, r
             ),
         )
     }
-    check = _load(path, "device_reason", namespace)
+    check = function(path, "device_reason", namespace)
     assert check("cuda:0", prefill=prefill) == reason
 
 
@@ -590,8 +561,8 @@ def test_sm80_prefill_requires_its_own_compiled_op(
             queried.append(selected) or (object() if available else None)
         ),
     }
-    _load(path, "prefill_op_kind", namespace)
-    candidate = _load(path, "candidate_reason", namespace)
+    function(path, "prefill_op_kind", namespace)
+    candidate = function(path, "candidate_reason", namespace)
     assert candidate((512, 16, 192), "bf16", "cuda:0", 64, 513, 0.1) == (
         None if available else "missing_op"
     )
@@ -608,7 +579,7 @@ def test_sm80_fp8_prefill_setting_keeps_reference_fallback(monkeypatch):
         "prefill_op_kind": lambda _: "prefill_sm80",
         "torch": SimpleNamespace(bfloat16="bf16"),
     }
-    candidate = _load(path, "candidate_reason", namespace)
+    candidate = function(path, "candidate_reason", namespace)
     assert (
         candidate((512, 16, 192), "bf16", "cuda:0", 64, 513, 0.1) == "sm80_fp8_prefill"
     )
@@ -625,8 +596,8 @@ def test_decode_selects_the_device_kernel_family(capability, prefill_kind, decod
             cuda=SimpleNamespace(get_device_capability=lambda _: capability)
         )
     }
-    assert _load(path, "prefill_op_kind", namespace)("cuda:0") == prefill_kind
-    assert _load(path, "decode_op_kind", namespace)("cuda:0") == decode_kind
+    assert function(path, "prefill_op_kind", namespace)("cuda:0") == prefill_kind
+    assert function(path, "decode_op_kind", namespace)("cuda:0") == decode_kind
 
 
 def test_sm80_missing_launchers_report_no_compiled_op(monkeypatch):
@@ -704,25 +675,19 @@ def _prefill_protocol_fixture(batch, capability=(8, 0)):
         empty=lambda shape, dtype, device: Tensor(shape, dtype),
     )
     path = ROOT / "vllm_sail/models/step5/ops/dsa_native.py"
-    nodes = [
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef | ast.ClassDef)
-    ]
-    namespace = {"torch": torch, "math": math, "_INT_MAX": 2147483647}
-    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "torch", torch)
+        native = load_patch(path)
     calls = []
 
     def op(*args):
         calls.append(args[2].values())
         args[7].fill_(1)
 
-    namespace.update(
-        compiled_op=lambda kind: op,
-        record_submission=lambda kind: None,
-        _submit_attention=lambda function, kind, *args: function(*args),
-        _upload_tiles=lambda rows, device: Tensor((2, len(rows[0])), "i32"),
-    )
+    native.compiled_op = lambda kind: op
+    native.record_submission = lambda kind: None
+    native._submit_attention = lambda function, kind, *args: function(*args)
+    native._upload_tiles = lambda rows, device: Tensor((2, len(rows[0])), "i32")
     q, cache, table = (
         Tensor((5, 8, 192)),
         Tensor((128, 1, 64, 384)),
@@ -733,7 +698,7 @@ def _prefill_protocol_fixture(batch, capability=(8, 0)):
         Tensor((5,), "i64"),
         Tensor((5,), "i64"),
     )
-    plan = namespace["NativePrefill"](
+    plan = native.NativePrefill(
         q.shape, q.device, [4096, 4097, 4098, 4000, 4001], 3, 0.1, batch_attention=batch
     )
     plan.positions, plan.owners, plan.chunk_rows = positions, owners, (2, 3)
@@ -747,7 +712,7 @@ def _prefill_protocol_fixture(batch, capability=(8, 0)):
         output=output,
         selected=Tensor((3, 3), "i64"),
         calls=calls,
-        namespace=namespace,
+        native=native,
     )
 
 
@@ -808,7 +773,7 @@ def test_sm80_prefill_invalid_chunk_never_submits(error):
 def test_sm80_prefill_missing_op_rejects_before_binding():
     data = _prefill_protocol_fixture(True)
     data.plan.release()
-    data.namespace["compiled_op"] = lambda kind: None
+    data.native.compiled_op = lambda kind: None
     reason = data.plan.bind(
         data.q, data.cache, data.table, [0, 3, 5], data.output, None, None
     )
@@ -833,7 +798,7 @@ def test_sm80_prefill_failed_batch_launch_cannot_be_retried():
         launches.append(args)
         raise RuntimeError("native launch failed")
 
-    data.namespace["compiled_op"] = lambda kind: fail
+    data.native.compiled_op = lambda kind: fail
     with pytest.raises(RuntimeError, match="native launch failed"):
         plan.finish(data.q, data.cache, data.output[:5])
     with pytest.raises(RuntimeError, match="already finished"):
@@ -855,10 +820,8 @@ def test_sm80_prefill_failed_batch_launch_cannot_be_retried():
     ],
 )
 def test_grouped_plan_storage_and_architecture_admission(
-    monkeypatch, capability, heads, half, accepted
+    monkeypatch, modules, capability, heads, half, accepted
 ):
-    import sys
-
     path = ROOT / "vllm_sail/models/step5/ops/score_pipeline.py"
     calls = []
     torch = SimpleNamespace(
@@ -887,11 +850,11 @@ def test_grouped_plan_storage_and_architecture_admission(
         calls.append(kwargs)
         return "plan"
 
-    attach = _load(
+    modules("vllm_sail.envs", VLLM_STEP5_INDEXER_FP8_AS_FP16=half)
+    attach = function(
         path,
         "attach_packed_plan",
         dict(
-            envs=SimpleNamespace(VLLM_STEP5_INDEXER_FP8_AS_FP16=half),
             compact_enabled=lambda: True,
             _PACKED_ATTRIBUTE="plan",
             _EXPERIMENT=SimpleNamespace(get=lambda: False),
@@ -922,10 +885,8 @@ def test_grouped_plan_storage_and_architecture_admission(
 def test_single_pair_tail_accepts_contiguous_view_with_unused_stride(
     monkeypatch, shape, stride, dtype, wide, accepted
 ):
-    import sys
-
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(int32="i32", int64="i64"))
-    validate = _load(
+    validate = function(
         ROOT / "vllm_sail/models/step5/ops/score_pipeline.py", "_integer_tensor", {}
     )
     tensor = SimpleNamespace(
@@ -950,8 +911,6 @@ def test_single_pair_tail_accepts_contiguous_view_with_unused_stride(
 def test_layer_compact_preserves_v1_and_sm89_contract(
     monkeypatch, capability, heads, mode, expected
 ):
-    import sys
-
     monkeypatch.setitem(
         sys.modules,
         "torch",
@@ -960,7 +919,7 @@ def test_layer_compact_preserves_v1_and_sm89_contract(
         ),
     )
     path = ROOT / "vllm_sail/models/step5/ops/score_pipeline.py"
-    compact = _load(path, "_layer_compact", {})
+    compact = function(path, "_layer_compact", {})
     query = SimpleNamespace(device="cuda:0", stride=lambda _: 256)
     assert compact(query, (0, 256), 1024, heads, mode) is expected
     assert not compact(query, (0, 255), 1024, heads, mode)
@@ -973,8 +932,6 @@ def test_layer_compact_preserves_v1_and_sm89_contract(
 def test_grouped_dispatch_keeps_architecture_specific_defaults(
     monkeypatch, capability, heads, half
 ):
-    import sys
-
     calls = []
     path = ROOT / "vllm_sail/models/step5/ops/sparse_attention_opt.py"
     prefix = "vllm_sail.models.step5.ops"
@@ -1011,7 +968,7 @@ def test_grouped_dispatch_keeps_architecture_specific_defaults(
         _grouped_scores_sm89="sm89",
         _submit_scores=lambda *a: calls.append(a),
     )
-    launch = _load(path, "grouped_paged_logits", namespace)
+    launch = function(path, "grouped_paged_logits", namespace)
     assert (
         launch(query, weights, packed, lengths, spans, 8192, 256, heads, 1) == "scores"
     )

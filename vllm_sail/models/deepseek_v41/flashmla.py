@@ -24,6 +24,7 @@ from vllm_sail.models.deepseek_v4.flashmla import (
     DeepseekV4FlashMLAAttention as PPUV4FlashMLAAttention,
 )
 from vllm_sail.models.deepseek_v41.config import int8_w8a8_enabled
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(f"vllm.ppu.{__name__}")
 
@@ -37,7 +38,7 @@ def _query_only_swa(swa):
 
 
 def _kernel_page_spec(spec, backend):
-    if spec is None or not current_platform.is_ppu():
+    if spec is None or not is_ppu(current_platform):
         return spec
     # Split interleaved pages before grouping only for a fixed kernel size.
     sizes = backend.get_supported_kernel_block_sizes(spec)
@@ -57,7 +58,7 @@ def _kernel_page_spec(spec, backend):
 class PPUDeepseekV41FlashMLABackend(DeepseekV4FlashMLABackend):
     @classmethod
     def supports_compute_capability(cls, capability):
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return True
         return super().supports_compute_capability(capability)
 
@@ -76,7 +77,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
         super().__init__(*args, **kwargs)
         # Older vLLM slices prefill to the live SM90 heads. Keep the full
         # output stride on PPU so contiguous() cannot redirect writes.
-        if current_platform.is_ppu() and hasattr(self, "_prefill_num_heads"):
+        if is_ppu(current_platform) and hasattr(self, "_prefill_num_heads"):
             self._prefill_num_heads = self.padded_heads
         # DeepseekV41ForCausalLM publishes the PPU W8A8 decision before building
         # layers; snapshot it like the PPU V4 recipe instead of re-deriving it.
@@ -88,7 +89,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
         if (
             chunk
             and self._ppu_int8
-            and current_platform.is_ppu()
+            and is_ppu(current_platform)
             and not self.kv_mxfp8
             and not self.use_pcp
             and self.n_local_heads == self.n_heads
@@ -99,7 +100,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             # V900 cannot use the smaller SM90 sparse decode kernels.
             if current_platform.is_device_capability_family(90):
                 if num_heads > 128:
@@ -112,7 +113,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
 
     def forward_mqa(self, q, kv, positions, output) -> None:
         super().forward_mqa(q, kv, positions, output)
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return
 
         metadata = get_forward_context().attn_metadata
@@ -127,7 +128,7 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
                 output[num_tokens:].zero_()
 
     def _o_proj(self, o, positions):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return super()._o_proj(o, positions)
         # Projection weights cover only the local heads, excluding decode padding.
         o = o[:, : self.n_local_heads]

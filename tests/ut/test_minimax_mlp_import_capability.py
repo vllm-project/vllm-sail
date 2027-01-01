@@ -267,14 +267,16 @@ def test_complete_mlp_constructor_preserves_upstream_body(upstream_source_root):
     regions = [node for node in local.body if isinstance(node, ast.If)]
     assert len(regions) == 2
     import_guard, capability_guard = regions
-    assert ast.unparse(import_guard.test) == "not current_platform.is_ppu()"
+    helper_import = local.body.pop(local.body.index(import_guard) - 1)
+    assert ast.unparse(helper_import) == "from vllm_sail.platform_utils import is_ppu"
+    assert ast.unparse(import_guard.test) == "not is_ppu(current_platform)"
     assert len(import_guard.body) == 1 and not import_guard.orelse
     local.body[local.body.index(import_guard)] = import_guard.body[0]
     assert isinstance(capability_guard.test, ast.BoolOp)
     assert isinstance(capability_guard.test.op, ast.And)
     assert len(capability_guard.test.values) == 2
     assert (
-        ast.unparse(capability_guard.test.values[0]) == "not current_platform.is_ppu()"
+        ast.unparse(capability_guard.test.values[0]) == "not is_ppu(current_platform)"
     )
     capability_guard.test = capability_guard.test.values[1]
     assert ast.dump(local) == ast.dump(upstream)

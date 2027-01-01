@@ -13,7 +13,7 @@ The routing is controlled by the ``VLLM_SAIL_USE_PLA`` environment variable
 (default: on) -- the same switch that gates the decode PLA kernels -- and is
 only effective when all of the following hold:
 
-* running on the PPU platform (``current_platform.is_ppu()``);
+* running on the PPU platform (``is_ppu(current_platform)``);
 * the ``pla`` package is importable;
 * the per-model constraints of the FlashQLA kernel are satisfied (checked by
   the caller): head dims K == V == 128, and the TP-sharded
@@ -37,6 +37,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -54,7 +55,7 @@ def _resolve_sail_cuda_pla_prefill() -> None:
     multiple threads resolve exactly once.
     """
     global _resolved, _chunk_fwd_fn, _supported_head_configs, _supports_raw_cu_seqlens
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_USE_PLA:
         return
     # Fast path: after the first resolution, skip the lock entirely.
     if _resolved:
@@ -72,7 +73,7 @@ def _resolve_sail_cuda_pla_prefill() -> None:
                 "VLLM_SAIL_USE_PLA=0 setting to restore full performance."
             )
             return
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return
 
         try:
@@ -127,7 +128,7 @@ def _resolve_sail_cuda_pla_prefill() -> None:
 
 def get_sail_cuda_pla_prefill_fwd() -> Callable[..., Any] | None:
     """Return ``chunk_gated_delta_rule_fwd`` if usable, else ``None``."""
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_USE_PLA:
         return None
     _resolve_sail_cuda_pla_prefill()
     return _chunk_fwd_fn
@@ -144,7 +145,7 @@ def get_sail_cuda_pla_prefill_head_configs() -> frozenset[tuple[int, int]]:
     Empty when the PLA prefill kernel is unavailable, so membership tests
     against it naturally reject every configuration.
     """
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_USE_PLA:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_USE_PLA:
         return frozenset()
     _resolve_sail_cuda_pla_prefill()
     return _supported_head_configs

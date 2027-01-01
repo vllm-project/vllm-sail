@@ -20,6 +20,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.models.deepseek_v41.flashmla import DeepseekV41FlashMLAAttention
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 # vLLM's dictConfig only configures the "vllm" subtree; a "vllm_sail.*" logger
 # has no handler and drops INFO records, which would hide the attention-class
@@ -54,7 +55,7 @@ def _select_dsv4_attn_cls(vllm_config):
     )
 
     selected = original(vllm_config)
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return selected
 
     direct_int = direct_int_kv_enabled(vllm_config)
@@ -125,7 +126,7 @@ def _select_dsv4_attn_cls(vllm_config):
     remove_when="The V4.1 scale-name helper queries the linear quantization method's parameter contract.",
 )
 def _linear_scale_param_name(vllm_config, expert_dtype):
-    if current_platform.is_ppu() and getattr(
+    if is_ppu(current_platform) and getattr(
         vllm_config.quant_config, "fp8_channelwise_layers", None
     ):
         return "weight_scale"
@@ -179,7 +180,7 @@ def _engram_forward(self, hidden_states, hash_ids, token_mask=None):
     if (
         limit <= 0
         or hidden_states.shape[0] <= limit
-        or not current_platform.is_ppu()
+        or not is_ppu(current_platform)
         or not int8_w8a8_enabled()
         or self.use_sequence_parallel
         or self._batch is not None

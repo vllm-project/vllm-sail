@@ -55,7 +55,9 @@ def test_sm80_direct_v1_preserves_oracle_metadata_graph_and_tail(
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     import vllm_sail
 
@@ -307,7 +309,9 @@ def test_sm80_grouped_prefill_preserves_scores_selection_and_graph(
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     data = _sm80_grouped_case(storage, heads, next_n)
     expected, actual = data.reference(), data.candidate()
@@ -330,7 +334,9 @@ def test_sm80_grouped_prefill_real_outer_groups_chunks_and_budget(
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     from tests.support.step5_attention_cases import prefill_lifecycle_case, resolve_case
     from tests.support.step5_attention_testing import prepare_case
@@ -521,7 +527,9 @@ def test_sm80_prefill_query_tiles_preserve_selection_order_causality_and_graph(
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     data = _sm80_prefill_pair_case(heads, pattern, width=width)
     expected, actual = data.call(1), data.call(2)
@@ -546,8 +554,9 @@ def test_direct_fp8_decode_schedule(monkeypatch, rows, capacity, mode):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     vllm_sail.register_out_of_tree()
     from vllm.models.step5.common.ops import sparse_indexer_scores
@@ -605,8 +614,9 @@ def test_native_paired_decode(gate_enabled, rows):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     vllm_sail.register_out_of_tree()
     from vllm_sail.models.step5.ops.dsa_native import compiled_op
@@ -964,8 +974,9 @@ def test_sm80_selector_wrapper_matches_cpu_and_replays(
     from vllm.platforms import current_platform
 
     from vllm_sail.models.step5.ops.selector_v2 import select_regions
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E PPU")
     monkeypatch.setenv("VLLM_SAIL_STEP5_DSA_SELECTOR_FUSED_SORT", str(int(fused)))
     torch.manual_seed(197)
@@ -1007,8 +1018,9 @@ def test_sm80_selector_packed_keeps_page_mapping(threads):
     from vllm.platforms import current_platform
 
     from vllm_sail.models.step5.ops.selector_v2 import raw_select
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E PPU")
     rows, heads, width, k = 8, 2, 8192, 512
     torch.manual_seed(198)
@@ -1152,7 +1164,9 @@ def test_sm80_prefill_real_multichunk_matches_flashinfer(
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     from tests.support.step5_attention_cases import prefill_lifecycle_case
     from tests.support.step5_attention_testing import (
@@ -1200,7 +1214,9 @@ def test_sm80_prefill_real_multichunk_fallback_matches_reference(monkeypatch, fa
     import torch
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     from tests.support.step5_attention_cases import prefill_lifecycle_case
     from tests.support.step5_attention_testing import (

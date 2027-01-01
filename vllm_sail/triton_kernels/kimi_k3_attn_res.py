@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PPU patch: tuned Kimi-K3 AttnRes Triton fallback.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Songlin Yang, Yu Zhang, Zhiyuan Li
+#
+# This file contains code adapted from the flash-linear-attention project.
+# The original source code was licensed under the MIT license and included
+# the following copyright notice:
+# Copyright (c) 2023-2026, Songlin Yang, Yu Zhang, Zhiyuan Li
+"""Tuned Kimi-K3 AttnRes Triton fallback.
 
 ``vllm/models/kimi_k3/nvidia/ops/attn_res.py`` ships two implementations: a
 native CUDA kernel that is SM100-only, and a Triton kernel used everywhere else.
@@ -18,7 +25,7 @@ Four functionally equivalent changes:
 2. The output RMSNorm's softmax denominator cancels algebraically against the
    normalisation, so the fused epilogue folds it into the epsilon term
    (``eps * denom**2``) instead of dividing the mixed vector first.
-3. ``attn_res`` takes ``(BLOCK_L, num_warps, num_stages)`` from
+3. ``AttnResLaunch`` takes ``(BLOCK_L, num_warps, num_stages)`` from
    ``attn_res_triton_config``, a table measured on GB300 over 42
    ``(num_tokens, num_blocks)`` shapes, instead of one hardcoded config with
    ``num_stages=2``. Decode is latency bound on the per-row reduction chain and
@@ -35,9 +42,6 @@ Four functionally equivalent changes:
    1.6-1.8x off the copy roofline at num_blocks 4/8; with it the gap drops to
    1.46-1.59 and prefill gains another 1.07-1.10x on top of changes 1-2.
 
-``attn_res_triton_config`` is installed as a new module attribute so that the
-benchmark in ``benchmarks/kernels/`` and any future caller share one table.
-
 Measured end to end on GB300: 1.12x geometric mean over the pre-tuning
 heuristic, 1.38x on the worst decode batch, 1.16-1.69x over the original
 upstream configuration. Change 4 measured on ZW-M890P: prefill shapes
@@ -47,47 +51,9 @@ upstream configuration. Change 4 measured on ZW-M890P: prefill shapes
 
 from __future__ import annotations
 
-from importlib import import_module
-
-import torch
-from vllm import _custom_ops as ops
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
-from vllm_sail.patch.utils import patch
 
-# ``ops/__init__.py`` re-exports the function under the module's own name, so the
-# submodule cannot be reached with ``from ...ops.attn_res import ...``.
-attn_res_ops = import_module("vllm.models.kimi_k3.nvidia.ops.attn_res")
-
-# ``nvidia/model.py`` binds the *module* by value
-# (``from ...ops import attn_res``), so rebinding it is guarded the same way
-# as dense.py's by-name consumers: only when it still holds the upstream
-# wrapper, and the patch-contract scanner recognises the guard as a
-# conditional alias (the AST resolver cannot see module-import bindings).
-_kimi_model = import_module("vllm.models.kimi_k3.nvidia.model")
-
-# Captured before patching so the wrapper can delegate off PPU.
-_upstream_attn_res = attn_res_ops.attn_res
-
-
-@patch(
-    "vllm.models.kimi_k3.nvidia.ops.attn_res",
-    "attn_res_triton_config",
-    allow_missing=True,
-    reason=(
-        "PPU always runs the AttnRes Triton fallback because the native kernel "
-        "is SM100-only and excluded from the PPU build, and upstream hardcodes "
-        "one launch configuration with num_stages=2. Install the launch table "
-        "measured on GB300 (with PPU re-measured prefill rows) so the wrapper "
-        "and the benchmark share it."
-    ),
-    remove_when=(
-        "upstream picks the AttnRes Triton launch configuration from a measured "
-        "(num_tokens, num_blocks) table instead of its fixed prefill/decode "
-        "pair."
-    ),
-)
 def attn_res_triton_config(num_tokens: int, num_blocks: int) -> tuple[int, int, int]:
     """Pick ``(BLOCK_L, num_warps, num_stages)`` for the Triton fallback.
 
@@ -111,25 +77,6 @@ def attn_res_triton_config(num_tokens: int, num_blocks: int) -> tuple[int, int, 
     return 1, 8, 2
 
 
-@patch(
-    "vllm.models.kimi_k3.nvidia.ops.attn_res",
-    "_attn_res_kernel",
-    reason=(
-        "Triton is the AttnRes path on PPU. Verbatim upstream kernel with the "
-        "prefix seeded into the online softmax instead of being re-read as the "
-        "last source, the output RMSNorm's softmax denominator folded into its "
-        "epsilon term, and the block-source loop software-pipelined: fully "
-        "unrolled so the next source row's load overlaps the current row's "
-        "reductions (measured 1.07-1.10x prefill at num_blocks 4/8 on "
-        "ZW-M890P). All remove memory traffic or exposed memory latency "
-        "without changing the result."
-    ),
-    remove_when=(
-        "upstream seeds the AttnRes online softmax with the updated prefix, "
-        "folds the output RMSNorm denominator itself, and overlaps the source "
-        "loop's loads with its reductions."
-    ),
-)
 @triton.jit
 def _attn_res_kernel(
     prefix_ptr,
@@ -239,9 +186,9 @@ def _attn_res_kernel(
                     + ((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L))[:, None]
                     * stride_block_r
                     + d_offsets[None, :],
-                    mask=(
-                        ((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L)) < num_blocks
-                    )[:, None]
+                    mask=(((t + 1) * BLOCK_L + tl.arange(0, BLOCK_L)) < num_blocks)[
+                        :, None
+                    ]
                     & d_mask[None, :],
                     other=0.0,
                     eviction_policy="evict_first",
@@ -298,151 +245,32 @@ def _attn_res_kernel(
     )
 
 
-# Two targets share one replacement: the defining module, and ``nvidia/model.py``
-# which binds the *module* by value at import time
-# (``from ...ops import attn_res`` — the name holds the submodule, and the
-# decoder layers call ``attn_res.attn_res`` through it) and would otherwise
-# keep launching the upstream wrapper.
-#
-# The model target is registered conditionally, like dense.py's by-name
-# consumers: only while the module attribute still is the upstream wrapper.
-# The guard also makes the patch-contract scanner treat it as a conditional
-# alias — the AST resolver cannot see module-import bindings, so an
-# unconditional ``@patch`` on ``nvidia.model.attn_res`` reports a missing
-# upstream target even though the attribute exists at runtime.
-@patch(
-    "vllm.models.kimi_k3.nvidia.ops.attn_res",
-    "attn_res",
-    reason=(
-        "PPU runs the AttnRes Triton fallback, whose launch configuration "
-        "upstream hardcodes as one prefill/decode pair with num_stages=2. Take "
-        "it from attn_res_triton_config instead; the native SM100 branch is "
-        "kept and non-PPU platforms delegate to upstream unchanged."
-    ),
-    remove_when=(
-        "attn_res itself selects the tuned AttnRes Triton launch configuration, "
-        "or the launch table stops beating upstream's fixed pair on PPU."
-    ),
-)
-def attn_res(
-    prefix: torch.Tensor,
-    delta: torch.Tensor | None,
-    blocks: torch.Tensor,
-    norm_weight: torch.Tensor,
-    qk_weight: torch.Tensor,
-    output_norm_weight: torch.Tensor | None,
-    num_blocks: int,
-    block_write_idx: int,
-    eps: float,
-    output_norm_eps: float,
-) -> torch.Tensor:
-    # PPU MODIFICATION: begin — off PPU, upstream (including its SM100 native
-    # kernel) is unchanged, so delegate instead of copying it.
-    if not current_platform.is_ppu():
-        return _upstream_attn_res(
-            prefix,
-            delta,
-            blocks,
-            norm_weight,
-            qk_weight,
-            output_norm_weight,
-            num_blocks,
-            block_write_idx,
-            eps,
-            output_norm_eps,
-        )
-    # PPU MODIFICATION: end
-    num_tokens, hidden_size = prefix.shape
-    assert prefix.stride(-1) == 1
-    assert delta is None or delta.stride(-1) == 1
-    assert blocks.stride(-1) == 1
-    assert norm_weight.stride(-1) == 1
-    assert qk_weight.stride(-1) == 1
-    assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
-    # The native kernel covers every Kimi-K3 AttnRes variant on dense SM100
-    # inputs. The op is only compiled under CUDA >= 13, so a device check alone
-    # is not enough to know it exists.
-    if (
-        hidden_size == 7168
-        and prefix.stride(0) == hidden_size
-        and (delta is None or delta.stride(0) == hidden_size)
-        and 0 <= num_blocks <= 8
-        and num_blocks <= blocks.shape[1]
-        and -1 <= block_write_idx < blocks.shape[1]
-        and current_platform.is_device_capability_family(100)
-        and hasattr(torch.ops._C, "kimi_k3_attn_res")
-    ):
-        return ops.kimi_k3_attn_res(
-            prefix,
-            delta,
-            blocks,
-            norm_weight,
-            qk_weight,
-            output_norm_weight,
-            num_blocks,
-            block_write_idx,
-            eps,
-            output_norm_eps,
-        )
-    output = prefix.new_empty(prefix.shape)
-    # PPU MODIFICATION: begin — upstream hardcodes
-    # `block_l, num_warps = (1, 4) | (4, 8)` and `num_stages=2`. Take all three
-    # from the measured table; the Triton warmup calls this wrapper, so it warms
-    # exactly the decode configuration the server will use.
-    block_l, num_warps, num_stages = attn_res_triton_config(num_tokens, num_blocks)
-    # PPU MODIFICATION: end
-    _attn_res_kernel[(num_tokens,)](
-        prefix,
-        delta,
-        blocks,
-        norm_weight,
-        qk_weight,
-        output_norm_weight,
-        output,
-        prefix.stride(0),
-        0 if delta is None else delta.stride(0),
-        blocks.stride(0),
-        blocks.stride(1),
-        output.stride(0),
-        num_blocks,
-        hidden_size,
-        block_write_idx,
-        eps,
-        output_norm_eps,
-        HAS_DELTA=delta is not None,
-        WRITE_BLOCK=block_write_idx >= 0,
-        APPLY_OUTPUT_NORM=output_norm_weight is not None,
-        BLOCK_L=block_l,
-        BLOCK_D=triton.next_power_of_2(hidden_size),
-        num_warps=num_warps,
-        # PPU MODIFICATION: num_stages is part of the tuned table (upstream: 2).
-        num_stages=num_stages,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-    )
-    return output
+class AttnResLaunch:
+    """Apply the same PPU tuning at launch and compile-only warmup.
 
+    Upstream passes BLOCK_L and the launch options explicitly, so they
+    cannot be changed via override_kernel_heuristics. Keeping its wrapper
+    also keeps the native path and all model and warmup imports intact.
+    """
 
-_MODEL_REBIND_META = dict(
-    reason=(
-        "nvidia/model.py binds the ops.attn_res *module* by value "
-        "(from ...ops import attn_res), so replacing the defining module "
-        "alone would leave the decoder layers calling the upstream wrapper "
-        "through the stale module binding. Point the module global at the "
-        "replacement too, guarded on it still holding the upstream wrapper."
-    ),
-    remove_when=(
-        "nvidia/model.py resolves attn_res through the module attribute at call "
-        "time, or upstream ships the tuned launch configuration."
-    ),
-)
+    @staticmethod
+    def _configure(grid, num_blocks, kwargs):
+        block_l, warps, stages = attn_res_triton_config(grid[0], num_blocks)
+        kwargs.update(BLOCK_L=block_l, num_warps=warps, num_stages=stages)
 
-# Registered conditionally, like dense.py's ``_LOW_LATENCY_CONSUMERS``: the
-# guard keeps the rebind idempotent and marks it as a conditional alias for
-# the patch-contract scanner (the AST resolver cannot see module-import
-# bindings, so an unconditional patch would report a missing upstream target).
-if getattr(_kimi_model, "attn_res", None) is _upstream_attn_res:
-    patch(
-        "vllm.models.kimi_k3.nvidia.model",
-        "attn_res",
-        **_MODEL_REBIND_META,
-    )(attn_res)
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            # The upstream wrapper passes num_blocks positionally.
+            num_blocks = (
+                kwargs["num_blocks"]
+                if "num_blocks" in kwargs
+                else args[_attn_res_kernel.arg_names.index("num_blocks")]
+            )
+            self._configure(grid, num_blocks, kwargs)
+            return _attn_res_kernel[grid](*args, **kwargs)
+
+        return launch
+
+    def warmup(self, grid, **kwargs):
+        self._configure(grid, kwargs["num_blocks"], kwargs)
+        return _attn_res_kernel.warmup(grid=grid, **kwargs)

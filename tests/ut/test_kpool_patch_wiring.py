@@ -31,20 +31,25 @@ pytest.importorskip("vllm")
 
 
 def test_live_model_uses_the_patched_class():
-    from vllm.model_executor.custom_op import CustomOp
+    from vllm.model_executor.custom_op import op_registry_oot
     from vllm.models.glm5next import sparse_indexer as selector
     from vllm.models.glm5next.common import attention as model_attention
     from vllm.models.glm5next.nvidia import sparse_indexer as live
+    from vllm.platforms import current_platform
 
-    import vllm_sail.patch.enhancement.attention.sparse_attn_indexer_kpool  # noqa: F401
+    from vllm_sail.platform_utils import is_ppu
+    from vllm_sail.registry import custom_ops
+
+    custom_ops.register()
 
     assert model_attention.SparseAttnIndexerKpool is live.SparseAttnIndexerKpool
     assert selector.SparseAttnIndexerKpool is live.SparseAttnIndexerKpool
-    assert live.SparseAttnIndexerKpool.forward_ppu is not CustomOp.forward_ppu
-    # forward_ppu must accept the same keyword set as the live forward_cuda,
-    # including the topk dispatcher choice (ignored on PPU).
-    params = inspect.signature(live.SparseAttnIndexerKpool.forward_ppu).parameters
-    assert "topk_backend" in params
+    assert not hasattr(live.SparseAttnIndexerKpool, "forward_ppu")
+    if is_ppu(current_platform):
+        impl = op_registry_oot["SparseAttnIndexerKpool"]
+        assert issubclass(impl, live.SparseAttnIndexerKpool)
+        assert "topk_backend" in inspect.signature(impl.forward_cuda).parameters
+        assert "topk_backend" in inspect.signature(impl.forward_native).parameters
 
 
 def test_class_patch_only_targets_the_live_variant():
@@ -90,12 +95,9 @@ def test_fwht_redirect_returns_int8_on_ppu(monkeypatch):
     )
     monkeypatch.setattr(kpool_quant, "fwht128_quant_int8", lambda _q: sentinel)
     monkeypatch.setattr(
-        type(patch_module.current_platform), "is_ppu", lambda self: True
-    )
-    monkeypatch.setattr(
-        type(patch_module.current_platform),
-        "supports_fp8",
-        lambda self: False,
+        patch_module,
+        "current_platform",
+        SimpleNamespace(is_ppu=lambda: True, supports_fp8=lambda: False),
     )
 
     out = patch_module.fwht128_quant_fp8(torch.zeros((2, 128), dtype=torch.bfloat16))

@@ -11,6 +11,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 from vllm_sail.registry.simulated_router import uniform_simulation_enabled
+from vllm_sail.platform_utils import is_ppu
 
 _GRAPH_WARMUP = ContextVar("ppu_dsv4_graph_warmup", default=False)
 _MANAGER = "vllm.v1.worker.gpu.cudagraph_utils"
@@ -44,7 +45,7 @@ def capture(self, *args, **kwargs):
 
 
 def _run_graph_warmup(original, self, args, kwargs):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return original(self, *args, **kwargs)
     run_capture = original
     if uniform_simulation_enabled():
@@ -85,7 +86,7 @@ def indexer_forward(
 ):
     if (
         _GRAPH_WARMUP.get()
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and not torch.cuda.is_current_stream_capturing()
     ):
         metadata = get_forward_context().attn_metadata
@@ -116,7 +117,7 @@ def indexer_forward(
 )
 def capture_speculator(self):
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and self.vllm_config.speculative_config.use_dspark()
     ):
         # This is a startup synchronization before the eager draft warmup.

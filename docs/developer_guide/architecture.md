@@ -17,9 +17,11 @@ model adaptations that require device-specific behavior.
 
 The Python integration preserves the upstream interfaces required by SAIL
 PyTorch. Do not rename tensor device identifiers, dispatch keys or operation
-namespaces as part of a native-build change. Use `current_platform.is_ppu()`
-when behavior is specific to PPU; broader inherited platform predicates do not
-uniquely identify it.
+namespaces as part of a native-build change. For PPU-specific behavior use
+`is_ppu(current_platform)` from `vllm_sail.platform_utils` to avoid importing
+torch or vLLM at module load time. The runtime platform module re-exports the
+same helper as `vllm_sail.platform.is_ppu`. PPU inherits CUDA
+capabilities, so `is_cuda()` alone cannot distinguish it from other devices.
 
 ## Plugin lifecycle
 
@@ -31,13 +33,22 @@ Both entry points use the allowlist name `ppu`, declared in
 2. **General registration:** `vllm_sail.register_out_of_tree()` checks vLLM
    compatibility, installs patches, registers operators and kernels, and
    registers model implementations.
-3. **Execution:** platform hooks and selected operators load the required PPU
+3. **Worker initialization:** vLLM calls
+   `PPUPlatform.register_triton_kernel_overrides()` before constructing the
+   worker. The core dispatcher updates kernel aliases and warmup owners.
+4. **Execution:** platform hooks and selected operators load the required PPU
    libraries and run the workload.
 
 vLLM calls general plugins in the server, engine and worker processes. Each hook
 must be safe to call repeatedly within a process. Import caching alone does not
 provide this guarantee: registration has explicit guards, and incomplete work
 must not be marked successful.
+
+The general hook registers attention and MLA prefill backends by class path.
+This preserves the configured enum names and defers importing each backend
+until selection. For custom ops and pluggable layers, `register_oot` selects a
+SAIL subclass at construction. Keep the upstream dispatch method intact so
+it still honors disabled ops, compilation options and native fallbacks.
 
 Provider replacement must also account for consumers that imported a callable
 by value. When a patch changes a provider, test the final consumer path and any
@@ -48,7 +59,8 @@ already-loaded aliases, including optional modules.
 | Path | Responsibility |
 | --- | --- |
 | [`vllm_sail/platform.py`](../../vllm_sail/platform.py) | PPU platform hooks and backend selection |
-| [`vllm_sail/registry`](../../vllm_sail/registry) | Kernel registration, quantization configs and MoE backend integration |
+| [`vllm_sail/registry`](../../vllm_sail/registry) | Custom ops, attention backends, linear kernels, quantization configs and MoE integration |
+| [`vllm_sail/triton_kernels`](../../vllm_sail/triton_kernels) | Triton kernel implementations and launch settings for the worker hook |
 | [`vllm_sail/attention`](../../vllm_sail/attention) | Attention adapters, FlashAttention shims and SDK integration |
 | [`vllm_sail/model_executor`](../../vllm_sail/model_executor) | PPU layers, online quantization, kernels and tuning data |
 | [`vllm_sail/models`](../../vllm_sail/models) | PPU model implementations, model-specific ops and registrations |

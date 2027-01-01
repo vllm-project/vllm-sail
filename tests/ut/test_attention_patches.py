@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the Phase-4 attention and FLA patch modules.
 
-Runtime cases load vLLM through a fixture; the environment contract runs on CPU. Two vLLM targets are allowed to be unimportable in some test
-environments (``mla.prefill.flash_attn`` needs a GPU platform to pick an FA
-version; ``qwen_gdn_linear_attn`` needs ``compressed_tensors``). The patch
-modules skip themselves with a warning in that case, and
-:func:`test_unimportable_targets_are_skipped_not_faked` asserts that a skip is
-a skip — never a silent no-pass.
+Runtime cases load vLLM through a fixture. The environment contract runs on CPU.
+The optional qwen_gdn_linear_attn target requires compressed_tensors.
 """
 
 from __future__ import annotations
@@ -66,31 +62,6 @@ _ATTENTION_TARGETS = (
     ("vllm.v1.attention.ops.flashmla", "get_mla_metadata_dense_fp8"),
     ("vllm.v1.attention.ops.flashmla", "flash_mla_with_kvcache_fp8"),
     (
-        "vllm.v1.attention.backends.mla.flashmla",
-        "FlashMLABackend.supports_compute_capability",
-    ),
-    ("vllm.v1.attention.backends.mla.flashmla", "FlashMLAMetadataBuilder.__init__"),
-    (
-        "vllm.v1.attention.backends.mla.flashmla",
-        "FlashMLAMetadataBuilder._build_decode",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseBackend.supports_compute_capability",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseMetadataBuilder.__init__",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.flashmla_sparse",
-        "FlashMLASparseImpl._fp8_flash_mla_kernel",
-    ),
-    (
-        "vllm.v1.attention.backends.mla.prefill.flash_attn",
-        "FlashAttnPrefillBackend.__init__",
-    ),
-    (
         "vllm.model_executor.layers.attention.mla_attention",
         "MLAAttention.reserve_profile_memory",
     ),
@@ -119,19 +90,6 @@ _ATTENTION_TARGETS = (
         "DeepseekV32IndexerMetadataBuilder.update_draft_decode_metadata",
     ),
     (
-        "vllm.v1.attention.ops.triton_decode_attention",
-        "_decode_grouped_att_m_fwd",
-    ),
-    ("vllm.model_executor.layers.sparse_attn_indexer", "SparseAttnIndexer.__init__"),
-    (
-        "vllm.model_executor.layers.sparse_attn_indexer",
-        "SparseAttnIndexer.forward_native",
-    ),
-    (
-        "vllm.model_executor.layers.sparse_attn_indexer",
-        "SparseAttnIndexer.forward_ppu",
-    ),
-    (
         "vllm.model_executor.kernels.mhc.tilelang",
         "_hc_prenorm_gemm_outputs",
     ),
@@ -150,13 +108,19 @@ _ATTENTION_TARGETS = (
     ),
 )
 
-#: The fork's five forward_ppu overrides (mhc x4 + sparse attn indexer).
-_FORWARD_PPU_CLASSES = (
+_OOT_ATTENTION_CLASSES = (
     ("vllm.model_executor.layers.mhc", "MHCPreOp"),
     ("vllm.model_executor.layers.mhc", "MHCPostOp"),
-    ("vllm.model_executor.layers.mhc", "HCHeadOp"),
     ("vllm.model_executor.layers.mhc", "MHCFusedPostPreOp"),
     ("vllm.model_executor.layers.sparse_attn_indexer", "SparseAttnIndexer"),
+    (
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        "QwenGatedDeltaNetAttention",
+    ),
+    (
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+        "ChunkGatedDeltaRule",
+    ),
 )
 
 
@@ -279,21 +243,25 @@ def test_attention_targets_installed_or_unimportable(
 
 
 @pytest.mark.requires_runtime
-def test_forward_ppu_overrides_exist_and_differ_from_default(installed) -> None:
-    """The five forward_ppu overrides exist and are not the CustomOp default."""
-    from vllm.model_executor.custom_op import CustomOp
+def test_attention_oot_classes_leave_upstream_methods_intact(installed) -> None:
+    from vllm.model_executor.custom_op import op_registry_oot
+    from vllm.platforms import current_platform
 
-    default = _unwrap(inspect.getattr_static(CustomOp, "forward_ppu"))
-    assert getattr(default, PATCH_MARKER, None), "CustomOp.forward_ppu not patched"
+    from vllm_sail.platform_utils import is_ppu
+    from vllm_sail.registry import custom_ops
 
-    for module_path, class_name in _FORWARD_PPU_CLASSES:
+    custom_ops.register()
+    for module_path, class_name in _OOT_ATTENTION_CLASSES:
         cls = getattr(importlib.import_module(module_path), class_name)
-        implementation = _unwrap(inspect.getattr_static(cls, "forward_ppu"))
-        assert implementation is not None, f"{class_name}.forward_ppu missing"
-        assert implementation is not default, (
-            f"{class_name}.forward_ppu is the CustomOp default, so the fork's "
-            "per-op override was never installed"
+        assert not hasattr(cls, "forward_ppu")
+        assert not any(
+            record.target.startswith(f"{module_path}.{class_name}.")
+            for record in installed
         )
+        if is_ppu(current_platform):
+            replacement = op_registry_oot[class_name]
+            assert issubclass(replacement, cls) and replacement is not cls
+            assert replacement.name == cls.name
 
 
 @pytest.mark.requires_runtime
@@ -318,28 +286,11 @@ def test_fla_ops_package_exports_current_decode(installed) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_fla_autotune_cache_results_follows_triton_availability(installed) -> None:
-    """cache_results rebuilds land iff real triton is present.
+def test_general_plugins_leave_fla_autotuners_to_worker(installed) -> None:
+    from vllm_sail.triton_kernels.fla_autotune_cache import _TARGETS
 
-    The rebuilds only make sense for genuine Autotuner objects; with vLLM's
-    triton placeholder the kernels are plain functions and the patch module
-    must install nothing rather than faking it.
-    """
-    from vllm.triton_utils.importing import HAS_TRITON
-
-    autotune_targets = [
-        record.target
-        for record in installed
-        if "flash_linear_attention.ops" in record.target
-        and record.reason.startswith("Fork adds cache_results=True")
-    ]
-    if HAS_TRITON:
-        # Stock Triton rebuilds all 17; PPU triton builds with divergent
-        # autotune() signatures or wrapper classes skip rebuilds with a
-        # warning, so only the upper bound is portable.
-        assert len(autotune_targets) <= 17, autotune_targets
-    else:
-        assert autotune_targets == [], autotune_targets
+    targets = {f"{mod}.{name}" for mod, names in _TARGETS.items() for name in names}
+    assert targets.isdisjoint(record.target for record in installed)
 
 
 def test_gdn_fused_decode_env_gate_both_ways(monkeypatch) -> None:
@@ -355,23 +306,6 @@ def test_gdn_fused_decode_env_gate_both_ways(monkeypatch) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_gdn_chunk_backend_patched_when_target_importable(installed) -> None:
-    """ChunkGatedDeltaRule selects the current PLA/Triton prefill route."""
-    module_path = "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
-    try:
-        gdn = importlib.import_module(module_path)
-    except ImportError:
-        pytest.skip("qwen_gdn target not importable in this environment")
-
-    implementation = _unwrap(
-        inspect.getattr_static(gdn.ChunkGatedDeltaRule, "__init__")
-    )
-    markers = getattr(implementation, PATCH_MARKER, None)
-    assert isinstance(markers, dict)
-    assert f"{module_path}.ChunkGatedDeltaRule.__init__" in markers
-
-
-@pytest.mark.requires_runtime
 def test_unimportable_targets_are_skipped_not_faked(installed) -> None:
     """A patch absent from the registry must correspond to a real ImportError.
 
@@ -380,10 +314,7 @@ def test_unimportable_targets_are_skipped_not_faked(installed) -> None:
     registered or the target module genuinely fails to import here.
     """
     registry_targets = {record.target for record in installed}
-    for module_path in (
-        "vllm.v1.attention.backends.mla.prefill.flash_attn",
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    ):
+    for module_path in ("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",):
         patched = any(
             target.startswith(module_path + ".") for target in registry_targets
         )
@@ -542,15 +473,14 @@ def test_phase4_metadata_shape(installed) -> None:
 
 
 @pytest.mark.upstream_source
-def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
-    upstream_source_root,
+@pytest.mark.parametrize("lk,lv", [(576, 512), (288, 256)])
+def test_upstream_grouped_decode_dispatch_preserves_ppu_tiles(
+    upstream_source_root, lk, lv
 ):
+    # The old PPU BLOCK=16 assignment was overwritten by BLOCK=32 before
+    # launch. Both MLA layouts already take the non-ROCm path upstream.
     name = "_decode_grouped_att_m_fwd"
-    platform = SimpleNamespace(
-        is_rocm=lambda: False, is_ppu=lambda: True, is_device_capability=lambda _: False
-    )
     namespace = {
-        "current_platform": platform,
         "is_hip_": False,
         "triton": SimpleNamespace(
             next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
@@ -564,20 +494,15 @@ def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
         name,
         namespace,
     )
-    patched = function(
-        "vllm_sail/patch/enhancement/attention/triton_decode_attention.py",
-        name,
-        namespace,
-    )
 
     def tensor(shape):
         return SimpleNamespace(shape=shape, stride=lambda dim: 1)
 
     args = (
-        tensor((3, 32, 576)),
-        tensor((4, 16, 1, 576)),
-        tensor((4, 16, 1, 512)),
-        tensor((3, 32, 4, 513)),
+        tensor((3, 32, lk)),
+        tensor((4, 16, 1, lk)),
+        tensor((4, 16, 1, lv)),
+        tensor((3, 32, 4, lv + 1)),
         tensor((3, 16)),
         tensor((3,)),
         4,
@@ -587,9 +512,11 @@ def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
         1,
         1,
     )
-    grid, launch = patched(*args, is_mla=True)
-    assert (grid, launch) == original(*args, is_mla=True)
+    grid, launch = original(*args, is_mla=True)
     assert grid == (2, 3, 4)
+    assert launch["BLOCK_N"] == 32
+    assert launch["BLOCK_DMODEL"] == lv
+    assert launch["BLOCK_DPE"] == lk - lv
 
 
 @pytest.mark.requires_runtime
@@ -597,6 +524,7 @@ def test_triton_mla_registers_warmup_on_the_runtime_dispatcher(installed):
     provider = importlib.import_module("vllm.v1.attention.ops.triton_decode_attention")
     consumer = importlib.import_module("vllm.v1.attention.backends.mla.triton_mla")
     launcher = provider._decode_grouped_att_m_fwd
+    assert not getattr(launcher, PATCH_MARKER, None)
     assert consumer._decode_grouped_att_m_fwd is launcher
     assert callable(launcher.register_warmup)
 
@@ -616,19 +544,16 @@ def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
         "vllm_sail.patch.enhancement.attention",
         "vllm_sail.patch.enhancement.attention.fa_utils",
         "vllm_sail.patch.enhancement.attention.flashmla_ops",
-        "vllm_sail.patch.enhancement.attention.flashmla_backend",
-        "vllm_sail.patch.enhancement.attention.flashmla_sparse_backend",
-        "vllm_sail.patch.enhancement.attention.mla_prefill_flash_attn",
+        "vllm_sail.attention.backends.flashmla",
+        "vllm_sail.attention.backends.flashmla_sparse",
+        "vllm_sail.registry.attention_backends",
         "vllm_sail.patch.enhancement.attention.mla_attention",
         "vllm_sail.patch.enhancement.attention.mla_indexer",
-        "vllm_sail.patch.enhancement.attention.triton_decode_attention",
         "vllm_sail.patch.enhancement.attention.sparse_attn_indexer",
-        "vllm_sail.patch.enhancement.attention.mhc",
         "vllm_sail.patch.enhancement.attention.mhc_tilelang",
         "vllm_sail.patch.enhancement.attention.kv_cache_interface",
         "vllm_sail.patch.enhancement.attention.packed_token_cache_split",
-        "vllm_sail.patch.performance.fla",
-        "vllm_sail.patch.performance.fla.autotune_cache",
+        "vllm_sail.triton_kernels.fla_autotune_cache",
     ):
         module = importlib.import_module(module_name)
         assert module is not None, module_name
@@ -647,23 +572,19 @@ def test_flash_attn_package_exports_the_ppu_api(installed) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_sparse_fp8_decode_patch_registration_contract(installed):
-    from vllm.v1.attention.backends.mla import flashmla_sparse as backend
+def test_sparse_fp8_decode_and_prefill_belong_to_the_subclass(installed):
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseImpl
 
-    from vllm_sail.patch.enhancement.attention import flashmla_sparse_backend as plugin
-    from vllm_sail.patch.utils import original_of, patch
+    from vllm_sail.attention.backends.flashmla_sparse import PPUFlashMLASparseBackend
 
-    target = "FlashMLASparseImpl._fp8_flash_mla_kernel"
-    full_target = f"{plugin._MODULE}.{target}"
-    replacement = backend.FlashMLASparseImpl._fp8_flash_mla_kernel
-    assert replacement is plugin.fp8_flash_mla_kernel
-    assert (
-        original_of(replacement, full_target) is plugin._upstream_fp8_flash_mla_kernel
+    impl = PPUFlashMLASparseBackend.get_impl_cls()
+    assert issubclass(impl, FlashMLASparseImpl)
+    assert impl._fp8_flash_mla_kernel is not FlashMLASparseImpl._fp8_flash_mla_kernel
+    assert impl._bf16_flash_mla_kernel is not FlashMLASparseImpl._bf16_flash_mla_kernel
+    assert impl.__init__ is not FlashMLASparseImpl.__init__
+    assert not any(
+        record.target.startswith(
+            "vllm.v1.attention.backends.mla.flashmla_sparse.FlashMLASparseImpl."
+        )
+        for record in installed
     )
-    with pytest.raises(RuntimeError, match="already patched"):
-        patch(
-            plugin._MODULE,
-            target,
-            reason="Exercise the sparse FP8 double-install guard.",
-            remove_when="This test completes.",
-        )(replacement)

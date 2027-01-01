@@ -54,6 +54,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 
 import vllm_sail.utils.deep_gemm as _ppu_deep_gemm
 from vllm_sail.patch.utils import patch, patch_value
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.v1.attention.backends.mla.indexer"
 
@@ -89,7 +90,7 @@ def _ppu_paged_metadata(
 ):
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_paged_metadata(
             context_lens, block_size, num_sms, indices=indices
         )
@@ -196,7 +197,7 @@ _upstream_supports_varlen_paged_mqa_logits = (
 def _supports_varlen_paged_mqa_logits() -> bool:
     from vllm.platforms import current_platform
 
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return (
             current_platform.is_device_capability(89)
             and _ppu_deep_gemm.is_deep_gemm_supported()
@@ -212,7 +213,7 @@ _upstream_supports_flattened_device_query_lens = (
 def _supports_flattened_device_query_lens() -> bool:
     from vllm.platforms import current_platform
 
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # SAIL consumes one expanded query per row, including on SM89.
         # Preserve legacy PPU flattened-query support as well.
         return _ppu_deep_gemm.is_deep_gemm_supported()
@@ -243,7 +244,7 @@ _upstream_uses_fp4 = _indexer_module.dsa_indexer_uses_fp4
 def dsa_indexer_uses_fp4(vllm_config):
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_uses_fp4(vllm_config)
     # PPU MODIFICATION: begin -- only V4/V4.1 and Kimi K3.1 have MXFP4
     # query/cache producers.
@@ -330,7 +331,7 @@ def _builder_init_wrapper(self, *args, **kwargs) -> None:
     # the DeepGEMM SM count and capacity for the selected blocks per CU.
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
     _select_paged_decode_layout(self)
     hf_config = self.vllm_config.model_config.hf_text_config
@@ -447,7 +448,7 @@ def _prepare_decode_wrapper(
     from vllm.platforms import current_platform
 
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and self.indexer_uses_fp4
         and _current_builder
         and _current_builder[-1] is self

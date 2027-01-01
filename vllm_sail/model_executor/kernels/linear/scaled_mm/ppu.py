@@ -29,6 +29,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 import vllm_sail.envs as ppu_envs
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.utils.deep_gemm import (
     fp8_gemm_nt,
     get_deep_gemm_config,
@@ -123,7 +124,7 @@ def w8a8_int8_matmul_acext_fake(
     return torch.empty((m, n), dtype=out_dtype, device=a.device)
 
 
-if current_platform.is_ppu():
+if is_ppu(current_platform):
     direct_register_custom_op(
         op_name="w8a8_int8_matmul_acext",
         op_func=w8a8_int8_matmul_acext,
@@ -160,7 +161,7 @@ def w8a8_int8_matmul_deepgemm_fake(
     return torch.empty((m, n), dtype=out_dtype, device=x_q.device)
 
 
-if current_platform.is_ppu():
+if is_ppu(current_platform):
     direct_register_custom_op(
         op_name="w8a8_int8_matmul_deepgemm",
         op_func=w8a8_int8_matmul_deepgemm,
@@ -193,7 +194,7 @@ def _fp8_gemm_nt_op_fake(
     return None
 
 
-if current_platform.is_ppu():
+if is_ppu(current_platform):
     direct_register_custom_op(
         "w8a8_fp8_matmul_deepgemm",
         _fp8_gemm_nt_op,
@@ -230,7 +231,7 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return False, "requires PPU."
         return True, None
 
@@ -418,7 +419,7 @@ class PPUInt8ScaledMMLinearKernel(Int8LinearKernel):
             # Currently, static is always per-tensor and dynamic is per-token
             static = i_zp is not None
             azp = None if static else x_zp
-            if current_platform.is_ppu() and current_platform.is_device_capability(
+            if is_ppu(current_platform) and current_platform.is_device_capability(
                 (9, 0)
             ):
                 out = _int8_scaled_mm_azp_portable(
@@ -474,7 +475,7 @@ class PPUDeepGemmFP8ScaledMMLinearKernel(Fp8LinearKernel):
 
     @classmethod
     def is_supported(cls, compute_capability=None):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return False, "DeepGEMM is only supported on ppu platform"
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."
@@ -575,7 +576,7 @@ class PPUCutlassFP8ScaledMMLinearKernel(Fp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return False, "requires PPU."
         return True, None
 
@@ -594,7 +595,7 @@ class PPUCutlassFP8ScaledMMLinearKernel(Fp8LinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
-        if current_platform.is_ppu() and current_platform.is_device_capability((9, 0)):
+        if is_ppu(current_platform) and current_platform.is_device_capability((9, 0)):
             from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (  # noqa: E501
                 triton_scaled_mm,
             )
@@ -634,13 +635,13 @@ class PPUCutlassFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
             column_major_scales=True,
         )
         self.is_hopper = current_platform.is_device_capability(90)
-        self.use_portable = (
-            current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
-        )
+        self.use_portable = is_ppu(
+            current_platform
+        ) and current_platform.is_device_capability((9, 0))
 
     @classmethod
     def is_supported(cls, compute_capability=None):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return False, "requires PPU."
         return True, None
 
@@ -716,7 +717,7 @@ class PPUDeepGemmFp8BlockScaledMMKernel(Fp8BlockLinearKernel):
 
     @classmethod
     def is_supported(cls, compute_capability=None):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return False, "DeepGEMM is only supported on ppu platform"
         if current_platform.is_device_capability((8, 0)):
             return False, "FP8 DeepGEMM is not supported on SM80 devices."

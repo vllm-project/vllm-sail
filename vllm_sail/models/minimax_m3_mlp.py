@@ -61,7 +61,9 @@ def init_mlp(
         beta=1.0,
     )
     # PPU MODIFICATION: begin
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         from vllm.models.minimax_m3.nvidia.ops import dense_gemm1_mxfp8
     # PPU MODIFICATION: end
 
@@ -69,7 +71,7 @@ def init_mlp(
     # would contend with the routed experts on the aux stream.
     self.fused_gemm1_min_tokens: int | None = None
     # PPU MODIFICATION: begin
-    if not current_platform.is_ppu() and dense_gemm1_mxfp8.can_fuse_gemm1(
+    if not is_ppu(current_platform) and dense_gemm1_mxfp8.can_fuse_gemm1(
         self.gate_up_proj, self.down_proj, self.act_fn
     ):
         # PPU MODIFICATION: end

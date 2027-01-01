@@ -5,6 +5,7 @@ from vllm.model_executor.models import config as _config
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _original = _config._set_deepseek_indexer_logits_dtype
 _sparse_supported = _config._indexer_sparse_logits_supported
@@ -39,7 +40,7 @@ def _indexer_sparse_logits_supported(vllm_config):
     remove_when="The model config default queries the selected indexer provider's reduction dtype.",
 )
 def _set_deepseek_indexer_logits_dtype(vllm_config):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _original(vllm_config)
     from vllm.v1.attention.backends.mla.indexer import dsa_indexer_uses_fp4
 

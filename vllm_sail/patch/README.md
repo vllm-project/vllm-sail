@@ -9,10 +9,14 @@ as a last resort.
 1. **A registry / registration API.** vLLM already exposes real extension points.
    Prefer them to reduce dependence on upstream implementation details.
    - Dense GEMM kernels → `vllm.model_executor.kernels.linear.register_linear_kernel`
-   - Custom ops → `vllm.utils.torch_utils.direct_register_custom_op`
+   - Custom ops and pluggable layers → `@UpstreamClass.register_oot`
+   - Torch operators → `vllm.utils.torch_utils.direct_register_custom_op`
+   - Attention and MLA prefill backends → `register_backend` and
+     `register_mla_prefill_backend`
    - Models → `vllm.ModelRegistry.register_model`
 2. **A platform hook.** `PPUPlatform.apply_config_platform_defaults`,
-   `get_valid_backends`, `use_custom_allreduce`, … are virtual by design. Most
+   `register_triton_kernel_overrides`, `get_valid_backends` and
+   `use_custom_allreduce` are virtual by design. Most
    config-level differences belong here.
 3. **An attention backend.** Register a backend class rather than patching the
    selection logic.
@@ -59,18 +63,19 @@ If you can express the change as "call upstream, then adjust", do that instead o
 copying the upstream body:
 
 ```python
+from vllm_sail.platform_utils import is_ppu
+
 _upstream = module.target          # captured before patching
 
 @patch("vllm.some_module", "target", reason=..., remove_when=...)
 def target(*args, **kwargs):
     result = _upstream(*args, **kwargs)
-    return adjust(result) if current_platform.is_ppu() else result
+    return adjust(result) if is_ppu() else result
 ```
 
 A delegating patch survives upstream refactors of the parts it does not care
-about. `patch/enhancement/custom_op_dispatch.py` is the worked example: upstream's
-`dispatch_forward` is ~35 lines of enable bookkeeping plus a platform ladder, and
-we only need one branch of the ladder.
+about. When a copied function is rebound with `bind_body`, import any SAIL
+helpers inside the function because its globals come from the upstream module.
 
 Wrapping an existing patch requires `allow_wrapping=True` and
 `@functools.wraps(current_target)` immediately below `@patch`. This is used by
@@ -117,8 +122,8 @@ Run the revision comparison below when updating the upstream pin.
 | Class method / property | `@patch("vllm.mod", "Cls.method")` | Resolves `Cls` internally; preserves `staticmethod` / `classmethod` / `property`. |
 | Data constant / lookup table | `patch_value("vllm.mod", "NAME", value, ...)` | Imperative, not a decorator. |
 
-**Triton kernels: `@patch` must be the outermost decorator**, so that the fully
-decorated Triton object is what gets installed:
+Use the core Triton dispatcher for kernel overrides. Where a residual patch is
+necessary, keep `@patch` outermost so it receives the decorated Triton object.
 
 ```python
 @patch("vllm.some_module", "target_kernel", reason=..., remove_when=...)
@@ -140,7 +145,7 @@ def from_config(cls, config): ...
 ### `allow_missing`
 
 Use `allow_missing=True` **only** when deliberately adding a new attribute
-(`Platform.is_ppu`, `CustomOp.forward_ppu`, the int8 quant constants). Normal
+such as an int8 quantization constant. Normal
 patches require the target to exist, so a renamed upstream symbol fails loudly at
 startup instead of silently doing nothing.
 

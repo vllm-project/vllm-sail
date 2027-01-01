@@ -29,64 +29,19 @@ asserted so the "no fp8 DeepGEMM on 810E" claim is proven where it is enforced.
 from __future__ import annotations
 
 import ast
-import copy
 import enum
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES
+from tests.support.source import ROOT, definition, function
 
-ROOT = Path(__file__).resolve().parents[2]
 CHIPS = sorted(CHIP_PROFILES)
 
 # Forbidden attention backends: PPU does not ship these upstream CUDA paths.
 FORBIDDEN_ATTENTION = frozenset({"FLASHINFER", "CUTLASS_MLA", "CUDNN", "CUDNN_ATTN"})
-
-
-# ---------------------------------------------------------------------------
-# AST extraction helpers (Python 3.9-safe; ``tests/support/source.py`` uses the
-# ``X | Y`` isinstance form that only runs on 3.10+, so it cannot be reused).
-# ---------------------------------------------------------------------------
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    """Compile one production function/method with ``namespace`` as globals."""
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            node,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:
@@ -198,7 +153,7 @@ def _unquantized_backends(
         "UnquantizedMoeBackend": _UnquantizedMoeBackend,
         "_upstream_get_priority_backends": lambda config: [],
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/unquantized.py",
         "_get_priority_backends",
         namespace,
@@ -237,7 +192,7 @@ def _int8_backends(
         "ppu_envs": types.SimpleNamespace(VLLM_SAIL_MOE_BACKEND=None),
         "logger": types.SimpleNamespace(info=lambda *a, **k: None),
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/int8.py", "_get_priority_backends", namespace
     )
     return [b.name for b in fn(_moe_config())]
@@ -256,7 +211,7 @@ def _fp8_backends(monkeypatch: pytest.MonkeyPatch, chip: str) -> list[str]:
         ],
         "ppu_envs": ppu_envs,
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/fp8.py", "_get_priority_backends", namespace
     )
     return [b.name for b in fn(None, None, None)]
@@ -275,12 +230,12 @@ def _mxfp4_activation_key(monkeypatch: pytest.MonkeyPatch, chip: str):
         "oracle": types.SimpleNamespace(
             select_mxfp4_moe_backend=_select, kMxfp4Dynamic="kMxfp4Dynamic"
         ),
-        "_use_native_situ": extract(
+        "_use_native_situ": function(
             "vllm_sail/registry/moe_backends/mxfp4.py", "_use_native_situ", {}
         ),
         "_upstream_select_deepseek_v4": lambda config: (None, None),
     }
-    fn = extract(
+    fn = function(
         "vllm_sail/registry/moe_backends/mxfp4.py",
         "select_deepseek_v4_mxfp4_moe_backend",
         namespace,
@@ -295,7 +250,7 @@ def _mxfp4_activation_key(monkeypatch: pytest.MonkeyPatch, chip: str):
 def _linear_selection_plan_names() -> dict[str, list[str]]:
     """Statically read ``_selection_plan()``'s returned (type, [classes]) pairs."""
     path = ROOT / "vllm_sail/registry/linear_kernels/__init__.py"
-    fn = _find_def(ast.parse(path.read_text()), "_selection_plan")
+    fn = definition(path, "_selection_plan")
     returned = next(node for node in ast.walk(fn) if isinstance(node, ast.Return))
     plan: dict[str, list[str]] = {}
     for entry in returned.value.elts:  # type: ignore[attr-defined]
@@ -306,7 +261,7 @@ def _linear_selection_plan_names() -> dict[str, list[str]]:
 
 
 def _kernel_is_supported(chip: str, class_name: str) -> bool:
-    supported, _reason = extract(
+    supported, _reason = function(
         "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
         f"{class_name}.is_supported",
         {
@@ -319,7 +274,7 @@ def _kernel_is_supported(chip: str, class_name: str) -> bool:
 
 def _attention_priorities(chip: str, use_mla: bool) -> list[str]:
     namespace = {"AttentionBackendEnum": _AttentionBackendEnum}
-    fn = extract("vllm_sail/platform.py", "_get_backend_priorities", namespace)
+    fn = function("vllm_sail/platform.py", "_get_backend_priorities", namespace)
     capability = tuple(CHIP_PROFILES[chip].capability)
     return [b.name for b in fn(use_mla, capability)]
 
@@ -529,9 +484,7 @@ def test_vit_attention_backends_are_cuda_subset_source(chip) -> None:
     method can return is in the PPU-allowed vision set.
     """
     path = ROOT / "vllm_sail/platform.py"
-    fn = _find_def(
-        ast.parse(path.read_text()), "PPUPlatform.get_supported_vit_attn_backends"
-    )
+    fn = definition(path, "PPUPlatform.get_supported_vit_attn_backends")
     referenced = {
         node.attr
         for node in ast.walk(fn)

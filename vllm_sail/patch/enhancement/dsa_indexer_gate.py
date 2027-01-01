@@ -21,6 +21,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail.utils import deep_gemm as _sail_deep_gemm
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -36,7 +37,7 @@ def uses_software_e4m3() -> bool:
 
 def wants_int8_indexer() -> bool:
     """Whether the platform alone selects the int8 indexer cache and scoring."""
-    return current_platform.is_ppu() and not current_platform.supports_fp8()
+    return is_ppu(current_platform) and not current_platform.supports_fp8()
 
 
 @functools.cache

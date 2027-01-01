@@ -319,11 +319,14 @@ def test_complete_resolver_retains_only_documented_ppu_differences(
         == upstream_doc.rstrip()
     )
     copied.body[0] = upstream.body[0]
+    assert (
+        ast.unparse(copied.body.pop(1)) == "from vllm_sail.platform_utils import is_ppu"
+    )
     ppu_branches = [
         node
         for node in copied.body
         if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "current_platform.is_ppu()"
+        and ast.unparse(node.test) == "is_ppu(current_platform)"
     ]
     assert len(ppu_branches) == 1
     assert ast.unparse(ppu_branches[0].body[0].test) == (
@@ -539,6 +542,42 @@ def test_hip_backend_has_a_log_name():
     }
     function(PATCH, "_log_gdn_backend_decision", namespace)(config, "hip", "hip")
     assert messages[0][1:] == ("HIP", "hip", 128)
+
+
+@pytest.mark.upstream_source
+def test_warmup_tracks_upstream_outside_pla_extensions(upstream_source_root):
+    path = (
+        upstream_source_root
+        / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
+    )
+    upstream = definition(path, "QwenGatedDeltaNetAttention._warmup_prefill_kernels")
+    copied = definition(
+        ROOT / PATCH, "_build_warmup_prefill_kernels._warmup_prefill_kernels"
+    )
+
+    # Remove only the PLA batch-sizing branch, segment offsets and logging.
+    # The remaining setup, checkpoint variants and cleanup must track vLLM.
+    class WithoutPLA(ast.NodeTransformer):
+        def visit_If(self, node):
+            if ast.unparse(node.test) == "pla_sized":
+                return None
+            return self.generic_visit(node)
+
+        def visit_Assign(self, node):
+            name = ast.unparse(node.targets[0])
+            if name in {"decode_query_len", "prompt_len"}:
+                return None
+            if name == "pla_sized":
+                return ast.parse("T = FLA_CHUNK_SIZE").body[0]
+            if name == "state":
+                assert ast.unparse(node.value.args[0]) == "warmup_seqs"
+                node.value.args[0] = ast.Constant(value=1)
+            return node
+
+    WithoutPLA().visit(copied)
+    # The copy uses reStructuredText markup in its docstring.
+    copied.body[0].value.value = copied.body[0].value.value.replace("``", "`")
+    assert ast.unparse(copied) == ast.unparse(upstream)
 
 
 @pytest.mark.upstream_source
@@ -1084,7 +1123,9 @@ def _load_warmup(rec, torch_stub, prep_rows):
         head_v_dim,
         apply_l2norm=True,
         output_g_exp=False,
+        beta_scale=1.0,
     ):
+        assert beta_scale == 2.0
         total = conv_output.shape[0]
         prep_rows.append(total)
         return (
@@ -1121,6 +1162,7 @@ class Layer:
         self.gdn_prefill_backend = backend
         self._prefill_kernels_warmed_up = False
         self._exports_checkpoints = False
+        self.beta_scale = 2.0
         self.num_k_heads = 16
         self.num_v_heads = 16
         self.tp_size = 1
@@ -1145,7 +1187,7 @@ class Layer:
         self.warmup_calls = []
 
     def get_state_dtype(self):
-        return Tensor((1,), self.rec), "float32"
+        return Tensor((1,), self.rec), "float32", "float16", "float16", "float32"
 
     def chunk_gated_delta_rule(self, **kwargs):
         if self.fail:

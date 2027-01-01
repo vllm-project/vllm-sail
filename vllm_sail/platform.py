@@ -20,14 +20,17 @@ from vllm.platforms.cuda import CudaPlatformBase
 from vllm.platforms.interface import DeviceCapability, PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_sail import platform_utils
 from vllm_sail.native.hgml import HgmlError, get_hgml
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
 logger = init_logger(__name__)
+is_ppu = platform_utils.is_ppu
 
 # PyTorch >= 2.5 enables the cuDNN SDPA backend by default, which crashes on
 # some models. See https://github.com/huggingface/diffusers/issues/9704.
@@ -51,7 +54,7 @@ def _retarget_dense_draft_backend(
 
     The dense FlashMLA now has an FP8 decode path on PPU -- the patched
     get_mla_metadata_dense_fp8 forwards to the sail get_mla_metadata, the
-    _build_decode patch attaches a lazy FlashMLASchedMeta, and
+    PPU metadata builder attaches a lazy FlashMLASchedMeta, and
     flash_mla_with_kvcache_fp8 folds the q/k scales into the sail dense kernel
     -- so the draft retargets to ``FLASHMLA``, the same native decoder the
     target model uses, instead of the previous ``TRITON_MLA`` fallback. Only the
@@ -117,9 +120,8 @@ class PPUPlatform(CudaPlatformBase):
       ``distributed/parallel_state.py``, ``distributed/stateless_coordinator.py``)
       correctly fall through to the CUDA behaviour PPU wants.
 
-    PPU is distinguished from real CUDA by ``current_platform.is_ppu()``,
-    available here before general plugins run. The platform-predicate patch
-    later adds the method to the upstream base for non-PPU platforms.
+    Use ``is_ppu(current_platform)`` from ``vllm_sail.platform_utils`` to
+    distinguish PPU from CUDA before and after general plugins run.
 
     See ``docs/developer_guide/architecture.md``.
     """
@@ -341,12 +343,11 @@ class PPUPlatform(CudaPlatformBase):
 
     @classmethod
     def is_ppu(cls) -> bool:
-        """Expose PPU identity even before general-plugin patches install.
+        """Retain the PPU-specific predicate for existing callers."""
+        return True
 
-        Direct imports of registered kernels can precede that lifecycle. Relying
-        on its additive base-class patch makes upstream's __getattr__ return
-        None, turning is_ppu() into a NoneType call at import time.
-        """
+    def is_sleep_mode_available(self) -> bool:
+        """PPU supports sleep mode independently of vLLM's enum allow-list."""
         return True
 
     @classmethod
@@ -354,6 +355,12 @@ class PPUPlatform(CudaPlatformBase):
         from vllm_sail.native.cumem import is_available
 
         return is_available()
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> MemAllocator:
+        from vllm_sail.native import cumem as hggc
+
+        return hggc.get_instance()
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -390,6 +397,37 @@ class PPUPlatform(CudaPlatformBase):
         native.install()
         sail_ops.ensure_lora_ops_initialized()
         super().import_kernels()
+
+    _triton_common_registered = False
+    _triton_device_registered = False
+
+    @classmethod
+    def register_triton_kernel_overrides(cls) -> None:
+        """Install PPU kernels once, before the worker can warm up any JITs."""
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON or cls._triton_device_registered:
+            return
+
+        from vllm.triton_utils.dispatcher import register_kernels
+
+        from vllm_sail.triton_kernels import get_kernel_overrides
+
+        capability = cls.get_device_capability()
+        if capability is None:
+            logger.warning_once(
+                "PPU capability unavailable. Deferring FLA and sampler overrides "
+                "until registration with a visible device."
+            )
+            if cls._triton_common_registered:
+                return
+        overrides = get_kernel_overrides(
+            capability, include_common=not cls._triton_common_registered
+        )
+        if overrides:
+            register_kernels(overrides)
+        cls._triton_common_registered = True
+        cls._triton_device_registered = capability is not None
 
     @classmethod
     def pre_register_and_update(cls, parser=None) -> None:

@@ -40,13 +40,14 @@ def inkling2_runtime(tmp_path_factory):
         from vllm.utils.torch_utils import set_default_torch_dtype
 
         from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
+        from vllm_sail.platform_utils import is_ppu
 
         world = int(os.environ.get("WORLD_SIZE", "1"))
         rank = int(os.environ.get("RANK", "0"))
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
         assert world in (1, 2), "This synthetic suite covers actual TP=1 or TP=2"
         assert 0 <= rank < world and 0 <= local_rank < torch.cuda.device_count()
-        assert current_platform.is_ppu()
+        assert is_ppu(current_platform)
         assert current_platform.is_device_capability((8, 9))
         assert torch.distributed.is_backend_available("nccl")
         previous_device = torch.cuda.current_device()

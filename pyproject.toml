@@ -47,8 +47,8 @@ ppu = "vllm_sail:register"
 ppu = "vllm_sail:register_out_of_tree"
 
 [project.urls]
-Homepage = "https://github.com/t-head/vllm-sail"
-Repository = "https://github.com/t-head/vllm-sail"
+Homepage = "https://github.com/vllm-project/vllm-sail"
+Repository = "https://github.com/vllm-project/vllm-sail"
 
 [tool.setuptools_scm]
 write_to = "vllm_sail/_version.py"

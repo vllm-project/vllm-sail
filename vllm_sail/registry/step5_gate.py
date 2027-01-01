@@ -4,7 +4,9 @@
 def register():
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         return
     from vllm.model_executor.custom_op import op_registry_oot
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear

@@ -101,7 +101,9 @@ def require_runtime(implementation="default", extension_root=None):
     from vllm.models.step5.nvidia import sparse_attention
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         raise RuntimeError(
             "PPU platform not registered; set VLLM_PLUGINS=ppu before process start"
         )

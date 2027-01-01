@@ -155,12 +155,9 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
     assert h.model.Step5MLP.__init__ is h.original
     modules("vllm_sail.patch.performance.step5_dense_gemm", install=dense.install)
     for name in (
-        "fla",
-        "kimi_k3_attn_res",
         "kimi_k3_dsa_front_end",
         "mla_mqa_query_concat",
         "qsa_select_config",
-        "sparse_mla_fp8_prefill",
         "step5_dsa",
         "step5_dsa_selector",
         "step5_dsa_prefill",
@@ -169,7 +166,6 @@ def test_dense_leaf_is_lazy_and_category_installs_it(constructor, modules):
         "step5_qknorm_rope_cache",
         "step5_small_kernels",
         "step5_swa_decode",
-        "topk_topp_sparse_histogram",
     ):
         modules("vllm_sail.patch.performance." + name, install=lambda: None)
     load_patch("vllm_sail/patch/performance/__init__.py")

@@ -44,7 +44,7 @@ class PatchRecord:
     """Bookkeeping for one installed patch."""
 
     target: str
-    """Fully-qualified target, e.g. ``vllm.model_executor.custom_op.CustomOp.forward_ppu``."""
+    """Fully-qualified target, e.g. ``vllm.v1.executor.abstract.Executor.sleep``."""
     reason: str
     remove_when: str
     kind: str
@@ -300,10 +300,8 @@ def _patch_class_method(
         )
 
         # An additive patch installs into the target class's own namespace.
-        # When the name exists only on a base class — e.g. SparseAttnIndexer
-        # inheriting the patched CustomOp.forward_ppu — the attribute is
-        # missing *on this class*: shadow it instead of tripping the
-        # double-patch guard over the base's (already patched) attribute.
+        # A name inherited from a base class can be shadowed without tripping
+        # the double-patch guard on the base's own implementation.
         if (
             allow_missing
             and original_attribute is not _MISSING
@@ -369,9 +367,8 @@ def patch(
         remove_when: A verifiable condition under which this patch can be
             deleted, e.g. an upstream PR or capability. Required.
         allow_missing: Permit the target not to exist yet. Use only when
-            deliberately *adding* a compatibility attribute (``is_ppu``,
-            ``forward_ppu``); normal patches require the target to exist so a
-            renamed upstream symbol fails loudly.
+            deliberately *adding* a compatibility attribute. Normal patches
+            require the target to exist so a renamed upstream symbol fails loudly.
         allow_wrapping: Permit wrapping an already patched implementation only
             when the replacement's ``__wrapped__`` is the current target, as
             set by ``functools.wraps``. Duplicate installation and unrelated

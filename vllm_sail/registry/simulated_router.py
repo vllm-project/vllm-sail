@@ -2,6 +2,8 @@
 
 from functools import cache
 
+from vllm_sail.platform_utils import is_ppu
+
 _registered = False
 _worker_generators = {}
 
@@ -10,7 +12,7 @@ def uniform_simulation_enabled():
     from vllm import envs
     from vllm.platforms import current_platform
 
-    return current_platform.is_ppu() and envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY in {
+    return is_ppu(current_platform) and envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY in {
         "uniform_random",
         "fused_uniform_random",
     }

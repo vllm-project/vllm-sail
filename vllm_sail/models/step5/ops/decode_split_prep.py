@@ -20,6 +20,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.models.step5.ops import soft_fp8
+from vllm_sail.platform_utils import is_ppu
 
 
 def _split_supported_sm80(
@@ -164,7 +165,7 @@ def _split_supported(
     ) = main_inputs
     if not (
         envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and current_platform.has_device_capability(89)
         and hasattr(torch.ops.vllm, "ppu_step5_qknorm_rope_cache")
     ):
@@ -259,7 +260,7 @@ def _split_prepare(
         _k_scale,
         _v_scale,
     ) = main_inputs
-    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+    if is_ppu(current_platform) and current_platform.is_device_capability(80):
         from vllm_sail.models.step5.ops.decode_split_prep_sm80 import prepare
 
         return prepare(
@@ -371,7 +372,7 @@ def maybe_split(
     q_scale=1.0,
 ):
     supported = _split_supported
-    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+    if is_ppu(current_platform) and current_platform.is_device_capability(80):
         supported = _split_supported_sm80
     if supported(
         query,

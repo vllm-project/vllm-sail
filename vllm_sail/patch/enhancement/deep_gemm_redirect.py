@@ -3,7 +3,7 @@
 
 Three quantization modules import their DeepGEMM helpers from
 ``vllm.utils.deep_gemm`` at module scope. The in-tree fork turns each of those
-into an ``if current_platform.is_ppu():`` import switch, selecting
+into an ``if is_ppu(current_platform):`` import switch, selecting
 ``vllm.utils.ppu_deep_gemm`` instead:
 
 * ``quantization/utils/fp8_utils.py`` — ``get_tma_aligned_size``,

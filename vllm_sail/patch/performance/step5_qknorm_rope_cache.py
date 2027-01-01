@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 
 def _supported(
@@ -78,7 +79,7 @@ _original = _custom_ops.fused_qknorm_rope_cache
 
 
 def _select_cache_route(sm89_route):
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         return sm89_route
 
     @functools.wraps(_original)
@@ -203,7 +204,7 @@ def fused_qknorm_rope_cache(
     v_scale=None,
 ):
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV
         # PPU MODIFICATION: begin
         and hasattr(torch.ops.vllm, "ppu_step5_qknorm_rope_cache")
@@ -267,7 +268,7 @@ def fused_qknorm_rope_cache(
 
 
 # Register outside the forward path so Dynamo sees the cache writes.
-if envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV and current_platform.is_ppu():
+if envs.VLLM_SAIL_STEP5_QKNORM_ROPE_CACHEKV and is_ppu(current_platform):
     from vllm_sail.models.step5.ops.qknorm_rope_cache import register_ops
 
     register_ops()

@@ -34,7 +34,9 @@ def test_ppu_remap_matches_torch_without_intermediate_aten_ops(dtype, rows):
     from torch.utils._python_dispatch import TorchDispatchMode
     from vllm.platforms import current_platform
 
-    assert current_platform.is_ppu()
+    from vllm_sail.platform_utils import is_ppu
+
+    assert is_ppu(current_platform)
     table = torch.tensor(build_replica_table(build_ep64_layout()))
     ids = (torch.arange(rows * 8, dtype=dtype).remainder(360) - 8).reshape(rows, 8)
     expected = remap_topk_ids(ids, table, 4)
@@ -73,7 +75,9 @@ def test_ppu_remap_matches_torch_without_intermediate_aten_ops(dtype, rows):
 def test_ppu_remap_replay_reads_new_ids_and_masks_out_of_range():
     from vllm.platforms import current_platform
 
-    assert current_platform.is_ppu()
+    from vllm_sail.platform_utils import is_ppu
+
+    assert is_ppu(current_platform)
     table = torch.tensor(build_replica_table(build_ep64_layout()), device="cuda")
     ids = torch.zeros((1, 8), dtype=torch.int64, device="cuda")
     remap_topk_ids(ids, table, 4)

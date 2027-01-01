@@ -8,6 +8,8 @@ import importlib
 from contextvars import ContextVar
 from typing import NamedTuple
 
+from vllm_sail.platform_utils import is_ppu
+
 
 class MegaMoEFormat(NamedTuple):
     kernel: str
@@ -329,7 +331,7 @@ def check_mega_moe_supported(
     if mma_type is None:
         # GLM resolves W8A8 per projection. The expert layer checks the
         # actual mode, device and geometry once the format is known.
-        if current_platform.is_ppu() and is_deep_gemm_supported():
+        if is_ppu(current_platform) and is_deep_gemm_supported():
             if current_platform.has_device_capability(89, device_id=device_id):
                 return
             capability = current_platform.get_device_capability(device_id=device_id)
@@ -344,14 +346,14 @@ def check_mega_moe_supported(
     if fmt.is_int8:
         capability = (
             current_platform.get_device_capability(device_id=device_id)
-            if current_platform.is_ppu() and is_deep_gemm_supported()
+            if is_ppu(current_platform) and is_deep_gemm_supported()
             else None
         )
         current = None if capability is None else (capability.major, capability.minor)
         supported = current == fmt.device_capability
     else:
         supported = current_platform.has_device_capability(89, device_id=device_id)
-    if not (current_platform.is_ppu() and supported and is_deep_gemm_supported()):
+    if not (is_ppu(current_platform) and supported and is_deep_gemm_supported()):
         raise NotImplementedError(
             f"SAIL MegaMoE {mma_type} requires "
             f"{_DEVICE_NAMES.get(fmt.device_capability, fmt.device_capability)} "

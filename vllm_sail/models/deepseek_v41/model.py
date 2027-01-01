@@ -10,6 +10,7 @@ from vllm.models.deepseek_v41.nvidia.vl_model import (
 from vllm.platforms import current_platform
 
 from vllm_sail.models.deepseek_v41.config import set_int8_w8a8, uses_int8_w8a8
+from vllm_sail.platform_utils import is_ppu
 
 
 def int8_weights_mapper(mapper):
@@ -50,7 +51,7 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
     )
 
     def __init__(self, *, vllm_config, prefix=""):
-        use_int8 = current_platform.is_ppu() and uses_int8_w8a8(vllm_config)
+        use_int8 = is_ppu(current_platform) and uses_int8_w8a8(vllm_config)
         # Publish before layer construction so the decision covers this
         # model's warmup, profiling and draft forwards sharing its caches.
         set_int8_w8a8(use_int8)

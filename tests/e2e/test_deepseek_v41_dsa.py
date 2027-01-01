@@ -25,7 +25,9 @@ def runtime():
     vllm_sail.register_out_of_tree()
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or torch.cuda.get_device_capability() != (8, 0):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or torch.cuda.get_device_capability() != (8, 0):
         pytest.skip("This test matrix supports only 810E")
     current_platform.import_kernels()
     from vllm_sail.attention.ops import mla_sparse

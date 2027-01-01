@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from vllm.logger import init_logger
 
+from vllm_sail.platform_utils import is_ppu
+
 logger = init_logger(__name__)
 
 _registered = False
@@ -43,7 +45,7 @@ def register() -> None:
 
     from vllm.platforms import current_platform
 
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from vllm_sail.model_executor.layers.quantization.bf16_to_int8 import (
             Bf16ToInt8Config,
         )

@@ -106,6 +106,7 @@ import torchvision
 import vllm
 import vllm_sail
 from vllm.platforms import current_platform
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.compat import check_vllm_compatibility
 
 check_vllm_compatibility(force=True, strict=True)
@@ -114,7 +115,7 @@ count = torch.cuda.device_count()
 assert count == expected, f"Expected {expected} visible cards, got {count}"
 devices = []
 if expected:
-    assert current_platform.is_ppu(), current_platform
+    assert is_ppu(current_platform), current_platform
     assert torch.cuda.is_available(), "reuse requires a real PPU driver/device"
     for index in range(count):
         name = torch.cuda.get_device_name(index)
@@ -146,7 +147,7 @@ identity = {
     "device_count": count,
     "platform": type(current_platform).__name__,
     # CpuPlatform has no SAIL predicates when its plugins are disabled.
-    "is_ppu": current_platform.is_ppu() if expected else False,
+    "is_ppu": is_ppu(current_platform) if expected else False,
     "cuda_available": torch.cuda.is_available(),
     "torch_version": str(torch.__version__),
     "torchvision_version": str(torchvision.__version__),

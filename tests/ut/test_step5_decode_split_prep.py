@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The decode split-prep gate keeps the joint path outside its validated shapes."""
 
-import ast
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests.support.source import function
 from vllm_sail import envs
 
 PATH = (
@@ -16,6 +16,7 @@ PATH = (
 
 
 def _load_gate(
+    modules,
     *,
     registered=True,
     env_on=True,
@@ -24,16 +25,6 @@ def _load_gate(
     cap80=False,
     main_supported=True,
 ):
-    functions = [
-        node
-        for node in ast.parse(PATH.read_text()).body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in ("_split_supported", "_split_supported_sm80")
-    ]
-    for function in functions:
-        function.body = [
-            node for node in function.body if not isinstance(node, ast.ImportFrom)
-        ]
     dtypes = {name: object() for name in ("bf16", "f32", "f16", "i64", "u8", "fp8")}
     vllm_ops = SimpleNamespace()
     if registered:
@@ -54,14 +45,13 @@ def _load_gate(
             has_device_capability=lambda capability: cap89 and capability == 89,
             is_device_capability=lambda capability: cap80 and capability == 80,
         ),
-        "_main_supported": lambda *args: main_supported,
     }
-    exec(
-        compile(ast.Module(body=functions, type_ignores=[]), str(PATH), "exec"),
-        namespace,
+    modules(
+        "vllm_sail.patch.performance.step5_qknorm_rope_cache",
+        _supported=lambda *args: main_supported,
     )
     name = "_split_supported_sm80" if cap80 else "_split_supported"
-    return namespace[name], dtypes
+    return function(PATH, name, namespace), dtypes
 
 
 def _tensor(dtype, shape, stride=None, device="cuda:0"):
@@ -135,8 +125,8 @@ def _args(
     )
 
 
-def test_eligible_decode_shape_splits():
-    gate, dtypes = _load_gate()
+def test_eligible_decode_shape_splits(modules):
+    gate, dtypes = _load_gate(modules)
     assert gate(*_args(dtypes))
 
 
@@ -145,8 +135,8 @@ def test_eligible_decode_shape_splits():
     "weights_dtype, supported",
     [("f32", True), ("bf16", True), ("f16", False), ("fp8", False), ("i64", False)],
 )
-def test_split_weights_dtype_contract(sm80, weights_dtype, supported):
-    gate, dtypes = _load_gate(cap80=sm80, cap89=not sm80)
+def test_split_weights_dtype_contract(modules, sm80, weights_dtype, supported):
+    gate, dtypes = _load_gate(modules, cap80=sm80, cap89=not sm80)
     assert gate(*_args(dtypes, sm80=sm80, weights_dtype=weights_dtype)) is supported
 
 
@@ -162,8 +152,8 @@ def test_split_weights_dtype_contract(sm80, weights_dtype, supported):
         {"q_dtype": "fp8"},
     ],
 )
-def test_out_of_scope_shapes_keep_joint(overrides):
-    gate, dtypes = _load_gate()
+def test_out_of_scope_shapes_keep_joint(modules, overrides):
+    gate, dtypes = _load_gate(modules)
     if overrides.get("cache_dtype") == "fp8":
         overrides["cache_dtype"] = dtypes["fp8"]
     if overrides.get("q_dtype") == "fp8":
@@ -175,21 +165,21 @@ def test_out_of_scope_shapes_keep_joint(overrides):
     "kwargs",
     [{"env_on": False}, {"ppu": False}, {"cap89": False}, {"registered": False}],
 )
-def test_disabled_environment_keeps_joint(kwargs):
-    gate, dtypes = _load_gate(**kwargs)
+def test_disabled_environment_keeps_joint(modules, kwargs):
+    gate, dtypes = _load_gate(modules, **kwargs)
     assert not gate(*_args(dtypes))
 
 
-def test_incomplete_csa_inputs_keep_joint():
-    gate, dtypes = _load_gate()
+def test_incomplete_csa_inputs_keep_joint(modules):
+    gate, dtypes = _load_gate(modules)
     args = list(_args(dtypes))
     args[12] = None  # decode_z missing while the summary cache is present
     assert not gate(*args)
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 32, 64, 128])
-def test_sm80_tp4_split_gate(tokens):
-    gate, dtypes = _load_gate(cap89=False, cap80=True, registered=False)
+def test_sm80_tp4_split_gate(modules, tokens):
+    gate, dtypes = _load_gate(modules, cap89=False, cap80=True, registered=False)
     assert gate(*_args(dtypes, tokens=tokens, sm80=True))
 
 
@@ -197,8 +187,8 @@ def test_sm80_tp4_split_gate(tokens):
     "field",
     ["tokens", "heads", "rotary", "norm", "eps", "device", "cache_stride", "csa"],
 )
-def test_sm80_unvalidated_contract_keeps_joint(field):
-    gate, dtypes = _load_gate(cap89=False, cap80=True)
+def test_sm80_unvalidated_contract_keeps_joint(modules, field):
+    gate, dtypes = _load_gate(modules, cap89=False, cap80=True)
     args = list(_args(dtypes, sm80=True))
     main = list(args[9])
     if field == "tokens":
@@ -223,8 +213,8 @@ def test_sm80_unvalidated_contract_keeps_joint(field):
 
 
 @pytest.mark.parametrize("options", [{"env_on": False}, {"main_supported": False}])
-def test_sm80_disabled_or_main_rejected_keeps_joint(options):
-    gate, dtypes = _load_gate(cap89=False, cap80=True, **options)
+def test_sm80_disabled_or_main_rejected_keeps_joint(modules, options):
+    gate, dtypes = _load_gate(modules, cap89=False, cap80=True, **options)
     assert not gate(*_args(dtypes, sm80=True))
 
 

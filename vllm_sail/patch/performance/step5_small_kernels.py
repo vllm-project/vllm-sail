@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 from vllm_sail.patch._upstream import step5_small_kernels as _bodies
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _REASON = (
     "Step5 BF16 residuals and same-stage shared outputs need fused norm wiring on PPU."
@@ -36,7 +37,7 @@ _model_forward = bind_body(_bodies.Step5Model.forward, _model)
 )
 @functools.wraps(_upstream_ffn)
 def _forward_ffn(self, *args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _ffn(self, *args, **kwargs)
     return _upstream_ffn(self, *args, **kwargs)
 
@@ -49,7 +50,7 @@ def _forward_ffn(self, *args, **kwargs):
 )
 @functools.wraps(_upstream_decoder)
 def decoder_forward(self, *args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _decoder(self, *args, **kwargs)
     return _upstream_decoder(self, *args, **kwargs)
 
@@ -62,7 +63,7 @@ def decoder_forward(self, *args, **kwargs):
 )
 @functools.wraps(_upstream_model)
 def model_forward(self, *args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _model_forward(self, *args, **kwargs)
     return _upstream_model(self, *args, **kwargs)
 
@@ -76,7 +77,7 @@ def model_forward(self, *args, **kwargs):
 @functools.wraps(_upstream_all_gather)
 def all_gather(self, input_, dim=-1):
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and input_.ndim == 2
         and dim in (1, -1)
         and self.world_size == 4

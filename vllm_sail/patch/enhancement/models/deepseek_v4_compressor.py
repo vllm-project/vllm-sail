@@ -25,6 +25,8 @@ def __init__(
     use_fp4_cache: bool = False,
 ):
     # PPU MODIFICATION: begin - copied methods need an explicit super target.
+    from vllm_sail.platform_utils import is_ppu
+
     super(DeepseekCompressor, self).__init__()
     # PPU MODIFICATION: end
     self.compress_ratio = compress_ratio
@@ -134,7 +136,7 @@ def __init__(
         # PPU MODIFICATION: begin - CUDA identity does not imply CuTeDSL support.
         if (
             current_platform.is_cuda()
-            and not current_platform.is_ppu()
+            and not is_ppu(current_platform)
             and self.head_dim == 512
         ):
             # PPU MODIFICATION: end
@@ -184,6 +186,10 @@ def _compress_norm_rope_store(
 ) -> None:
     """Compress the saved states and write K to the cache; a platform
     subclass overrides it to write its own cache layout."""
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     token_to_req_indices = state_metadata.token_to_req_indices
     slot_mapping = state_metadata.slot_mapping
     num_actual = slot_mapping.shape[0]
@@ -218,7 +224,7 @@ def _compress_norm_rope_store(
     # PPU MODIFICATION: begin
     if (
         current_platform.is_cuda()
-        and not current_platform.is_ppu()
+        and not is_ppu(current_platform)
         and self.head_dim == 512
     ):
         # PPU MODIFICATION: end

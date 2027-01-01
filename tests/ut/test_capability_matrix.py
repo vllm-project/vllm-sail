@@ -26,15 +26,12 @@ and ``test_acext_deepgemm_gating``.
 from __future__ import annotations
 
 import ast
-import copy
 import types
-from pathlib import Path
 
 import pytest
 
 from tests.conftest import CHIP_PROFILES, DeviceCapability, FakePPUPlatform
-
-ROOT = Path(__file__).resolve().parents[2]
+from tests.support.source import ROOT, function
 
 # ---------------------------------------------------------------------------
 # Authoritative hardware capability support matrix (user-confirmed).
@@ -49,53 +46,6 @@ ACEXT_SUPPORT: dict[str, frozenset[str]] = {
     "890p": frozenset(),
 }
 CHIPS = sorted(CHIP_PROFILES)
-
-
-def _find_def(tree: ast.AST, qualname: str) -> ast.AST:
-    node: ast.AST = tree
-    for part in qualname.split("."):
-        match = next(
-            (
-                child
-                for child in node.body  # type: ignore[attr-defined]
-                # Two single-type isinstance calls (not a tuple / `X | Y`) keep
-                # this Python 3.9-runnable: `ast.FunctionDef | ast.ClassDef`
-                # raises TypeError at runtime before 3.10.
-                if (
-                    isinstance(child, ast.FunctionDef)
-                    or isinstance(child, ast.ClassDef)
-                )
-                and child.name == part
-            ),
-            None,
-        )
-        assert match is not None, f"missing definition {qualname!r} (at {part!r})"
-        node = match
-    return node
-
-
-def extract(relative: str, qualname: str, namespace: dict):
-    """Compile one production function/method with ``namespace`` as globals.
-
-    Decorators (``@cache``, ``@classmethod``, ``@patch``) are stripped so the
-    bare body can run without vLLM/torch. ``from __future__ import annotations``
-    keeps annotations lazy, which is what lets this import on Python 3.9.
-    """
-    path = ROOT / relative
-    node = copy.deepcopy(_find_def(ast.parse(path.read_text()), qualname))
-    node.decorator_list = []  # type: ignore[attr-defined]
-    module = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__", names=[ast.alias(name="annotations")], level=0
-            ),
-            node,
-        ],
-        type_ignores=[],
-    )
-    ast.fix_missing_locations(module)
-    exec(compile(module, str(path), "exec"), namespace)
-    return namespace[qualname.rpartition(".")[2]]
 
 
 def platform_double(chip: str) -> types.SimpleNamespace:
@@ -118,7 +68,7 @@ def platform_double(chip: str) -> types.SimpleNamespace:
 
 def _deep_gemm_base_supported(chip: str) -> bool:
     """``is_deep_gemm_supported()``: PPU + env + lib, capability-independent."""
-    fn = extract(
+    fn = function(
         "vllm_sail/utils/deep_gemm.py",
         "is_deep_gemm_supported",
         {
@@ -132,7 +82,7 @@ def _deep_gemm_base_supported(chip: str) -> bool:
 
 def _fp8_deep_gemm_supported(chip: str) -> bool:
     """``PPUDeepGemmFP8ScaledMMLinearKernel.is_supported`` for this chip."""
-    fn = extract(
+    fn = function(
         "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
         "PPUDeepGemmFP8ScaledMMLinearKernel.is_supported",
         {
@@ -204,8 +154,8 @@ def test_is_device_capability_mutually_exclusive(chip: str) -> None:
 def test_is_ppu_15_only_on_890p(chip: str) -> None:
     """``is_ppu_15()`` is the PPU 1.5 ``(8, 9)`` discriminator used by gates."""
     namespace = {"current_platform": platform_double(chip)}
-    extract("vllm_sail/utils/deep_gemm.py", "_is_ppu_15", namespace)
-    fn = extract("vllm_sail/utils/deep_gemm.py", "is_ppu_15", namespace)
+    function("vllm_sail/utils/deep_gemm.py", "_is_ppu_15", namespace)
+    fn = function("vllm_sail/utils/deep_gemm.py", "is_ppu_15", namespace)
     assert fn() is (chip == "890p")
 
 
@@ -225,7 +175,7 @@ def test_fp8_deepgemm_kernel_excludes_810e(chip: str) -> None:
         "PPUDeepGemmFP8ScaledMMLinearKernel",
         "PPUDeepGemmFp8BlockScaledMMKernel",
     ):
-        supported, reason = extract(
+        supported, reason = function(
             "vllm_sail/model_executor/kernels/linear/scaled_mm/ppu.py",
             f"{class_name}.is_supported",
             {
@@ -262,7 +212,7 @@ def test_acext_capability_gate_is_810e_only() -> None:
     )
     assert gate is not None, "acext.py lost its module-level availability gate"
     assert ast.unparse(gate.test) == (
-        "current_platform.is_ppu() and current_platform.is_device_capability((8, 0))"
+        "is_ppu(current_platform) and current_platform.is_device_capability((8, 0))"
     )
     # The True assignment lives behind a `from acext import ...` inside the gate.
     assigned = [

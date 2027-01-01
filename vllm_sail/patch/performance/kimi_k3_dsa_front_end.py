@@ -43,6 +43,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.kimi_k3.nvidia.dsa"
 
@@ -165,6 +166,6 @@ _fused_attention_ppu = bind_body(_fused_attention_ppu, _dsa)
 )
 def _fused_attention(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """Kimi K3.1 DSA front end, without the prefill query copy on PPU."""
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_fused_attention(self, hidden_states)
     return _fused_attention_ppu(self, hidden_states)

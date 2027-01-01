@@ -22,7 +22,9 @@ def test_installed_mlp_keeps_unfused_cpu_tensor_identity(
     provider = importlib.import_module("vllm.models.minimax_m3.nvidia.model")
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         pytest.skip("requires the installed SAIL platform")
     calls = []
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Sparse-MQA FP8 prefill patch: routing, kernel call shape and registration.
+"""Sparse-MQA FP8 prefill routing, kernel call shape and backend isolation.
 
-The patch module imports its vLLM target at import time, so the CPU tests load
+The prefill module imports its vLLM target at import time, so the CPU tests load
 it against a fake ``vllm.v1.attention.backends.mla.flashmla_sparse`` module and
 a fake ``flash_mla`` wheel that records the quantized kernel call.
 """
@@ -9,31 +9,25 @@ a fake ``flash_mla`` wheel that records the quantized kernel call.
 from __future__ import annotations
 
 import ast
-import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
+from tests.support.modules import load_patch
 from tests.support.source import definition
 from vllm_sail import envs
 
-# The patch module imports torch at module scope, so every test needs it.
+# The prefill module imports torch at module scope, so every test needs it.
 pytestmark = pytest.mark.requires_runtime
 torch = pytest.importorskip("torch")
 
-MODULE = (
-    Path(__file__).parents[2] / "vllm_sail/patch/performance/sparse_mla_fp8_prefill.py"
-)
+BACKENDS = Path(__file__).parents[2] / "vllm_sail/attention/backends"
+MODULE = BACKENDS / "sparse_mla_fp8_prefill.py"
+BACKEND = BACKENDS / "flashmla_sparse.py"
 UPSTREAM = "vllm/v1/attention/backends/mla/flashmla_sparse.py"
 UPSTREAM_MODULE = "vllm.v1.attention.backends.mla.flashmla_sparse"
-INIT_METHOD = "FlashMLASparseImpl.__init__"
-INIT_TARGET = f"{UPSTREAM_MODULE}.{INIT_METHOD}"
-MIXED_TARGET = f"{UPSTREAM_MODULE}.use_fp8_mixed_batch"
-KERNEL_METHOD = "FlashMLASparseImpl._bf16_flash_mla_kernel"
-KERNEL_TARGET = f"{UPSTREAM_MODULE}.{KERNEL_METHOD}"
-SEPARATE_METHOD = "FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode"
-SEPARATE_TARGET = f"{UPSTREAM_MODULE}.{SEPARATE_METHOD}"
 ENV = "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL"
 
 # Kimi K3.1-Pro shapes, shrunk: 7 tokens, ShardQ's 96 gathered heads, topk 2048.
@@ -41,8 +35,7 @@ TOKENS, HEADS, KV_ROWS, TOPK = 7, 96, 300, 2048
 
 
 @pytest.fixture
-def fp8_prefill(monkeypatch, modules, patch_utils_module):
-    # The shared ``modules`` fixture is the ``add(name, **attrs)`` function itself.
+def fp8_prefill(monkeypatch, modules):
     add = modules
     monkeypatch.setenv(ENV, "1")
 
@@ -120,10 +113,11 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
         if kv_cache_dtype in {"fp8_ds_mla", "nvfp4_ds_mla"}:
             self.pcp_dcp_kv_gather = config.pcp > 1 and config.dcp > 1
             self.fp8_use_mixed_batch = (
-                not self.pcp_dcp_kv_gather and self._compute_fp8_mixed_batch()
+                not self.pcp_dcp_kv_gather
+                and self._compute_fp8_mixed_batch(num_heads, config, None)
             )
 
-    def compute_mixed(self):
+    def compute_mixed(self, num_heads, vllm_config, sliding_window):
         return upstream.use_fp8_mixed_batch(
             self.num_heads, config.hisparse, self.dcp_world_size > 1
         )
@@ -180,6 +174,8 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
     upstream = add(
         UPSTREAM_MODULE,
         use_fp8_mixed_batch=use_fp8_mixed_batch,
+        FlashMLASparseBackend=object,
+        FlashMLASparseMetadataBuilder=object,
         FlashMLASparseImpl=type(
             "FlashMLASparseImpl",
             (),
@@ -216,17 +212,17 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
             ),
         ),
     )
-    # The shared fixture only exposes ``patch``/``PATCH_MARKER``; the registry
-    # assertions below need the same isolated module's PATCH_REGISTRY.
-    add("vllm_sail.patch.utils", PATCH_REGISTRY=patch_utils_module.PATCH_REGISTRY)
     add("vllm_sail", envs=envs)
-
-    spec = importlib.util.spec_from_file_location(
-        "_test_sparse_mla_fp8_prefill", MODULE
+    add("vllm.platforms.interface", DeviceCapability=tuple)
+    add("vllm.utils.platform_utils", num_compute_units=lambda device: 1)
+    module = load_patch(MODULE)
+    monkeypatch.setitem(
+        sys.modules, "vllm_sail.attention.backends.sparse_mla_fp8_prefill", module
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    backend = load_patch(BACKEND)
     return NS(
+        backend=backend,
+        impl=backend.PPUFlashMLASparseBackend.get_impl_cls(),
         module=module,
         upstream=upstream,
         platform=platform,
@@ -245,7 +241,6 @@ def fp8_prefill(monkeypatch, modules, patch_utils_module):
         init=init,
         kernel=_bf16_flash_mla_kernel,
         separate=_forward_fp8_kv_separate_prefill_decode,
-        utils=add("vllm_sail.patch.utils"),
     )
 
 
@@ -300,57 +295,21 @@ def _inputs(torch, *, heads=HEADS, q_dim=576, dtype=torch.bfloat16, topk=TOPK):
     return q, kv, indices, lengths
 
 
-def test_install_replaces_targets_and_records_the_originals(fp8_prefill):
-    module = fp8_prefill.module
-    upstream = fp8_prefill.upstream
-    utils = fp8_prefill.utils
-    installed_init = upstream.FlashMLASparseImpl.__init__
-    assert installed_init is module.init_sparse_mla
-    assert installed_init.__vllm_sail_patch__[INIT_TARGET] is fp8_prefill.init
-    assert upstream.use_fp8_mixed_batch is module.use_fp8_mixed_batch
-    installed = upstream.FlashMLASparseImpl._bf16_flash_mla_kernel
-    assert installed is module._bf16_flash_mla_kernel
-    installed_separate = (
-        upstream.FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode
-    )
-    assert installed_separate is module._forward_fp8_kv_separate_prefill_decode
-    assert module._upstream_use_fp8_mixed_batch is fp8_prefill.use_fp8_mixed_batch
-    assert module._upstream_bf16_flash_mla_kernel is fp8_prefill.kernel
-
-    marker = upstream.use_fp8_mixed_batch.__vllm_sail_patch__
-    assert marker[MIXED_TARGET] is fp8_prefill.use_fp8_mixed_batch
-    marker = installed.__vllm_sail_patch__
-    assert marker[KERNEL_TARGET] is fp8_prefill.kernel
-    marker = installed_separate.__vllm_sail_patch__
-    assert marker[SEPARATE_TARGET] is fp8_prefill.separate
-
-    records = {r.target: r for r in utils.PATCH_REGISTRY}
-    assert records[INIT_TARGET].kind == "class"
-    assert records[MIXED_TARGET].kind == "module"
-    assert records[KERNEL_TARGET].kind == "class"
-    assert records[SEPARATE_TARGET].kind == "class"
-    assert not records[MIXED_TARGET].was_missing
-    assert not records[KERNEL_TARGET].was_missing
-    assert not records[SEPARATE_TARGET].was_missing
-    assert "separate prefill/decode path" in records[MIXED_TARGET].reason
-    assert "quantized" in records[KERNEL_TARGET].reason
-    assert "prefill_padding" in records[SEPARATE_TARGET].reason
-
-
-@pytest.mark.parametrize(
-    "target", [INIT_METHOD, "use_fp8_mixed_batch", KERNEL_METHOD, SEPARATE_METHOD]
-)
-def test_reapplication_is_rejected(fp8_prefill, target):
-    with pytest.raises(RuntimeError, match="already patched"):
-        fp8_prefill.utils.patch(
-            UPSTREAM_MODULE, target, reason="test", remove_when="test"
-        )(lambda *args, **kwargs: None)
+def test_sparse_prefill_leaves_the_upstream_backend_intact(fp8_prefill):
+    parent = fp8_prefill.upstream.FlashMLASparseImpl
+    assert issubclass(fp8_prefill.impl, parent)
+    assert parent.__init__ is fp8_prefill.init
+    assert parent._bf16_flash_mla_kernel is fp8_prefill.kernel
+    assert parent._forward_fp8_kv_separate_prefill_decode is fp8_prefill.separate
+    assert fp8_prefill.upstream.use_fp8_mixed_batch is fp8_prefill.use_fp8_mixed_batch
+    assert parent().fp8_use_mixed_batch
+    assert not fp8_prefill.impl().fp8_use_mixed_batch
 
 
 def test_mixed_batch_route_is_forced_off_when_enabled(fp8_prefill):
-    impl = fp8_prefill.upstream.FlashMLASparseImpl()
+    impl = fp8_prefill.impl()
     assert not impl.fp8_use_mixed_batch
-    assert fp8_prefill.module._quantized_prefill_in_place(impl)
+    assert impl._sail_quantized_prefill
     assert not fp8_prefill.mixed_calls
     assert any("separate prefill/decode path" in m for m in fp8_prefill.messages)
 
@@ -359,9 +318,7 @@ def test_mixed_batch_route_is_forced_off_when_enabled(fp8_prefill):
 def test_init_rejects_an_unsupported_deployment(fp8_prefill, disable):
     _break_one_condition(fp8_prefill, disable)
     with pytest.raises(RuntimeError, match=f"{ENV}=0"):
-        fp8_prefill.upstream.FlashMLASparseImpl(
-            dcp_world_size=2 if disable == "layer_dcp" else 1
-        )
+        fp8_prefill.impl(dcp_world_size=2 if disable == "layer_dcp" else 1)
     assert not fp8_prefill.kernel_calls
 
 
@@ -377,15 +334,17 @@ def test_init_rejects_an_unsupported_deployment(fp8_prefill, disable):
 def test_init_when_upstream_skips_mixed_batch(
     fp8_prefill, monkeypatch, cache_dtype, gather, reason, enabled
 ):
-    impl_cls = fp8_prefill.upstream.FlashMLASparseImpl
+    impl_cls = fp8_prefill.impl
     monkeypatch.setattr(
         impl_cls,
         "_compute_fp8_mixed_batch",
-        lambda self: pytest.fail("upstream should skip the mixed-batch decision"),
+        lambda self, *args: pytest.fail(
+            "upstream should skip the mixed-batch decision"
+        ),
     )
     if gather:
         fp8_prefill.config.pcp = fp8_prefill.config.dcp = 2
-    fp8_prefill.module.sail_envs = NS(**{ENV: enabled})
+    fp8_prefill.backend.sail_envs = NS(**{ENV: enabled})
     if enabled:
         with pytest.raises(RuntimeError, match=reason):
             impl_cls(cache_dtype, dcp_world_size=fp8_prefill.config.dcp)
@@ -394,17 +353,17 @@ def test_init_when_upstream_skips_mixed_batch(
         impl = impl_cls(cache_dtype, dcp_world_size=fp8_prefill.config.dcp)
         assert impl.pcp_dcp_kv_gather is gather
         assert not impl.fp8_use_mixed_batch
-        assert not fp8_prefill.module._quantized_prefill_in_place(impl)
+        assert not impl._sail_quantized_prefill
     assert not fp8_prefill.kernel_calls
 
 
 def test_mixed_batch_route_keeps_upstream_when_the_flag_is_off(fp8_prefill):
     """The flag off must not probe the platform or the vLLM config at all."""
-    fp8_prefill.module.sail_envs = NS(**{ENV: False})
+    fp8_prefill.backend.sail_envs = NS(**{ENV: False})
     fp8_prefill.platform.is_ppu = lambda: pytest.fail("probed the platform")
     fp8_prefill.config.unresolvable = True
 
-    assert fp8_prefill.upstream.use_fp8_mixed_batch(12, False, False) is True
+    assert fp8_prefill.impl().fp8_use_mixed_batch is True
     assert fp8_prefill.mixed_calls == [(12, False, False)]
 
 
@@ -414,8 +373,8 @@ def test_paged_cache_rows_are_flattened_for_the_quantized_kernel(fp8_prefill):
     kv = torch.randn(3, KV_ROWS // 3, 576).to(torch.bfloat16)
     out = torch.zeros(TOKENS, 128, 512, dtype=torch.bfloat16)
 
-    result, lse = fp8_prefill.upstream.FlashMLASparseImpl._bf16_flash_mla_kernel(
-        fp8_prefill.upstream.FlashMLASparseImpl(), q, kv, indices, lengths, HEADS, out
+    result, lse = fp8_prefill.impl._bf16_flash_mla_kernel(
+        fp8_prefill.impl(), q, kv, indices, lengths, HEADS, out
     )
 
     assert not fp8_prefill.upstream_kernel_calls
@@ -440,9 +399,7 @@ def test_paged_cache_rows_are_flattened_for_the_quantized_kernel(fp8_prefill):
 def test_quantized_kernel_derives_topk_length_when_upstream_has_none(fp8_prefill):
     torch = fp8_prefill.torch
     q, kv, indices, _ = _inputs(torch)
-    fp8_prefill.upstream.FlashMLASparseImpl._bf16_flash_mla_kernel(
-        fp8_prefill.upstream.FlashMLASparseImpl(), q, kv, indices
-    )
+    fp8_prefill.impl._bf16_flash_mla_kernel(fp8_prefill.impl(), q, kv, indices)
     (call,) = fp8_prefill.kernel_calls
     assert call["q"].shape == (TOKENS, HEADS, 576)
     assert call["kv"].shape == (KV_ROWS, 1, 576)
@@ -454,12 +411,12 @@ def test_kernel_delegates_to_upstream_when_the_route_was_not_switched(
 ):
     """Flag on but upstream's route intact: no probe, no quantized call.
 
-    Only an impl this patch switched to the separate path may reach the quantized
+    Only an impl the subclass switched to the separate path may reach the quantized
     kernel; everything else keeps upstream's.
     """
     torch = fp8_prefill.torch
-    impl_cls = fp8_prefill.upstream.FlashMLASparseImpl
-    monkeypatch.setattr(impl_cls, "_compute_fp8_mixed_batch", lambda self: True)
+    impl_cls = fp8_prefill.impl
+    monkeypatch.setattr(impl_cls, "_compute_fp8_mixed_batch", lambda self, *args: True)
     fp8_prefill.platform.is_ppu = lambda: pytest.fail("probed the platform")
     fp8_prefill.config.unresolvable = True
     impl = impl_cls()
@@ -467,7 +424,7 @@ def test_kernel_delegates_to_upstream_when_the_route_was_not_switched(
     q, kv, indices, lengths = _inputs(torch)
     out = torch.zeros(TOKENS, 128, 512, dtype=torch.bfloat16)
 
-    result = fp8_prefill.upstream.FlashMLASparseImpl._bf16_flash_mla_kernel(
+    result = fp8_prefill.impl._bf16_flash_mla_kernel(
         impl, q, kv, indices, lengths, HEADS, out
     )
 
@@ -479,10 +436,10 @@ def test_kernel_delegates_to_upstream_when_the_route_was_not_switched(
 
 
 def test_unvalidated_separate_layer_cannot_enter_quantized_kernel(fp8_prefill):
-    fp8_prefill.module.sail_envs = NS(**{ENV: False})
-    impl = fp8_prefill.upstream.FlashMLASparseImpl(num_heads=64)
+    fp8_prefill.backend.sail_envs = NS(**{ENV: False})
+    impl = fp8_prefill.impl(num_heads=64)
     assert not impl.fp8_use_mixed_batch
-    fp8_prefill.module.sail_envs = NS(**{ENV: True})
+    fp8_prefill.backend.sail_envs = NS(**{ENV: True})
     fp8_prefill.config.unresolvable = True
     q, kv, indices, lengths = _inputs(torch)
     assert impl._bf16_flash_mla_kernel(q, kv, indices, lengths) == ("upstream", None)
@@ -492,14 +449,14 @@ def test_unvalidated_separate_layer_cannot_enter_quantized_kernel(fp8_prefill):
 def test_kernel_delegates_to_upstream_when_the_flag_is_off(fp8_prefill):
     """Flag off: no platform probe, no config read, upstream's kernel runs."""
     torch = fp8_prefill.torch
-    fp8_prefill.module.sail_envs = NS(**{ENV: False})
-    impl = fp8_prefill.upstream.FlashMLASparseImpl(num_heads=64)
+    fp8_prefill.backend.sail_envs = NS(**{ENV: False})
+    impl = fp8_prefill.impl(num_heads=64)
     fp8_prefill.platform.is_ppu = lambda: pytest.fail("probed the platform")
     fp8_prefill.config.unresolvable = True
     q, kv, indices, lengths = _inputs(torch)
     out = torch.zeros(TOKENS, 128, 512, dtype=torch.bfloat16)
 
-    result = fp8_prefill.upstream.FlashMLASparseImpl._bf16_flash_mla_kernel(
+    result = fp8_prefill.impl._bf16_flash_mla_kernel(
         impl, q, kv, indices, lengths, HEADS, out
     )
 
@@ -538,7 +495,7 @@ def test_quantized_kernel_raises_when_a_call_breaks_the_contract(fp8_prefill, ca
     into wrong numbers.
     """
     torch = fp8_prefill.torch
-    impl = fp8_prefill.upstream.FlashMLASparseImpl()
+    impl = fp8_prefill.impl()
     q, kv, indices, lengths = _inputs(torch)
     if case == "q_dim":
         q = q[..., :512]
@@ -555,7 +512,7 @@ def test_quantized_kernel_raises_when_a_call_breaks_the_contract(fp8_prefill, ca
     out = torch.zeros(TOKENS, 128, 512, dtype=torch.bfloat16)
 
     with pytest.raises(RuntimeError, match=f"{ENV}=0"):
-        fp8_prefill.upstream.FlashMLASparseImpl._bf16_flash_mla_kernel(
+        fp8_prefill.impl._bf16_flash_mla_kernel(
             impl, q, kv, indices, lengths, HEADS, out
         )
 
@@ -593,7 +550,7 @@ def _run_separate(fp8_prefill, *, shardq: bool, kernel_owns_out: bool = True):
         req_id_per_token=torch.zeros(TOKENS, dtype=torch.int32),
         block_table=torch.zeros(1, 4, dtype=torch.int32),
     )
-    impl = fp8_prefill.upstream.FlashMLASparseImpl(num_heads=64)
+    impl = fp8_prefill.impl(num_heads=64)
     impl.prefill_padding = 64
     impl.kv_lora_rank = 512
     impl.index_group = None
@@ -650,14 +607,12 @@ def test_plain_prefill_keeps_the_head_padding_and_the_copy(fp8_prefill):
 
 
 def test_separate_path_keeps_upstream_shapes_when_the_flag_is_off(fp8_prefill):
-    """Flag off: upstream's bf16 kernel pads q, so it keeps the padded ``out``."""
-    fp8_prefill.module.sail_envs = NS(**{ENV: False})
+    """Flag off delegates the entire separate path to the upstream implementation."""
+    fp8_prefill.backend.sail_envs = NS(**{ENV: False})
     run = _run_separate(fp8_prefill, shardq=True)
-
     assert not fp8_prefill.kernel_calls
-    ((_, _, _, _, seen_out),) = fp8_prefill.upstream_kernel_calls
-    assert tuple(seen_out.shape) == (TOKENS, 128, 512)
-    assert run.attn_out.data_ptr() == fp8_prefill.workspace[-2].data_ptr()
+    assert run.attn_out == "upstream-separate"
+    assert len(fp8_prefill.upstream_separate_calls) == 1
 
 
 def test_copy_is_skipped_only_when_the_kernel_owns_the_buffer(fp8_prefill):
@@ -689,7 +644,7 @@ def test_platform_is_only_touched_inside_the_bodies():
         if isinstance(node, ast.FunctionDef):
             continue
         for call in ast.walk(node):
-            if isinstance(call, ast.Attribute) and call.attr == "is_ppu":
+            if isinstance(call, ast.Name) and call.id == "is_ppu":
                 raise AssertionError(
                     f"module-scope platform access at line {call.lineno}"
                 )
@@ -697,16 +652,14 @@ def test_platform_is_only_touched_inside_the_bodies():
 
 @pytest.mark.upstream_source
 @pytest.mark.parametrize(
-    "name, replacement",
+    "name",
     [
-        ("use_fp8_mixed_batch", "use_fp8_mixed_batch"),
-        ("FlashMLASparseImpl._bf16_flash_mla_kernel", "_bf16_flash_mla_kernel"),
-        (SEPARATE_METHOD, "_forward_fp8_kv_separate_prefill_decode"),
+        "_compute_fp8_mixed_batch",
+        "_bf16_flash_mla_kernel",
+        "_forward_fp8_kv_separate_prefill_decode",
     ],
 )
-def test_replacements_accept_every_upstream_argument(
-    upstream_source_root, name, replacement
-):
+def test_replacements_accept_every_upstream_argument(upstream_source_root, name):
     def arguments(node):
         return [a.arg for a in node.args.args + node.args.kwonlyargs]
 
@@ -718,7 +671,7 @@ def test_replacements_accept_every_upstream_argument(
             for d in node.args.defaults + node.args.kw_defaults
         ]
 
-    original = definition(upstream_source_root / UPSTREAM, name)
-    patched = definition(MODULE, replacement)
+    original = definition(upstream_source_root / UPSTREAM, f"FlashMLASparseImpl.{name}")
+    patched = definition(BACKEND, f"PPUFlashMLASparseImpl.{name}")
     assert arguments(original) == arguments(patched)
     assert defaults(original) == defaults(patched)

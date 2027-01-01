@@ -12,6 +12,7 @@ allocation + DtoD per layer).
 """
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 _installed = False
 
@@ -23,7 +24,7 @@ def install() -> None:
 
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or not envs.VLLM_SAIL_STEP5_FUSED_SWA_DECODE:
+    if not is_ppu(current_platform) or not envs.VLLM_SAIL_STEP5_FUSED_SWA_DECODE:
         return
 
     import functools

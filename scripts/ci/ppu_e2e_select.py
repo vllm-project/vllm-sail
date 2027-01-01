@@ -60,6 +60,7 @@ _MODEL_CODE_PREFIXES = (
         "GLM-5.3",
         (
             "vllm_sail/models/glm5_next/",
+            "vllm_sail/attention/backends/glm5_next_",
             "vllm_sail/patch/enhancement/models/glm5_next",
             "vllm_sail/patch/bugfix/glm5_next_",
             "vllm_sail/model_executor/layers/quantization/online_conversion/recipes/glm_5.json",

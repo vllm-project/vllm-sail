@@ -58,6 +58,7 @@ from vllm_sail.patch.bodies import bind_body
 from vllm_sail.model_executor.warmup.ppu_kernel_warmup import (
     kernel_warmup as _ppu_warmup_body,
 )
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -252,7 +253,7 @@ else:
     def cutedsl_warmup() -> None:
         from vllm.platforms import current_platform
 
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return _upstream_cutedsl_warmup()
 
     @patch(
@@ -282,18 +283,18 @@ else:
     def kernel_warmup(worker, *, process_local_only: bool = False):
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             _exclude_ppu_cutedsl_registrations(worker)
             _register_ppu_sampler_warmups(worker)
             _exclude_sm80_fp8_registrations(worker)
         upstream = (
             _ppu_upstream_warmup
-            if current_platform.is_ppu()
+            if is_ppu(current_platform)
             else _upstream_kernel_warmup
         )
         result = upstream(worker, process_local_only=process_local_only)
 
-        if process_local_only or not current_platform.is_ppu():
+        if process_local_only or not is_ppu(current_platform):
             return result
 
         if _ppu_deep_gemm_warmup_enabled():

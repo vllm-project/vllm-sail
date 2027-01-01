@@ -13,6 +13,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.registry.moe_backends._extend import extend_enum
 
 logger = init_logger(__name__)
@@ -48,7 +49,7 @@ def _get_priority_backends(moe_config: FusedMoEConfig) -> list[Int8MoeBackend]:
     backends = _upstream_get_priority_backends(moe_config)
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return backends
 
     backends = [

@@ -8,6 +8,8 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from vllm_sail.platform_utils import is_ppu
+
 _PLAN_ATTRIBUTE = "step5_sail_score_plan"
 _CONTEXT = ContextVar("step5_score_pipeline", default=None)
 _EXPERIMENT = ContextVar("step5_score_experiment", default=False)
@@ -619,7 +621,7 @@ def wrap_layer_forward(original, platform):
                 return forward(*args)
             finally:
                 _LAYER_CONTEXT.reset(token)
-        if not layer_enabled() or not platform.is_ppu() or _EXPERIMENT.get():
+        if not layer_enabled() or not is_ppu(platform) or _EXPERIMENT.get():
             return original(*args)
         # Gate recursion creates exactly one scoring lifetime in the ungated call.
         if (
@@ -961,13 +963,13 @@ def wrap_packed_plan(original, platform):
         # Production outer-forward admission is lazy: do not upload a legacy
         # compact plan before the complete Q/K and score-output budget checks.
         if (
-            platform.is_ppu()
+            is_ppu(platform)
             and (layer_enabled() or grouped_enabled())
             and not _EXPERIMENT.get()
             and getattr(layout, "groups", None) is not None
         ):
             return runtime
-        if platform.is_ppu() and compact_enabled():
+        if is_ppu(platform) and compact_enabled():
             heads = (
                 4
                 if runtime is not None and runtime[8] is not None
@@ -1008,7 +1010,7 @@ def wrap_packed_forward(original, platform):
         if c is not None and c.adapter is self.adapter:
             if c.enter_group(attn_metadata, dsa_proxy_query, dsa_proxy_weights):
                 return original(*args, **kwargs)
-        if not platform.is_ppu() or not compact_enabled():
+        if not is_ppu(platform) or not compact_enabled():
             return original(*args, **kwargs)
         runtime = attn_metadata.step5_runtime
         plan = getattr(attn_metadata, _PACKED_ATTRIBUTE, None)
@@ -1058,7 +1060,7 @@ def wrap_packed_logits(original, platform=None):
             from vllm.platforms import current_platform
 
             selected_platform = current_platform
-        if compact_enabled() and selected_platform.is_ppu():
+        if compact_enabled() and is_ppu(selected_platform):
             result = packed_logits(
                 self,
                 query,
@@ -1311,7 +1313,7 @@ def wrap_plan(original, platform, *, bq=4):
     @functools.wraps(original)
     def planned(self, attn_metadata, n, lengths, layout, positions=None):
         runtime = original(self, attn_metadata, n, lengths, layout, positions)
-        return attach_plan(attn_metadata, runtime, platform.is_ppu(), bq=bq)
+        return attach_plan(attn_metadata, runtime, is_ppu(platform), bq=bq)
 
     return planned
 
@@ -1341,7 +1343,7 @@ def wrap_forward(original, platform):
             dsa_proxy_weights,
             dsa_proxy_z,
         )
-        if not _EXPERIMENT.get() or not platform.is_ppu():
+        if not _EXPERIMENT.get() or not is_ppu(platform):
             return original(*args, **kwargs)
         with bind(
             attn_metadata,

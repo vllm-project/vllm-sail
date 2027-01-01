@@ -317,12 +317,6 @@ def test_varlen_rejects_mask_mod_and_aux_tensors_before_dispatch(
             "v1/attention/backends/fa_utils",
             "flash_attn_supports_kv_cache_dtype",
         ),
-        (
-            "attention/flash_attn",
-            "supports_combination",
-            "v1/attention/backends/flash_attn",
-            "FlashAttentionBackend.supports_combination",
-        ),
     ],
 )
 def test_replacements_accept_upstream_keywords(

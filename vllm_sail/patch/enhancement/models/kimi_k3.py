@@ -34,6 +34,7 @@ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 # Captured before patching so every replacement can fall back to upstream.
 _upstream_runner_init = LatentMoERunner.__init__
@@ -58,7 +59,7 @@ _upstream_transform_forward = KimiRoutedOutputTransform.forward
 )
 def runner_init(self, *args, **kwargs) -> None:
     _upstream_runner_init(self, *args, **kwargs)
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
     # PPU MODIFICATION: begin — a quantized up-proj cannot use the raw-weight
     # tiers, so the tail needs to know about it.
@@ -155,7 +156,7 @@ def transform_forward(self, hidden_states, residual=None):
     # Upstream's non-SP shared expert already reduces its TP output.
     if (
         residual is None
-        or not current_platform.is_ppu()
+        or not is_ppu(current_platform)
         or isinstance(self.up_proj.quant_method, UnquantizedLinearMethod)
     ):
         return _upstream_transform_forward(self, hidden_states, residual)
@@ -210,6 +211,6 @@ def from_spec(cls, spec):
     remove_when="Upstream gates projection plans on platform kernel availability.",
 )
 def _low_latency_table():
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return None
     return _upstream_low_latency_table()

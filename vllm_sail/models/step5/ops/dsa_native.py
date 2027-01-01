@@ -10,6 +10,7 @@ from collections import Counter
 
 import torch
 
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.step5_sparse_cases import profiled
 
 _REJECTS = Counter()
@@ -945,7 +946,7 @@ def wrap_decode(original, backend, platform):
                     query_len,
                     gate,
                 )
-                if platform.is_ppu()
+                if is_ppu(platform)
                 else "non_ppu"
             )
             kind = decode_op_kind(query.device)

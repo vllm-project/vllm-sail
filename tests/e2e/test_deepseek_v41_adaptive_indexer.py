@@ -19,7 +19,9 @@ def test_mxfp4_builder_copies_grouped_schedule(monkeypatch, tokens, heads):
     vllm_sail.register_out_of_tree()
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu() or torch.cuda.get_device_capability() != (8, 9):
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform) or torch.cuda.get_device_capability() != (8, 9):
         pytest.skip("Grouped MXFP4 metadata requires Zhenwu M890")
 
     from vllm_sail.patch.enhancement.attention import mla_indexer

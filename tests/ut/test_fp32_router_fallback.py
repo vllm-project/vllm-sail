@@ -23,3 +23,5 @@ def test_fp32_router_dispatch():
     assert dispatch(x, weight) == ("fp32", weight)
     platform.is_ppu = lambda: False
     assert dispatch(x, weight) == (original, x, weight)
+    del platform.is_ppu
+    assert dispatch(x, weight) == (original, x, weight)

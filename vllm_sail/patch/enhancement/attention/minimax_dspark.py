@@ -6,6 +6,7 @@ from vllm.models.minimax_m3.common.ops.dspark_context_kv import DSparkContextKVW
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _original_supported = DSparkContextKVWriter.supported
 _original_normalize_context_k = _dspark.MiniMaxM3DSparkModel._normalize_context_k
@@ -18,7 +19,7 @@ _original_normalize_context_k = _dspark.MiniMaxM3DSparkModel._normalize_context_
     remove_when="The context writer checks a real platform implementation or PPU implements and verifies this operator.",
 )
 def supported(attn_layers: list) -> bool:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _original_supported(attn_layers)
 
@@ -30,7 +31,7 @@ def supported(attn_layers: list) -> bool:
     remove_when="MiniMax's context-K normalization or Gemma RMSNorm supports the fallback's per-head tensor shape.",
 )
 def normalize_context_k(self, all_k):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _original_normalize_context_k(self, all_k)
     normalized = [
         layer.self_attn.k_norm(k.reshape(-1, k.shape[-1])).reshape(k.shape)

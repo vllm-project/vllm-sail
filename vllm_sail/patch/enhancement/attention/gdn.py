@@ -17,18 +17,6 @@ _META = dict(
     remove_when="GDN exposes platform backend registration for PLA prefill and recurrent kernels.",
 )
 
-_WARMUP_META = dict(
-    reason=(
-        "The PLA prefill backend allocates its full-batch staging buffers on the "
-        "first forward, after the profile run already sized the KV cache, so the "
-        "default T=64 single-sequence warmup never measures that peak."
-    ),
-    remove_when=(
-        "The PLA prefill backend sizes its buffers from the KV budget or upstream "
-        "profiles a full decode batch."
-    ),
-)
-
 
 def fused_recurrent_gated_delta_rule_packed_decode(
     mixed_qkv: torch.Tensor,
@@ -43,6 +31,8 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     use_qk_l2norm_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+
     from vllm_sail.attention.pla_decode import get_sail_cuda_pla_k_last_packed
 
     # PPU MODIFICATION: end
@@ -60,7 +50,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     if (
         K == V == 128
         # PPU MODIFICATION: begin
-        and not current_platform.is_ppu()
+        and not is_ppu(current_platform)
         # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability_family(100, device_id=dev.index)
@@ -75,7 +65,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         K == V == 128
         and initial_state.dtype == torch.float32
         # PPU MODIFICATION: begin
-        and not current_platform.is_ppu()
+        and not is_ppu(current_platform)
         # PPU MODIFICATION: end
         and current_platform.is_cuda()
         and current_platform.is_device_capability(90, device_id=dev.index)
@@ -556,6 +546,10 @@ def _resolve_gdn_prefill_backend(
     * head dims are 128 and the TP-sharded head counts are supported.
     # PPU MODIFICATION: end
     """
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     additional_config = vllm_config.additional_config
     backend_cfg = (
         additional_config.get("gdn_prefill_backend", "auto")
@@ -668,7 +662,7 @@ def _resolve_gdn_prefill_backend(
         return backend, "triton"
 
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         if (
             not envs.VLLM_BATCH_INVARIANT
             and backend in ("pla", "auto")
@@ -915,16 +909,9 @@ def forward_pla(
 
 # PPU MODIFICATION: end
 
-forward_pla = patch(
-    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    "ChunkGatedDeltaRule.forward_pla",
-    allow_missing=True,
-    **_META,
-)(
-    bind_body(
-        forward_pla,
-        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
-    )
+forward_pla = bind_body(
+    forward_pla,
+    import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
 )
 
 
@@ -965,7 +952,8 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
         dtype = qkv_or_qkvz.dtype
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
-        _, state_dtype = self.get_state_dtype()
+        # get_state_dtype() is (conv, ssm[, d, k, g]); we only need the ssm dtype.
+        state_dtype = self.get_state_dtype()[1]
 
         # PPU MODIFICATION: begin
         # T = FLA_CHUNK_SIZE (64) is sufficient only for the non-PLA backends,
@@ -1025,6 +1013,7 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             head_v_dim=self.head_v_dim,
             apply_l2norm=True,
             output_g_exp=False,
+            beta_scale=self.beta_scale,
         )
         q = q.unsqueeze(0)
         k = k.unsqueeze(0)
@@ -1083,6 +1072,24 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
             )
             if self.gdn_prefill_backend == "flashinfer":
                 self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+            elif self._exports_checkpoints:
+                # Storing checkpoints is a kernel variant of its own.
+                (checkpoint_state,) = current_workspace_manager().get_simultaneous(
+                    self._checkpoint_buffer_spec
+                )
+                fla_chunk_gated_delta_rule(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=False,
+                    checkpoint_state=checkpoint_state[:1],
+                    checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+                )
             # PPU MODIFICATION: begin
             if pla_sized:
                 pla_sized_warmup_done[0] = True
@@ -1146,16 +1153,9 @@ def _build_warmup_prefill_kernels(pla_sized_warmup_done: list):
 
 _warmup_prefill_kernels = _build_warmup_prefill_kernels([False])
 
-_warmup_prefill_kernels = patch(
-    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    "QwenGatedDeltaNetAttention._warmup_prefill_kernels",
-    allow_missing=True,
-    **_WARMUP_META,
-)(
-    bind_body(
-        _warmup_prefill_kernels,
-        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
-    )
+_warmup_prefill_kernels = bind_body(
+    _warmup_prefill_kernels,
+    import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
 )
 
 
@@ -1206,14 +1206,7 @@ def __init__(self) -> None:
         self._forward_method = self.forward_native
 
 
-__init__ = patch(
-    "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    "ChunkGatedDeltaRule.__init__",
-    allow_missing=False,
-    **_META,
-)(
-    bind_body(
-        __init__,
-        import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
-    )
+chunk_gated_delta_rule_init = bind_body(
+    __init__,
+    import_module("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"),
 )

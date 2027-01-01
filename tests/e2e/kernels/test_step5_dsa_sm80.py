@@ -13,8 +13,9 @@ def _sm80():
 
     from tests.support.step5_sm80_reference import capture, reference
     from vllm_sail.models.step5.ops import dsa_sm80
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(80):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(80):
         pytest.skip("Requires Zhenwu 810E (PPU SM80)")
     if dsa_sm80.library() is None:
         pytest.skip("Requires a rebuilt _C extension with the SM80 launchers")

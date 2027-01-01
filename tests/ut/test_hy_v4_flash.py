@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 from copy import deepcopy
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -19,7 +20,26 @@ INDEXER = "vllm.models.hy_v4_flash.nvidia.compressed_indexer"
 
 
 @pytest.fixture
-def installed_patch(modules):
+def installed_patch(modules, monkeypatch):
+    class SinkImpl:
+        def _should_use_bf16_small_head_kernel(self, actual_num_heads):
+            return actual_num_heads in (8, 16, 32)
+
+    class SinkBackend:
+        @classmethod
+        def supports_compute_capability(cls, capability):
+            return capability.major == 9
+
+        @staticmethod
+        def get_impl_cls():
+            return SinkImpl
+
+    sink = modules(
+        "vllm.models.hy_v4.nvidia.flashmla_sparse",
+        HYV4FlashMLASparseBackend=SinkBackend,
+        HYV4FlashMLASparseImpl=SinkImpl,
+    )
+
     class Attention:
         __init__ = Mock()
 
@@ -28,11 +48,55 @@ def installed_patch(modules):
 
     original_init, original_forward = Attention.__init__, Indexer.forward
     attention = modules(ATTENTION, HYV4FlashAttention=Attention)
+    original_import = importlib.import_module
+
+    def import_module(name, *args, **kwargs):
+        if name == ATTENTION and not hasattr(attention, "FlashSparseBackend"):
+            attention.FlashSparseBackend = type(
+                "FlashSparseBackend", (sink.HYV4FlashMLASparseBackend,), {}
+            )
+            attention.FlashSWABackend = type(
+                "FlashSWABackend", (attention.FlashSparseBackend,), {}
+            )
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", import_module)
     indexer = modules(INDEXER, FlashCompressedIndexer=Indexer)
     platform = NS(is_ppu=lambda: False)
     modules("vllm.platforms", current_platform=platform)
     plugin = load_patch(PATCH)
     return plugin, attention, indexer, original_init, original_forward, platform
+
+
+def test_hyv4_sink_backend_keeps_model_kernel(modules, installed_patch):
+    plugin, attention, *_, platform = installed_patch
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+
+    assert HYV4FlashMLASparseBackend is plugin.PPUHYV4FlashMLASparseBackend
+    target = "vllm.models.hy_v4.nvidia.flashmla_sparse.HYV4FlashMLASparseBackend"
+    assert (
+        HYV4FlashMLASparseBackend.__vllm_sail_patch__[target]
+        is plugin.HYV4FlashMLASparseBackend
+    )
+    assert HYV4FlashMLASparseBackend.get_impl_cls() is plugin.HYV4FlashMLASparseImpl
+    capability = NS(major=8)
+    assert not HYV4FlashMLASparseBackend.supports_compute_capability(capability)
+    platform.is_ppu = lambda: True
+    check = Mock(return_value=True)
+    modules(
+        "vllm_sail.attention.backends.flashmla_sparse",
+        PPUFlashMLASparseBackend=NS(supports_compute_capability=check),
+    )
+    assert HYV4FlashMLASparseBackend.supports_compute_capability(capability)
+    check.assert_called_once_with(capability)
+    for backend in (attention.FlashSparseBackend, attention.FlashSWABackend):
+        assert issubclass(backend, HYV4FlashMLASparseBackend)
+        assert backend.supports_compute_capability(capability)
+    impl = HYV4FlashMLASparseBackend.get_impl_cls()()
+    assert isinstance(impl, plugin.HYV4FlashMLASparseImpl)
+    for heads in (8, 16, 32):
+        assert not impl._should_use_bf16_small_head_kernel(heads)
+    assert not plugin.HYV4FlashMLASparseBackend.supports_compute_capability(capability)
 
 
 def test_installation_preserves_provider_globals_and_originals(installed_patch):

@@ -285,7 +285,7 @@ def test_platform_is_only_touched_inside_the_bodies():
         if isinstance(node, ast.FunctionDef):
             continue
         for call in ast.walk(node):
-            if isinstance(call, ast.Attribute) and call.attr == "is_ppu":
+            if isinstance(call, ast.Name) and call.id == "is_ppu":
                 raise AssertionError(
                     f"module-scope platform access at line {call.lineno}"
                 )

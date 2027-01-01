@@ -11,6 +11,7 @@ import importlib
 import torch
 from vllm.platforms import current_platform
 
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 from vllm_sail.utils.deep_select import is_deep_select_available
 
@@ -34,7 +35,7 @@ def _backend():
 
 def has_deep_gemm_sparse_mqa() -> bool:
     return (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability(89)
         and is_deep_gemm_supported()
         and all(callable(getattr(_backend(), name, None)) for name in _APIS)

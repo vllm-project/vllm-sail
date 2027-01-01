@@ -17,6 +17,7 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _log = init_logger("vllm.sail.prefill_eplb")
 _MOD = "vllm.distributed.eplb.eplb_state"
@@ -30,7 +31,7 @@ def _supported(state, model, config, name):
     if not (
         name is None
         and len(state.model_states) == 1
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and getattr(config, "enforce_eager", False)
         and getattr(config.hf_text_config, "model_type", "")
         in ("deepseek_v41", "deepseek_v41_text")

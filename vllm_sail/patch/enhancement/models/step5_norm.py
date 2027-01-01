@@ -19,6 +19,7 @@ from vllm.models.step5.nvidia import layernorm as _layernorm
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _TARGET = "vllm.models.step5.nvidia.layernorm"
 _REASON = "Step5 checks Tensor.is_cuda directly and selects unsupported CuTeDSL on PPU."
@@ -42,7 +43,7 @@ def apply_step5_rms_norm(
     zero_centered: bool = False,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_apply_step5_rms_norm(
             x, weight, variance_epsilon, out, zero_centered, out_dtype
         )
@@ -74,7 +75,7 @@ def apply_step5_add_rms_norm(
     zero_centered: bool = False,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_apply_step5_add_rms_norm(
             x, residual, weight, variance_epsilon, zero_centered, out_dtype
         )
@@ -119,7 +120,7 @@ def apply_step5_three_input_rms_norm(
     out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and math.isfinite(variance_epsilon)
         and variance_epsilon > 0
     ):

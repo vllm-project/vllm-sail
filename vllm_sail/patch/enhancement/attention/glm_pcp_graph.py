@@ -9,6 +9,7 @@ from vllm.model_executor.layers.mla import MultiHeadLatentAttentionWrapper
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _init = MultiHeadLatentAttentionWrapper.__init__
 
@@ -25,7 +26,7 @@ _init = MultiHeadLatentAttentionWrapper.__init__
 @wraps(_init)
 def init_glm_pcp(self, *args, **kwargs):
     _init(self, *args, **kwargs)
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
     layer = self.mla_attn
     if not layer.use_pcp or not layer.use_sparse:

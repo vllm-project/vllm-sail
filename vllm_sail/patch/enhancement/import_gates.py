@@ -20,6 +20,7 @@ from vllm.platforms import current_platform
 from vllm.utils import import_utils
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _upstream_has_cutedsl = import_utils.has_cutedsl
 _upstream_has_humming = import_utils.has_humming
@@ -39,7 +40,7 @@ _upstream_has_humming = import_utils.has_humming
 def has_cutedsl() -> bool:
     if not _upstream_has_cutedsl():
         return False
-    return not current_platform.is_ppu()
+    return not is_ppu(current_platform)
 
 
 @patch(
@@ -51,7 +52,7 @@ def has_cutedsl() -> bool:
 def has_humming() -> bool:
     if not _upstream_has_humming():
         return False
-    return not current_platform.is_ppu()
+    return not is_ppu(current_platform)
 
 
 _CONSUMERS = {

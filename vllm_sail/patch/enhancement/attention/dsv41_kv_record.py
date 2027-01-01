@@ -36,6 +36,7 @@ from vllm.platforms import current_platform
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.deepseek_v41.attention"
 
@@ -65,7 +66,7 @@ _logged = False
 )
 def _use_v41_mxfp8_kv_record() -> bool:
     global _cached, _logged
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_use_v41_mxfp8_kv_record()
     if _cached is None:
         # Read the env exactly once per process (envs resolves

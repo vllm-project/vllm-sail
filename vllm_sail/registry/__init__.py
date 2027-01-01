@@ -46,6 +46,8 @@ def register() -> None:
         ) from _registration_error
 
     from vllm_sail.registry import (
+        attention_backends,
+        custom_ops,
         linear_kernels,
         moe_backends,
         quant_config,
@@ -59,6 +61,10 @@ def register() -> None:
         # Tuned configs first: the kernels registered below consult them, so a
         # config-directory problem is reported before kernel selection happens.
         tuned_configs.register()
+        # Publish backend paths before operators can resolve them. Operators
+        # in turn must be registered before any model constructs a layer.
+        attention_backends.register()
+        custom_ops.register()
         linear_kernels.register()
         quant_config.register()
         renderers.register()

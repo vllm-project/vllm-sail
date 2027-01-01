@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fused_moe.oracle import int_wna16 as oracle
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
 from vllm_sail.registry.moe_backends._extend import extend_enum
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.fused_moe.oracle.int_wna16"
 _META = dict(
@@ -61,7 +62,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     from vllm.platforms import current_platform
 
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return [
             WNA16MoEBackend.PPU_DEEPGEMM,
             WNA16MoEBackend.BATCHED_PPU_DEEPGEMM,

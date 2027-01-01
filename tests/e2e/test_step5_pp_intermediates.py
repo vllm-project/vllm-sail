@@ -14,8 +14,9 @@ def test_step5_pipeline_preserves_residual_dtype(fp32_residual):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("Requires PPU")
     vllm_sail.register_out_of_tree()
     from vllm.model_executor.models.utils import make_empty_intermediate_tensors_factory

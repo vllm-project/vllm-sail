@@ -38,6 +38,7 @@ from vllm.platforms import current_platform
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 # Captured before patching so the replacement can delegate to upstream.
 _upstream_check = check_moe_marlin_supports_config
@@ -60,7 +61,7 @@ supports_marlin_layout = _upstream_check
     ),
 )
 def gated_check_moe_marlin_supports_config(*args, **kwargs):
-    if current_platform.is_ppu() and not ppu_envs.VLLM_SAIL_ENABLE_MOE_MARLIN:
+    if is_ppu(current_platform) and not ppu_envs.VLLM_SAIL_ENABLE_MOE_MARLIN:
         return False
     return _upstream_check(*args, **kwargs)
 
@@ -107,7 +108,7 @@ _upstream_fp8_check = marlin_utils_fp8.is_fp8_marlin_supported
     remove_when=_COMPUTE_REMOVE_WHEN,
 )
 def gated_marlin_experts_device():
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _upstream_device_check()
 
@@ -119,7 +120,7 @@ def gated_marlin_experts_device():
     remove_when=_COMPUTE_REMOVE_WHEN,
 )
 def gated_marlin_linear_can_implement(cls, *args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False, _NO_PPU_MARLIN
     return _upstream_can_implement(cls, *args, **kwargs)
 
@@ -131,7 +132,7 @@ def gated_marlin_linear_can_implement(cls, *args, **kwargs):
     remove_when=_COMPUTE_REMOVE_WHEN,
 )
 def gated_fp4_marlin_supported(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _upstream_fp4_check(*args, **kwargs)
 
@@ -143,7 +144,7 @@ def gated_fp4_marlin_supported(*args, **kwargs):
     remove_when=_COMPUTE_REMOVE_WHEN,
 )
 def gated_fp8_marlin_supported(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return False
     return _upstream_fp8_check(*args, **kwargs)
 
@@ -202,6 +203,10 @@ def init_nvfp4_linear_kernel(
 
     """
     # TODO: migrate to oracle base method.
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
@@ -277,7 +282,7 @@ def init_nvfp4_linear_kernel(
         elif not prefers_humming(compute_capability):
             # PPU MODIFICATION: begin
             # PPU has no Marlin compute kernels; continue registry selection instead of forcing and failing.
-            if not current_platform.is_ppu():
+            if not is_ppu(current_platform):
                 force_kernel = MarlinNvFp4LinearKernel
             # PPU MODIFICATION: end
 
@@ -342,7 +347,7 @@ _ppu_init_nvfp4 = bind_body(init_nvfp4_linear_kernel, linear_kernels)
     remove_when="Upstream's auto-force path checks compute kernel support before selecting available backends.",
 )
 def gated_init_nvfp4_linear_kernel(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return _ppu_init_nvfp4(*args, **kwargs)
     return _upstream_init_nvfp4(*args, **kwargs)
 

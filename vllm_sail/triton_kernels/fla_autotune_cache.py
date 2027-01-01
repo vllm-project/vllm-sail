@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PPU patch: enable ``cache_results=True`` on FLA's autotuned Triton kernels.
+"""Enable ``cache_results=True`` on FLA's autotuned Triton kernels.
 
 The fork adds ``cache_results=True`` to the ``@triton.autotune`` decorator of
 FLA kernels across eight ``vllm.third_party.flash_linear_attention.ops``
@@ -8,10 +8,9 @@ its normal process-local cache.
 
 The plugin rebuilds each Autotuner through the live ``triton.autotune`` API
 with disk caching when available. On V900 the KKT tuner also excludes one
-launch that the PPU compiler cannot lower. The plugin retains any
-surrounding Heuristics wrappers. Same-module launcher wrappers resolve the
-kernel name through module globals at call time, so the
-rebind takes effect everywhere.
+launch that the PPU compiler cannot lower. On builds with non-callable
+decorator chains the dispatcher would hide the inner tuner. Update that
+tuner in place to preserve all references and Heuristics wrappers.
 
 NOTE: this rebuild preserves the autotuner attributes it can read off the
 object (``key``, ``prune_configs_by``, ``reset_to_zero``, ``restore_value``,
@@ -19,24 +18,14 @@ object (``key``, ``prune_configs_by``, ``reset_to_zero``, ``restore_value``,
 are version-dependent and cannot be exercised in a triton-less test
 environment, so on a real PPU host the first launch of each kernel is the
 effective check. None of the FLA autotune sites use ``warmup``/``rep``.
-
-With vLLM's triton placeholder (no triton installed) the kernels are plain
-functions and there is nothing to rebuild; the module then installs no patches
-and says so at debug level.
-
-This is an UNCONDITIONAL upstream behaviour change (the fork applies it for all
-platforms, not just PPU); it is reproduced as-in-fork and flagged in the
-Phase-4 report.
 """
 
 from __future__ import annotations
 
 from copy import copy
+from importlib import import_module
 
 from vllm.logger import init_logger
-from vllm.triton_utils.importing import HAS_TRITON
-
-from vllm_sail.patch.utils import patch
 
 logger = init_logger(__name__)
 
@@ -133,7 +122,7 @@ def _supported_configs(kernel_name, configs):
     return allowed if len(allowed) != len(configs) else configs
 
 
-def _with_cache_results(tuner, kernel_name):
+def _with_cache_results(tuner, configs):
     """Rebuild the tuner with supported configurations and optional caching.
 
     PPU triton builds expose a different ``autotune`` signature than
@@ -179,7 +168,6 @@ def _with_cache_results(tuner, kernel_name):
         return has_varkw or name in params
 
     kwargs = {name: value for name, value in preserved.items() if accepted(name)}
-    configs = _supported_configs(kernel_name, tuner.configs)
     if configs is not tuner.configs:
         kwargs["configs"] = configs
     if accepted("cache_results"):
@@ -211,18 +199,11 @@ def _with_cache_results(tuner, kernel_name):
     return triton.autotune(*args, **kwargs)(tuner.fn)
 
 
-def _install() -> None:
-    if not HAS_TRITON:
-        logger.debug(
-            "vllm-sail: triton is unavailable; the FLA kernels are plain "
-            "functions and there is no autotuner to add cache_results to."
-        )
-        return
-
-    import importlib
-
+def get_fla_overrides() -> dict:
+    """Enable disk caching while preserving Triton's decorator chains."""
+    overrides = {}
     for module_path, kernel_names in _TARGETS.items():
-        module = importlib.import_module(module_path)
+        module = import_module(module_path)
         for kernel_name in kernel_names:
             kernel = getattr(module, kernel_name)
             chain = _autotuner_chain(kernel)
@@ -237,8 +218,15 @@ def _install() -> None:
                 )
                 continue
             wrappers, tuner = chain
+            configs = _supported_configs(kernel_name, tuner.configs)
+            # Core wraps non-callable KernelInterface objects in KernelOverride,
+            # hiding .fn and .values from heuristic updates and JIT warmup.
+            # Keep all aliases and filter even if disk caching is unavailable.
+            in_place = not callable(kernel) or not hasattr(kernel, "arg_names")
+            if in_place and configs is not tuner.configs:
+                tuner.configs = configs
             try:
-                rebuilt = _with_cache_results(tuner, kernel_name)
+                rebuilt = _with_cache_results(tuner, configs)
             except TypeError as exc:
                 logger.warning(
                     "vllm-sail: cannot rebuild %s.%s with this triton's "
@@ -251,27 +239,22 @@ def _install() -> None:
                 continue
             if rebuilt is None:
                 continue
-            # Copy wrappers instead of mutating the original: patch metadata
-            # must retain the complete upstream object, including its tuner.
+            if in_place:
+                if hasattr(tuner, "cache_results") and getattr(
+                    rebuilt, "cache_results", False
+                ):
+                    tuner.cache_results = True
+                else:
+                    logger.warning(
+                        "Cannot enable disk cache for %s.%s without replacing its Triton wrappers",
+                        module_path,
+                        kernel_name,
+                    )
+                continue
+            # Preserve the original decorator chain for upstream callers.
             for wrapper in reversed(wrappers):
                 replacement = copy(wrapper)
                 replacement.fn = rebuilt
                 rebuilt = replacement
-            patch(
-                module_path,
-                kernel_name,
-                reason=(
-                    "Fork adds cache_results=True to this kernel's "
-                    "@triton.autotune so benchmark results are cached across "
-                    "calls. The decorator cannot be mutated after the fact, so "
-                    "the autotuner is rebuilt. On V900, KKT also excludes a "
-                    "launch that fails to compile during GDN prefill."
-                ),
-                remove_when=(
-                    "upstream enables cache_results on the FLA autotune sites, "
-                    "and the V900 compiler handles every KKT configuration."
-                ),
-            )(rebuilt)
-
-
-_install()
+            overrides[f"{module_path}.{kernel_name}"] = rebuilt
+    return overrides

@@ -547,6 +547,8 @@ def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
 
     for path in (
         "vllm_sail/models/glm5_next/ops/kpool_quant.py",
+        "vllm_sail/patch/enhancement/models/glm5_next_indexer.py",
+        "vllm_sail/attention/backends/glm5_next_indexer.py",
         "vllm_sail/patch/bugfix/glm5_next_int8_mla_dequant.py",
     ):
         glm = {

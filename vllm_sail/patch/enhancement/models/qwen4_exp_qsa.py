@@ -43,6 +43,7 @@ from vllm_sail.models.qwen4_exp.qsa_fa3_forward import (
     reserve_qsa_fa3_workspace,
 )
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 # Named under ``vllm``, not ``__name__``: vLLM raises only its own ``vllm`` logger
 # to INFO and leaves the root logger at WARNING, so every ``info_once`` on a
@@ -88,7 +89,7 @@ def qsa_fa3_unsupported_reason(
     reason = qsa_fa3_kv_dtype_reason(kv_cache_dtype)
     if reason is not None:
         return reason
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return "FA3 QSA ships only in PPU's flash_attn_3 wheel"
     # Imported here, not at module scope: the patch package loads on every
     # platform, and the probe module needs the PPU wheel's symbols to exist.

@@ -41,8 +41,9 @@ from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
-if not current_platform.is_ppu():
+if not is_ppu(current_platform):
     pytest.skip("requires the PPU platform", allow_module_level=True)
 
 DEVICE = "cuda"
@@ -668,7 +669,7 @@ def test_fused_kda_decode_correctness(
     conv_actual.copy_(conv_seed)
     state_actual.copy_(state_seed)
     fused_weight = weight.reshape(3, dim, W).transpose(1, 2).contiguous()
-    if current_platform.is_ppu() and envs.VLLM_PPU_USE_PLA:
+    if is_ppu(current_platform) and envs.VLLM_PPU_USE_PLA:
         from pla.decode.kda import fused_kda_decode_mega_forward
 
         actual = torch.empty(
@@ -734,7 +735,7 @@ def test_fused_kda_decode_rejects_speculative_conv_state():
 @pytest.mark.parametrize("production_wrapper", [False, True])
 @torch.inference_mode()
 def test_flashkda_correctness(production_wrapper):
-    if current_platform.is_ppu() and envs.VLLM_PPU_USE_PLA:
+    if is_ppu(current_platform) and envs.VLLM_PPU_USE_PLA:
         from pla.prefill.flashkdapro import flashkda_fwd
     else:
         if not is_flashkda_supported(128, torch.bfloat16, torch.float32, -3.0):
@@ -805,7 +806,7 @@ def test_flashkda_correctness(production_wrapper):
         )
         assert returned_out is actual_out
         assert returned_state is actual_state
-    elif current_platform.is_ppu() and envs.VLLM_PPU_USE_PLA:
+    elif is_ppu(current_platform) and envs.VLLM_PPU_USE_PLA:
         # Exercise the packed direct API with the same two sequence boundaries
         # as the recurrent reference, independently of the production wrapper.
         kwargs = {}

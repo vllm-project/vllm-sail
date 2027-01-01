@@ -40,13 +40,15 @@ def test_compressor_complete_body_matches_provider_outside_ppu_regions(
         assert inspect.cleandoc(
             ast.get_docstring(copied, clean=False)
         ) == inspect.cleandoc(ast.get_docstring(original, clean=False))
+    platform_import = copied.body.pop(0 if name == "__init__" else 1)
+    assert ast.unparse(platform_import) == "from vllm_sail.platform_utils import is_ppu"
     copied.body[0] = original.body[0]
     for node in ast.walk(copied):
         if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp):
             node.test.values = [
                 value
                 for value in node.test.values
-                if ast.unparse(value) != "not current_platform.is_ppu()"
+                if ast.unparse(value) != "not is_ppu(current_platform)"
             ]
     assert ast.dump(copied, include_attributes=False) == ast.dump(
         original,
@@ -296,24 +298,9 @@ def test_step5_real_parent_tracks_complete_and_partial_reload(
         ColumnParallelLinear=type("ColumnParallelLinear", (), {}),
         BlockQuantScaleParameter=type("BlockQuantScaleParameter", (), {}),
     )
-    classes = [
-        definition(linear, "StackedColumnParallelLinear"),
-        definition(linear, "QKVParallelLinear"),
-        definition(model, "Step5FusedQKVIndexerLinear"),
-    ]
-    tree = ast.Module(
-        body=[
-            ast.ImportFrom(
-                module="__future__",
-                names=[ast.alias(name="annotations")],
-                level=0,
-            ),
-            *classes,
-        ],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(tree), str(model), "exec"), namespace)
-    cls = namespace["Step5FusedQKVIndexerLinear"]
+    function(linear, "StackedColumnParallelLinear", namespace)
+    function(linear, "QKVParallelLinear", namespace)
+    cls = function(model, "Step5FusedQKVIndexerLinear", namespace)
     layer = object.__new__(cls)
     layer.loaded_shard_ids = {}
     layer.num_heads = layer.num_kv_heads = 2
@@ -1094,6 +1081,11 @@ def test_fa_selection_and_fp8_contract(
         get_flash_attn_version=old,
         flash_attn_supports_kv_cache_dtype=old,
     )
+    diffkv = modules(
+        "vllm.v1.attention.backends.flash_attn_diffkv",
+        get_flash_attn_version=old,
+        flash_attn_supports_kv_cache_dtype=old,
+    )
     modules(
         "vllm.config",
         get_current_vllm_config_or_none=lambda: types.SimpleNamespace(
@@ -1107,6 +1099,11 @@ def test_fa_selection_and_fp8_contract(
     )
     load_patch("vllm_sail/patch/enhancement/attention/fa_utils.py")
     assert consumer.get_flash_attn_version is provider.get_flash_attn_version
+    assert diffkv.get_flash_attn_version is provider.get_flash_attn_version
+    assert (
+        diffkv.flash_attn_supports_kv_cache_dtype
+        is provider.flash_attn_supports_kv_cache_dtype
+    )
     assert consumer.get_flash_attn_version(requires_alibi=alibi) == expected
     assert consumer.flash_attn_supports_kv_cache_dtype(requires_alibi=alibi) == (
         expected == 3 and arch >= 89
@@ -1153,21 +1150,22 @@ def test_indexer_fields_survive_runner_replace_and_merge(modules):
     assert hidden == replace(hidden) and hash(hidden) == hash(replace(hidden))
 
 
+_BINDING_VALUE = 3
+
+
 def test_body_binding_preserves_keyword_defaults_and_live_globals(modules):
     helper = sys.modules["vllm_sail.patch.bodies"].bind_body
-    namespace = types.ModuleType("target")
-    namespace.value = 3
-    exec(
-        "def body(*, offset: int = 2) -> int:\n    return value + offset",
-        namespace.__dict__,
-    )
+
+    def body(*, offset: int = 2) -> int:
+        return _BINDING_VALUE + offset
+
     other = types.ModuleType("other")
-    other.value = 10
-    bound = helper(namespace.body, other)
+    other._BINDING_VALUE = 10
+    bound = helper(body, other)
     assert bound() == 12 and bound(offset=1) == 11
-    other.value = 20
-    assert bound() == 22
-    assert bound.__annotations__ == namespace.body.__annotations__
+    other._BINDING_VALUE = 20
+    assert bound() == 22 and body() == 5
+    assert bound.__annotations__ == body.__annotations__
 
 
 def test_deepseek_config_preserves_dense_channelwise_patterns_for_mtp(modules):
@@ -1410,7 +1408,6 @@ def test_pla_prefill_preserves_dense_state_contract(
         (True, (8, 0), 3, False, None),
         (True, (8, 9), 3, True, None),
         (True, (8, 0), 2, False, "sink"),
-        (False, (8, 9), 3, False, "sink"),
         (True, (8, 0), 3, True, "FP8"),
     ],
 )
@@ -1429,13 +1426,20 @@ def test_fa_sink_combination_respects_ppu_fa3_and_fp8_gates(
         FlashAttentionBackend=Backend,
         current_platform=types.SimpleNamespace(is_ppu=lambda: ppu),
         DeviceCapability=lambda major, minor: (major, minor),
-        get_flash_attn_version=lambda **kw: version,
+        get_flash_attn_version=lambda **kw: pytest.fail("stale FA version"),
         is_quantized_kv_cache=lambda dtype: dtype == "fp8",
-        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: pytest.fail(
+            "stale FP8 check"
+        ),
         FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
-    load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
-    result = Backend.supports_combination(
+    plugin = load_patch("vllm_sail/attention/backends/flash_attn.py")
+    modules(
+        "vllm.v1.attention.backends.flash_attn",
+        get_flash_attn_version=lambda **kw: version,
+        flash_attn_supports_kv_cache_dtype=lambda *args, **kw: arch == (8, 9),
+    )
+    result = plugin.PPUFlashAttentionBackend.supports_combination(
         128, "bf16", "fp8" if fp8 else "auto", 16, False, True, False, False, arch
     )
     if expected is None:
@@ -1454,9 +1458,15 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
     """Full AST comparison normalizes only two declared PPU differences without refreshing the drift baseline."""
     combination = name == "supports_combination"
     module = "flash_attn" if combination else "fa_utils"
-    copied = definition(
-        ROOT / f"vllm_sail/patch/enhancement/attention/{module}.py", name
-    )
+    if combination:
+        copied = definition(
+            ROOT / "vllm_sail/attention/backends/flash_attn.py",
+            "PPUFlashAttentionBackend.supports_combination",
+        )
+    else:
+        copied = definition(
+            ROOT / f"vllm_sail/patch/enhancement/attention/{module}.py", name
+        )
     original = definition(
         upstream_source_root / f"vllm/v1/attention/backends/{module}.py",
         "FlashAttentionBackend." + name if combination else name,
@@ -1464,6 +1474,9 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
     copied.decorator_list = original.decorator_list = []
     if combination:
         # Aside from relaxed sinks and PPU error wording, all existing and new gating conditions must match.
+        helpers = copied.body.pop(0)
+        assert isinstance(helpers, ast.ImportFrom)
+        assert helpers.module == "vllm.v1.attention.backends.flash_attn"
         for test in (
             "has_sink and device_capability < DeviceCapability(9, 0)",
             "kv_cache_dtype is not None and is_quantized_kv_cache(kv_cache_dtype) and not flash_attn_supports_kv_cache_dtype(kv_cache_dtype, head_size=head_size, head_size_v=getattr(cls, 'head_size_v', None), has_sinks=has_sink)",
@@ -1483,11 +1496,15 @@ def test_fa_complete_copied_body_matches_upstream_outside_ppu_regions(
             assert len(local) == len(provider) == 1
             local[0].body = provider[0].body
     else:
+        assert (
+            ast.unparse(copied.body.pop(0))
+            == "from vllm_sail.platform_utils import is_ppu"
+        )
         ppu = [
             node
             for node in copied.body
             if isinstance(node, ast.If)
-            and ast.unparse(node.test) == "current_platform.is_ppu()"
+            and ast.unparse(node.test) == "is_ppu(current_platform)"
         ]
         assert len(ppu) == 1 and not ppu[0].orelse
         assert (
@@ -1582,7 +1599,7 @@ def test_real_fa_fp8_helper_preserves_q_and_v_dimensions_and_ppu_gate(
 def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
     modules, upstream_source_root, arch, q, v, kv, block, sparse, mm_prefix, expected
 ):
-    """Public call through real helper and bind_body; version selection is a boundary double and does not prove native FA support."""
+    """Exercise the subclass with the real FP8 helper and a fake FA version."""
     calls = []
     ppu = arch[0] == 8
 
@@ -1615,7 +1632,7 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         def supports_combination(cls, *args, **kwargs):
             return "original"
 
-    provider = modules(
+    modules(
         "vllm.v1.attention.backends.flash_attn",
         FlashAttentionBackend=Backend,
         current_platform=platform,
@@ -1625,8 +1642,8 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         flash_attn_supports_kv_cache_dtype=helper,
         FA4_SM90_FP8_HEAD_SIZES=(64, 96, 128, 192, 256),
     )
-    load_patch("vllm_sail/patch/enhancement/attention/flash_attn.py")
-    result = Backend.supports_combination(
+    plugin = load_patch("vllm_sail/attention/backends/flash_attn.py")
+    result = plugin.PPUFlashAttentionBackend.supports_combination(
         q, "bf16", kv, block, False, False, sparse, mm_prefix, arch
     )
     if expected is None:
@@ -1638,7 +1655,7 @@ def test_bound_fa_combination_keeps_sm90_limits_and_real_v_dimension(
         assert calls == []
     elif kv == "fp8":
         assert calls[0]["head_size"] == q and calls[0]["head_size_v"] == v
-    assert Backend.supports_combination.__func__.__globals__ is provider.__dict__
+    assert Backend.supports_combination() == "original"
 
 
 @pytest.fixture

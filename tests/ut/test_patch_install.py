@@ -16,6 +16,7 @@ import sys
 import pytest
 
 import vllm_sail.patch as patch_pkg
+from vllm_sail.platform_utils import is_ppu
 
 _INTEGER_KV_PATCH_TARGETS = (
     ("vllm.models.deepseek_v41.attention", "DeepseekV4SWACache.bind_kv_cache"),
@@ -128,21 +129,21 @@ def test_performance_category_imports_with_vllm(installed_patches) -> None:
 
 @pytest.mark.requires_runtime
 def test_patches_actually_land(installed_patches) -> None:
-    """Assert each Phase-2 patch is present on its real upstream target."""
+    """Check live replacements and verify that core dispatch stays intact."""
     from vllm.model_executor.custom_op import CustomOp
     from vllm.platforms.interface import Platform
     from vllm.utils import import_utils
 
     from vllm_sail.patch.utils import PATCH_MARKER
 
-    # Additive predicates exist.
-    assert hasattr(Platform, "is_ppu")
-    assert hasattr(CustomOp, "forward_ppu")
+    assert "is_ppu" not in vars(Platform)
+    assert "forward_ppu" not in vars(CustomOp)
+    assert not getattr(Platform.is_sleep_mode_available, PATCH_MARKER, None)
+    assert not getattr(CustomOp.dispatch_forward, PATCH_MARKER, None)
 
     # Replacements carry the marker recording what they replaced.
     assert getattr(import_utils.has_cutedsl, PATCH_MARKER, None) is not None
     assert getattr(import_utils.has_humming, PATCH_MARKER, None) is not None
-    assert getattr(CustomOp.dispatch_forward, PATCH_MARKER, None) is not None
 
 
 @pytest.mark.requires_runtime
@@ -168,30 +169,28 @@ def test_integer_kv_patches_actually_land(
 
 
 @pytest.mark.requires_runtime
-def test_sparse_topk_topp_histogram_patch(installed_patches) -> None:
+def test_sparse_topk_topp_histogram_override(installed_patches) -> None:
     from vllm.platforms import current_platform
+    from vllm.triton_utils import HAS_TRITON
     from vllm.v1.worker.gpu.sample import topk_topp_triton
 
-    from vllm_sail.patch.performance import topk_topp_sparse_histogram
-    from vllm_sail.patch.utils import original_of
+    from vllm_sail.triton_kernels import topk_topp_sparse_histogram
 
     target = "vllm.v1.worker.gpu.sample.topk_topp_triton._histogram"
-    records = [record for record in installed_patches if record.target == target]
+    assert all(record.target != target for record in installed_patches)
+    if is_ppu(current_platform):
+        current_platform.register_triton_kernel_overrides()
+        current_platform.register_triton_kernel_overrides()
     config = (topk_topp_triton.BINS, topk_topp_triton.ROUNDS, topk_topp_triton.WARPS)
-    on_m890 = (
-        current_platform.is_ppu() and current_platform.get_device_capability() == (8, 9)
+    on_m890 = is_ppu(current_platform) and current_platform.get_device_capability() == (
+        8,
+        9,
     )
-    if not on_m890 or config != (8192, 4, 16):
-        assert not records
+    if not HAS_TRITON or not on_m890 or config != (8192, 4, 16):
         assert topk_topp_triton._histogram is not topk_topp_sparse_histogram._histogram
         return
 
-    assert len(records) == 1
-    replacement = topk_topp_triton._histogram
-    assert replacement is topk_topp_sparse_histogram._histogram
-    assert original_of(replacement, target) is not replacement
-    with pytest.raises(RuntimeError, match="already patched"):
-        topk_topp_sparse_histogram.install()
+    assert topk_topp_triton._histogram is topk_topp_sparse_histogram._histogram
 
 
 @pytest.mark.requires_runtime
@@ -224,13 +223,13 @@ def test_every_patch_has_metadata(installed_patches) -> None:
 
 @pytest.mark.requires_runtime
 def test_is_ppu_false_for_non_ppu_platforms(installed_patches) -> None:
-    """The additive predicate must be safe for every platform, not just PPU."""
+    """The local predicate must be safe on platforms without a PPU method."""
     from vllm.platforms.interface import Platform
 
     class _NotPPU(Platform):
         device_name = "cuda"
 
-    assert Platform.is_ppu(_NotPPU()) is False
+    assert is_ppu(_NotPPU()) is False
 
 
 @pytest.mark.requires_runtime
@@ -250,6 +249,7 @@ def test_is_ppu_true_for_the_ppu_platform(installed_patches) -> None:
         pytest.skip(f"vLLM compiled extensions unavailable: {exc}")
 
     platform = PPUPlatform()
+    assert is_ppu(platform) is True
     assert platform.is_ppu() is True
     # The compatibility declaration that makes upstream's CUDA code paths work.
     assert platform.is_cuda() is True

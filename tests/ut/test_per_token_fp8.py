@@ -29,6 +29,7 @@ def quant_patch(modules, monkeypatch):
     calls = []
 
     class QuantFP8:
+        register_oot = staticmethod(lambda cls: cls)
         use_per_token_if_dynamic = True
         static = False
         num_token_padding = None
@@ -55,9 +56,9 @@ def quant_patch(modules, monkeypatch):
     modules("vllm_sail", envs=envs)
     monkeypatch.setenv("VLLM_SAIL_OPT_PER_TOKEN_FP8", "1")
     monkeypatch.setenv("VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT", "0")
-    patched = _load("vllm_sail/patch/enhancement/fp8_quant.py")
-    assert provider.QuantFP8.forward_cuda is patched.forward_cuda
-    return QuantFP8(), platform, provider, native, calls
+    patched = _load("vllm_sail/registry/custom_ops/_fp8_quant.py")
+    assert provider.QuantFP8.forward_cuda is not patched.PPUQuantFP8.forward_cuda
+    return patched.PPUQuantFP8(), platform, provider, native, calls
 
 
 def test_per_token_dispatch_preserves_upper_bound(quant_patch):
@@ -228,13 +229,17 @@ def test_down_projection_exposes_only_compatible_quantization_key(case):
 
 
 @pytest.fixture
-def dispatch(monkeypatch):
+def dispatch(modules):
     original = Mock()
     fast = Mock()
-    monkeypatch.setitem(
-        sys.modules, "vllm_sail._custom_ops", NS(per_token_fp8_quant=fast)
+    modules(
+        "vllm_sail._custom_ops",
+        per_token_fp8_quant=fast,
+        can_row_quant=lambda x: False,
+        row_quant_fp8=Mock(),
     )
-    torch = NS(
+    torch = modules(
+        "torch",
         bfloat16="bf16",
         float8_e4m3fn="e4m3",
         compiler=NS(is_compiling=lambda: False),
@@ -248,19 +253,21 @@ def dispatch(monkeypatch):
         VLLM_SAIL_OPT_PER_TOKEN_FP8=False,
         VLLM_SAIL_USE_OPT_TOKEN_GROUP_QUANT=False,
     )
-    module = NS(_FP8_DTYPE="e4m3")
-    forward = function(
-        "vllm_sail/patch/enhancement/fp8_quant.py",
-        "forward_cuda",
-        {
-            "current_platform": platform,
-            "ppu_envs": envs,
-            "_original": original,
-            "_quant": module,
-            "torch": torch,
-            "can_row_quant": lambda x: False,
-        },
+
+    class QuantFP8(NS):
+        register_oot = staticmethod(lambda cls: cls)
+
+        def forward_cuda(self, *args):
+            return original(self, *args)
+
+    modules("vllm.platforms", current_platform=platform)
+    modules("vllm_sail", envs=envs)
+    module = modules(
+        "vllm.model_executor.layers.quantization.input_quant_fp8",
+        QuantFP8=QuantFP8,
+        _FP8_DTYPE="e4m3",
     )
+    patched = _load("vllm_sail/registry/custom_ops/_fp8_quant.py")
     x = NS(
         ndim=2,
         shape=(1024, 6144),
@@ -269,7 +276,7 @@ def dispatch(monkeypatch):
         is_cuda=True,
         device=NS(index=0),
     )
-    quant = NS(
+    quant = patched.PPUQuantFP8(
         is_group_quant=False,
         static=False,
         use_per_token_if_dynamic=True,
@@ -277,7 +284,7 @@ def dispatch(monkeypatch):
         use_ue8m0=True,
     )
     return NS(
-        forward=forward,
+        forward=patched.PPUQuantFP8.forward_cuda,
         original=original,
         fast=fast,
         x=x,

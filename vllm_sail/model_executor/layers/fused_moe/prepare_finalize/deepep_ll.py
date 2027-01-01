@@ -23,6 +23,7 @@ from vllm.v1.worker.ubatching import (
 )
 
 from vllm_sail import envs as ppu_envs
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -175,7 +176,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 if quant_config.block_shape is not None
                 else None
             )
-            if current_platform.is_ppu() and quant_config.block_shape is None:
+            if is_ppu(current_platform) and quant_config.block_shape is None:
                 # NOTE: ppu supports fp8 channel-wise quantization
                 # DeepEP kernels did the quantization for us.
                 x, x_scales = x
@@ -189,13 +190,13 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             x_fp8, x_scales = x
             x = dequant_fp8(x_fp8, x_scales).to(dtype=a1_dtype)
 
-        if self.use_int8_dispatch and current_platform.is_ppu():
+        if self.use_int8_dispatch and is_ppu(current_platform):
             assert quant_config.block_shape is None
             # DeepEP kernels did the quantization for us.
             x, x_scales = x
             return x, x_scales
 
-        if self.use_mxfp4_dispatch and current_platform.is_ppu():
+        if self.use_mxfp4_dispatch and is_ppu(current_platform):
             # DeepEP kernels dispatched the mxfp4-quantised activations
             # together with their E8M0 scales; unpack and return directly.
             x, x_scales = x
@@ -241,7 +242,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             # For mxfp4 on PPU, x is now (E*T, H//2) uint8 and
             # x_scales is (E*T, H//32) uint8 — reshape using the
             # actual quantised dimensions, not the original hidden_dim.
-            if q_dtype == "mxfp4" and current_platform.is_ppu():
+            if q_dtype == "mxfp4" and is_ppu(current_platform):
                 x = x.view((num_experts, max_tokens, x.size(-1)))
             else:
                 x = x.view((num_experts, -1, hidden_dim))
@@ -348,17 +349,17 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             return_recv_hook=use_recv_hook,
             **(
                 dict(use_int8=self.use_int8_dispatch)
-                if current_platform.is_ppu()
+                if is_ppu(current_platform)
                 else dict()
             ),
             **(
                 dict(use_mxfp4=self.use_mxfp4_dispatch)
-                if current_platform.is_ppu()
+                if is_ppu(current_platform)
                 else dict()
             ),
             **(
                 dict(mxfp4_scale_row_major=False)
-                if (current_platform.is_ppu() and self.use_mxfp4_dispatch)
+                if (is_ppu(current_platform) and self.use_mxfp4_dispatch)
                 else dict()
             ),
             **(
@@ -371,7 +372,7 @@ class DeepEPLLPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                         else hidden_size
                     )
                 )
-                if current_platform.is_ppu()
+                if is_ppu(current_platform)
                 else dict()
             ),
         )

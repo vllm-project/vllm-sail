@@ -37,13 +37,15 @@ vllm_sail.register_out_of_tree()
 pytestmark = pytest.mark.ppu
 
 import torch.nn.functional as F
+from vllm.model_executor.custom_op import maybe_get_oot_by_class
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn_mod
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
 from vllm_sail.attention import pla_prefill as sail_cuda_pla_prefill
+from vllm_sail.platform_utils import is_ppu
 
-if not current_platform.is_ppu():
+if not is_ppu(current_platform):
     pytest.skip("requires the PPU platform", allow_module_level=True)
 
 DEVICE = torch.device("cuda")
@@ -211,7 +213,7 @@ def _requires_ppu_pla():
     """Skip unless PLA prefill is actually runnable; return the pla module."""
     if not envs.VLLM_PPU_USE_PLA:
         pytest.skip("VLLM_PPU_USE_PLA is disabled; the PLA prefill path is off")
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("PPU PLA prefill tests require the PPU platform")
     return pytest.importorskip(
         "pla.prefill.flashqla", reason="PPU SAIL `pla` prefill package not found"
@@ -225,7 +227,9 @@ def _bare_op() -> gdn_mod.ChunkGatedDeltaRule:
     so the backend selection in ``__init__`` (which needs a live VllmConfig)
     can be skipped entirely.
     """
-    return object.__new__(gdn_mod.ChunkGatedDeltaRule)
+    op_cls = maybe_get_oot_by_class(gdn_mod.ChunkGatedDeltaRule)
+    assert op_cls is not gdn_mod.ChunkGatedDeltaRule, "PPU GDN op was not registered"
+    return object.__new__(op_cls)
 
 
 def _make_gate(mode: str, total: int, num_v_heads: int, rng) -> torch.Tensor:

@@ -11,6 +11,7 @@ from vllm.v1.worker.gpu import model_runner, pcp_manager
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _RUNNER = "vllm.v1.worker.gpu.model_runner"
 _REMOVE_WHEN = (
@@ -34,7 +35,7 @@ def _sharded_glm(config):
         and model.architecture == "GlmMoeDsaForCausalLM"
         and model.hf_text_config.model_type == "glm_moe_dsa"
         and not model.enforce_eager
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
     )
 
 

@@ -346,6 +346,9 @@ def fake_install(site):
         "vllm/__init__.py": "",
         "vllm/platforms/__init__.py": "from types import SimpleNamespace\ncurrent_platform=SimpleNamespace(is_ppu=lambda:True)\n",
         "vllm_sail/__init__.py": "",
+        "vllm_sail/platform_utils.py": (
+            ROOT / "vllm_sail/platform_utils.py"
+        ).read_text(),
         "vllm_sail/envs.py": "import os\nVLLM_SAIL_USE_PLA=VLLM_PPU_USE_PLA=os.environ.get('VLLM_SAIL_USE_PLA')=='1'\n",
         "vllm_sail/native/__init__.py": "",
         "vllm_sail/native/extensions.py": "def import_kernels(*, strict=False):\n    assert strict\n    return ('fake-provider',)\n",

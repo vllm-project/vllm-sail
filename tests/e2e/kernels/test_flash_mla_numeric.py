@@ -49,7 +49,9 @@ vllm_sail.register_out_of_tree()
 
 from vllm.platforms import current_platform  # noqa: E402
 
-if not current_platform.is_ppu():
+from vllm_sail.platform_utils import is_ppu  # noqa: E402
+
+if not is_ppu(current_platform):
     pytest.skip("requires a PPU platform (is_ppu() is False)", allow_module_level=True)
 
 from vllm.platforms.interface import DeviceCapability  # noqa: E402
@@ -647,9 +649,7 @@ def test_sparse_fp8_decode_keeps_native_heads(
     """Native-head decode matches padded decode and an independent fp32 oracle."""
     from vllm.v1.attention.backends.mla import flashmla_sparse as backend
 
-    from vllm_sail.patch.enhancement.attention.flashmla_sparse_backend import (
-        _upstream_fp8_flash_mla_kernel,
-    )
+    from vllm_sail.attention.backends.flashmla_sparse import PPUFlashMLASparseBackend
 
     # DS-V3.2 cache records: 512 E4M3 bytes, four fp32 scales, 64 BF16
     # RoPE values. Unit scales make the software dequantization exact.
@@ -691,7 +691,8 @@ def test_sparse_fp8_decode_keeps_native_heads(
     )
     indices_cpu[..., -16:] = -1
     indices = indices_cpu.to(DEVICE)
-    impl = backend.FlashMLASparseImpl.__new__(backend.FlashMLASparseImpl)
+    impl_cls = PPUFlashMLASparseBackend.get_impl_cls()
+    impl = impl_cls.__new__(impl_cls)
     impl.softmax_scale = SOFTMAX_SCALE
     lengths_cpu = None
     lengths = None
@@ -711,7 +712,7 @@ def test_sparse_fp8_decode_keeps_native_heads(
             ),
         )
 
-    baseline, baseline_lse = _upstream_fp8_flash_mla_kernel(
+    baseline, baseline_lse = backend.FlashMLASparseImpl._fp8_flash_mla_kernel(
         impl, query, cache, indices, metadata(), topk_length=lengths
     )
     provider = backend.flash_mla_with_kvcache
