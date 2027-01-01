@@ -479,6 +479,10 @@ def complete_warmup_contract(modules, provider, worker, platform, *, entered=Non
         "vllm.model_executor.warmup.step5_dsa_warmup",
         step5_dsa_warmup=lambda worker: None,
     )
+    modules(
+        "vllm.models.glm_loop.nvidia.warmup",
+        glm_loop_prefill_warmup=lambda worker: None,
+    )
 
 
 @pytest.mark.parametrize(

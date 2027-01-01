@@ -70,8 +70,12 @@ _upstream_indexer_forward = _indexer.FlashCompressedIndexer.forward
 
 
 # Borrowed from vLLM 7f302bd2a97bb2d2ad904207a5729c855963070f.
-def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+def __init__(
+    self, vllm_config, config, layer_idx, topk_indices_buffer, prefix, *,
+    defer_reduction: bool = False,
+):
     nn.Module.__init__(self)
+    self.defer_reduction = defer_reduction
     self.is_window_layer = config.layer_types[layer_idx] == SLIDING_ATTENTION
     self.config = deepcopy(config)
     self.config.rope_parameters = config.rope_for_layer(layer_idx)
@@ -175,13 +179,13 @@ def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
     has_post_proj_norm = config.sandwich_norm and (
         self.is_window_layer or not config.dsa_skip_attn_post_norm
     )
-    # With a post-projection norm, the all-reduce is fused into it.
+    # Skip o_proj's all-reduce when post-proj norm or SP reduction follows.
     self.o_proj = RowParallelLinear(
         self.num_heads * self.v_head_dim,
         config.hidden_size,
         bias=False,
         quant_config=quant,
-        reduce_results=not has_post_proj_norm,
+        reduce_results=not (has_post_proj_norm or defer_reduction),
         prefix=f"{prefix}.o_proj",
     )
     self.rotary_emb = get_rope(
@@ -358,13 +362,18 @@ _ppu_indexer_forward = bind_body(forward, _indexer)
     reason="HY4 Flash excludes M890 capability 8.9 despite SAIL providing its sparse MLA backend.",
     remove_when="HY4 Flash selects model attention through platform capabilities rather than its NVIDIA-only constructor gate.",
 )
-def attention_init(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
+def attention_init(
+    self, vllm_config, config, layer_idx, topk_indices_buffer, prefix, *,
+    defer_reduction: bool = False,
+):
     if not is_ppu(current_platform):
+        options = {"defer_reduction": True} if defer_reduction else {}
         return _upstream_attention_init(
-            self, vllm_config, config, layer_idx, topk_indices_buffer, prefix
+            self, vllm_config, config, layer_idx, topk_indices_buffer, prefix, **options
         )
     return _ppu_attention_init(
-        self, vllm_config, config, layer_idx, topk_indices_buffer, prefix
+        self, vllm_config, config, layer_idx, topk_indices_buffer, prefix,
+        defer_reduction=defer_reduction,
     )
 
 

@@ -28,6 +28,9 @@
     "tests/v1/core/test_prefix_caching.py": {
       "seconds": 124,
       "min_passed": 292,
+      "allowed_skips": {
+        "#61281: the prompt was evicted during decode": 2
+      },
       "config_fixtures": [
         "facebook/opt-125m"
       ]

@@ -2,7 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Support FP32 per-row scales in DeepSeek V4.1 Engram lookup."""
 
+from functools import cache
+
 from vllm.triton_utils import tl, triton
+
+
+@cache
+def _needs_software_fp8(device_id: int) -> bool:
+    from vllm.platforms import current_platform
+
+    return current_platform.get_device_capability(device_id) == (8, 0)
+
+
+class EngramLookupLaunch:
+    """Keep the SM80 byte path when upstream omits its software FP8 flag."""
+
+    def __getitem__(self, grid):
+        return lambda weight, *args, **kwargs: self._launch(
+            grid, weight, *args, **kwargs
+        )
+
+    def _launch(self, grid, weight, *args, **kwargs):
+        import torch
+
+        if not kwargs.get("PACKED_FP4", False) and _needs_software_fp8(
+            weight.device.index or 0
+        ):
+            kwargs["SOFTWARE_FP8"] = True
+            if not kwargs.get("PEER_ROWS", 0) and weight.dtype == torch.float8_e4m3fn:
+                weight = weight.view(torch.uint8)
+        return _engram_lookup_kernel[grid](weight, *args, **kwargs)
 
 
 @triton.jit(

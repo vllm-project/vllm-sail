@@ -84,7 +84,8 @@ def lookup(self, indices, out, background=False):
         # INT8 tables exist only when the construction-time W8A8 factory chose
         # ChannelwiseEngramEmbedding(weight_dtype=int8); no runtime config query.
         if getattr(self, "weight_dtype", None) == torch.int8 or (
-            self.weight.dtype != torch.int8
+            self.weight.dtype == torch.float8_e4m3fn
+            and not self.packed_fp4
             and current_platform.is_device_capability((8, 0))
             and not getattr(self, "peer_rows", 0)
             and out.dtype == torch.bfloat16

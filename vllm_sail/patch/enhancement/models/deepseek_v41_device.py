@@ -2,48 +2,44 @@
 """Keep DSv4.1 NVIDIA-specific decode and column-gather paths off PPU."""
 
 import sys
+from functools import wraps
+from importlib import import_module
+from importlib.util import find_spec
 
-from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere, hopper
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
 from vllm_sail.platform_utils import is_ppu
 
 _REASON = "PPU reuses CUDA capability numbers but cannot run DSv4.1 NVIDIA-specific decode kernels."
-_REMOVE_WHEN = "The upstream specialized decode predicates distinguish PPU from NVIDIA devices."
-_ampere = ampere.is_ampere
-_hopper = hopper.is_hopper
-
-
-@patch(
-    "vllm.models.deepseek_v41.nvidia.specialized_decode.ampere",
-    "is_ampere",
-    reason=_REASON,
-    remove_when=_REMOVE_WHEN,
+_REMOVE_WHEN = (
+    "All supported upstream builds include vllm-project/vllm#77746 or otherwise "
+    "distinguish PPU from NVIDIA devices in their legacy decode predicates."
 )
-def is_ampere() -> bool:
-    return not is_ppu(current_platform) and _ampere()
+_NVIDIA = "vllm.models.deepseek_v41.nvidia"
 
 
-@patch(
-    "vllm.models.deepseek_v41.nvidia.specialized_decode.hopper",
-    "is_hopper",
-    reason=_REASON,
-    remove_when=_REMOVE_WHEN,
-)
-def is_hopper() -> bool:
-    return not is_ppu(current_platform) and _hopper()
-
-
-for _name, _original, _guarded in (
-    ("is_ampere", _ampere, is_ampere),
-    ("is_hopper", _hopper, is_hopper),
-):
-    for _path in (
-        "vllm.models.deepseek_v41.nvidia.model",
-        "vllm.models.deepseek_v41.nvidia.dspark",
+def _guard_legacy_predicate(architecture: str) -> None:
+    provider = f"{_NVIDIA}.specialized_decode.{architecture}"
+    # #77746 removed the providers. Wheel overlays can leave namespace-only
+    # directories behind. A real provider still has an executable module.
+    spec = find_spec(provider)
+    if spec is None or (
+        spec.origin is None and spec.submodule_search_locations is not None
     ):
-        if getattr(sys.modules.get(_path), _name, None) is _original:
-            patch(
-                _path, _name, reason=_REASON, remove_when=_REMOVE_WHEN,
-            )(_guarded)
+        return
+    name = f"is_{architecture}"
+    original = getattr(import_module(provider), name)
+
+    @patch(provider, name, reason=_REASON, remove_when=_REMOVE_WHEN)
+    @wraps(original)
+    def guarded() -> bool:
+        return not is_ppu(current_platform) and original()
+
+    for consumer in (f"{_NVIDIA}.model", f"{_NVIDIA}.dspark"):
+        if getattr(sys.modules.get(consumer), name, None) is original:
+            patch(consumer, name, reason=_REASON, remove_when=_REMOVE_WHEN)(guarded)
+
+
+_guard_legacy_predicate("ampere")
+_guard_legacy_predicate("hopper")

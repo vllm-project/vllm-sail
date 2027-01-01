@@ -155,12 +155,15 @@ class _Bootstrap:
     reason="Limit PPU prefill bootstrap to one eager W8A8 MoE model.",
     remove_when="The upstream initial EPLB interval can be driven by live load.",
 )
-def _add(self, model, model_config, model_name=None):
-    result = getattr(_add, PATCH_MARKER)[_ADD](self, model, model_config, model_name)
+def _add(self, model, model_config, model_name=None, is_draft=False):
+    options = {"is_draft": True} if is_draft else {}
+    result = getattr(_add, PATCH_MARKER)[_ADD](
+        self, model, model_config, model_name, **options
+    )
     prior = getattr(self, "_sail_prefill_bootstrap", None)
     if prior is not None:
         prior.close()
-    enabled = _supported(self, model, model_config, model_name)
+    enabled = not is_draft and _supported(self, model, model_config, model_name)
     self._sail_prefill_bootstrap = _Bootstrap() if enabled else None
     _log.info("SAIL Prefill EPLB bootstrap enabled=%s", enabled)
     return result

@@ -70,6 +70,11 @@ def test_complete_warmup_body_matches_provider_outside_ppu_guards(upstream_sourc
         if isinstance(node, ast.If):
             if (
                 ast.unparse(node.test)
+                == "current_platform.is_cuda() and (not is_ppu(current_platform))"
+            ):
+                node.test = ast.parse("current_platform.is_cuda()", mode="eval").body
+            if (
+                ast.unparse(node.test)
                 == "current_platform.is_cuda() and 'vllm.models.minimax_m3' in sys.modules and (not is_ppu(current_platform))"
             ):
                 node.test = ast.parse(
@@ -291,6 +296,7 @@ def test_real_warmup_keeps_applicable_work_and_guards_msa(
         "qwen_triton_warmup": ["qwen_triton_warmup"],
         "qwen_vl_triton_warmup": ["qwen_vl_triton_warmup"],
         "replayssm_warmup": ["replayssm_autotune_warmup", "replayssm_lifecycle_warmup"],
+        "rocm_aiter_mxfp4_w4a16_moe_warmup": ["rocm_aiter_mxfp4_w4a16_moe_warmup"],
         "rocm_mxfp4_indexer_warmup": ["rocm_mxfp4_indexer_warmup"],
         "triton_autotune": ["triton_autotune"],
         "triton_moe_warmup": ["triton_moe_warmup"],

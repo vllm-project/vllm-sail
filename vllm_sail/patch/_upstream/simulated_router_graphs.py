@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-# Capture bodies from vLLM 974bded893a932e06b62e25f64b61b079d642c52; bind_body supplies upstream globals.
+# Capture bodies from vLLM 025f09c99445b966ece85537938199e56268f4b4; bind_body supplies upstream globals.
 
 def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
     if not is_forward_context_available():
@@ -92,8 +92,11 @@ def __call__(self, *args: Any, **kwargs: Any) -> Any | None:
                         )
                     )
 
+            # A wrapper can outlive the pool used for its last capture.
             graph_pool = stack.enter_context(
-                capture_pool(self.graph_pool, self.vllm_config)
+                capture_pool(
+                    current_platform.get_global_graph_pool(), self.vllm_config
+                )
             )
 
             # Sync offloader's copy stream before capture.
@@ -174,6 +177,9 @@ def capture(
     create_forward_fn: CreateForwardFn,
     progress_bar_desc: str = "Capturing CUDA graphs",
     stream: torch.cuda.Stream | None = None,
+    *,
+    capture_descs: Mapping[CUDAGraphMode, Sequence[BatchExecutionDescriptor]]
+    | None = None,
 ) -> None:
     """Capture CUDA graphs.
 
@@ -184,8 +190,12 @@ def capture(
             attention metadata for capture.
         progress_bar_desc: Description shown on the capture progress bar.
         stream: Capture on this stream instead of a new one.
+        capture_descs: Descriptors specialized for this capture only.
 
     """
+    plan = self.prepare_capture()
+    if capture_descs is None:
+        capture_descs = plan.capture_descs
     with graph_capture(self.device, stream) as context, ExitStack() as stack:
         self.capture_stream = context.stream
         if self.ubatch_runner is not None:
@@ -195,10 +205,10 @@ def capture(
         # than the widest PIECEWISE graph fit in its already allocated
         # buffers in the graph pool.
         for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
-            if mode not in self._capture_descs:
+            if mode not in capture_descs:
                 continue
 
-            descs = self._capture_descs[mode]
+            descs = capture_descs[mode]
             if (
                 mode == CUDAGraphMode.FULL
                 and self._max_full_descs_to_capture is not None
@@ -248,7 +258,10 @@ def capture(
                         torch.accelerator.synchronize()
                         free_before = torch.accelerator.get_memory_info()[0]
                     with (
-                        capture_pool(self.pool, self.vllm_config) as pool,
+                        capture_pool(
+                            current_platform.get_global_graph_pool(),
+                            self.vllm_config,
+                        ) as pool,
                         torch.cuda.graph(
                             graph, pool, stream=self._capture_stream(desc)
                         ),

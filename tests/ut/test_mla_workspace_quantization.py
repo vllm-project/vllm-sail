@@ -377,6 +377,7 @@ def sparse_forward_case(upstream_source_root):
         "torch": torch,
         "is_quantized_kv_cache": lambda dtype: False,
         "_detect_output_quant_key": lambda *args: None,
+        "current_platform": NS(is_cuda=lambda: False),
     }
     metadata = NS(
         pcp_partitioned=False,
@@ -394,6 +395,7 @@ def sparse_forward_case(upstream_source_root):
         projected.append(value.clone())
         out.copy_(value.reshape(out.shape))
 
+    function(upstream_source_root / UPSTREAM, "_concat_dcp_query", namespace)
     for helper in (
         "_forward_mqa",
         "_fused_decode_query_heads",

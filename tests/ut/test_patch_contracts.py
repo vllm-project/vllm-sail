@@ -820,6 +820,17 @@ def test_every_unresolved_installation_has_a_feature_contract():
             "name",
         ),
         ("patch/enhancement/models/step5_soft_fp8.py", "_install", "module", "name"),
+        # Legacy decode providers and their preloaded aliases are covered by
+        # test_deepseek_v41_device.py for each available module layout.
+        *(
+            (
+                "patch/enhancement/models/deepseek_v41_device.py",
+                "_guard_legacy_predicate",
+                target,
+                "name",
+            )
+            for target in ("provider", "consumer")
+        ),
         # Loaded consumer aliases of sparse_decode_attention; covered by
         # test_step5_dsa_native.py::test_decode_bound_aliases.
         (
