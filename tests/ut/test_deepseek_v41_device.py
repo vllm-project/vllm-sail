@@ -29,8 +29,10 @@ def test_qwen3_engine_args_loads_installed_sail_plugin(tmp_path):
     assert (model_config / "config.json").is_file()
     phases = (
         "plugin registration",
-        "serve imports and argument parsing",
-        "serve validation and parser plugins",
+        "serve imports",
+        "serve argument parsing",
+        "serve validation",
+        "parser plugin initialization",
         "engine configuration",
         "complete",
     )
@@ -58,19 +60,21 @@ assert patch.installed()
 register_out_of_tree()
 assert is_ppu(current_platform)
 
-phase("serve imports and argument parsing")
+phase("serve imports")
 from vllm.entrypoints.cli.serve import ServeSubcommand
 from vllm.entrypoints.common.cli_args import init_parser_plugin
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+phase("serve argument parsing")
 command = ServeSubcommand()
 root = FlexibleArgumentParser(prog="vllm")
 parser = command.subparser_init(root.add_subparsers())
 args = parser.parse_args([model_path])
 
-phase("serve validation and parser plugins")
+phase("serve validation")
 command.validate(args)
+phase("parser plugin initialization")
 init_parser_plugin(args)
 
 phase("engine configuration")
