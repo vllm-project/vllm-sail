@@ -2848,26 +2848,27 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
         ("workflow_dispatch", "recipe:all", "true", "", ""),
         ("workflow_dispatch", "recipe:all ", "true", "", ""),
         ("workflow_dispatch", " recipe:all ", "true", "", ""),
-        ("workflow_dispatch", "recipe:qwen3.8-27b-810e", "true", None, ""),
+        ("workflow_dispatch", "recipe:qwen4-35b-a3b-810e", "true", None, ""),
         (
             "workflow_dispatch",
-            "recipe:qwen3.8-27b-810e,glm-5.3,minimax-m3.1-flash-810e,minimax-m3-810e",
+            "recipe:qwen4-35b-a3b-810e,glm-5.3-flash,minimax-m3.1-flash-810e,"
+            "kimi-k3.1-pro-prefill-810e",
             "true",
-            "glm-5.3",
+            "glm-5.3-flash",
             "",
         ),
         (
             "workflow_dispatch",
-            "recipe:deepseek-v4.1-flash-810e",
+            "recipe:qwen3.8-27b-810e",
             "true",
             None,
             "has no tier 'model_sanity'",
         ),
         (
             "workflow_dispatch",
-            "recipe:glm-5.3, deepseek-v4-flash",
+            "recipe:glm-5.3-flash, deepseek-v4.1-flash",
             "true",
-            "glm-5.3,deepseek-v4-flash",
+            "glm-5.3-flash,deepseek-v4.1-flash",
             "",
         ),
         ("workflow_dispatch", "light_perf:minimax-m3.1-flash", "true", None, ""),
@@ -2881,7 +2882,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "unknown recipe policy key",
         ),
         ("workflow_dispatch", "glm-5.3-mxfp4-tp4", "true", None, "Use recipe:"),
-        ("workflow_dispatch", "glm-5.3", "true", None, "Use recipe:"),
+        ("workflow_dispatch", "glm-5.3-flash", "true", None, "Use recipe:"),
         (
             "workflow_dispatch",
             "recipe: ,",
@@ -2889,8 +2890,20 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             None,
             "nonempty Recipe policy slugs",
         ),
-        ("workflow_dispatch", "recipe:glm-5.3,glm-5.3", "true", None, "distinct"),
-        ("workflow_dispatch", "recipe:all,glm-5.3", "true", None, "Specify recipe:all"),
+        (
+            "workflow_dispatch",
+            "recipe:glm-5.3-flash,glm-5.3-flash",
+            "true",
+            None,
+            "distinct",
+        ),
+        (
+            "workflow_dispatch",
+            "recipe:all,glm-5.3-flash",
+            "true",
+            None,
+            "Specify recipe:all",
+        ),
         ("workflow_dispatch", "recipe:typo", "true", None, "unknown recipe policy key"),
         (
             "workflow_dispatch",
@@ -2901,7 +2914,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
         ),
         (
             "workflow_dispatch",
-            "recipe:glm-5.3",
+            "recipe:glm-5.3-flash",
             "TRUE",
             None,
             "Recipe accuracy is disabled",
@@ -3031,11 +3044,11 @@ def test_accuracy_nightly_routes_selected_models(
                 cwd=ROOT,
                 text=True,
             )
-            assert selected == [
-                r["key"]
-                for r in json.loads(expected.removeprefix("recipe_matrix="))["include"]
-            ]
-            assert selected
+            rows = json.loads(expected.removeprefix("recipe_matrix="))["include"]
+            rows.sort(key=lambda row: -row["priority"])
+            assert selected == [row["key"] for row in rows]
+            assert len(selected) == 23
+            assert all(row.get("nodes", 1) > 1 for row in rows[:5])
     recipe = jobs["recipe-model-sanity"]
     assert "accuracy" not in recipe["needs"]
     assert bool(expression(recipe["if"], context)) == (recipe_slugs is not None)
@@ -3061,16 +3074,24 @@ def test_accuracy_nightly_routes_selected_models(
     entries = json.loads(payload)["include"]
     keys = [entry["key"] for entry in entries]
     if recipe_slugs == "":
-        assert len(keys) == 8
-        assert keys[:2] == ["minimax-m3-810e", "minimax-m3.1-flash-810e"]
+        assert keys == [
+            "deepseek-v4.1-flash-810e",
+            "deepseek-v4.1-flash-decode-810e",
+            "kimi-k3.1-pro-decode-ep-810e",
+            "kimi-k3.1-pro-prefill-810e",
+            "minimax-m3.1-flash-810e",
+            "minimax-m3.1-flash-decode-810e",
+            "qwen4-35b-a3b-810e",
+        ]
+        assert [row["priority"] for row in entries] == [1] * 6 + [0]
     elif "minimax-m3.1-flash-810e" in models:
         assert keys == [
             "minimax-m3.1-flash-810e",
-            "minimax-m3-810e",
-            "qwen3.8-27b-810e",
+            "kimi-k3.1-pro-prefill-810e",
+            "qwen4-35b-a3b-810e",
         ]
-    elif models == "recipe:qwen3.8-27b-810e":
-        assert keys == ["qwen3.8-27b-810e"]
+    elif models == "recipe:qwen4-35b-a3b-810e":
+        assert keys == ["qwen4-35b-a3b-810e"]
     else:
         assert keys == []
     assert all(entry["hardware"] == "zhenwu_810e" for entry in entries)
@@ -3731,7 +3752,8 @@ def test_accuracy_nightly_devops_dispatch_dual_mode_and_cron_switch(tmp_path, mo
     assert values["recipe_models"] == ""
     assert values["run_recipe"] == "true"
     assert values["run_recipe_810e"] == "true"
-    assert len(json.loads(values["recipe_810e_matrix"])["include"]) == 8
+    assert len(json.loads(values["recipe_matrix"])["include"]) == 23
+    assert len(json.loads(values["recipe_810e_matrix"])["include"]) == 7
     assert values["full_run"] == "true"
     assert len(values["target_sha"]) == 40
     prebuilt_ctx = {
@@ -4143,6 +4165,13 @@ def test_nightly_model_timeouts_and_legacy_schedules(tmp_path):
         check=True,
     )
     overrides = json.loads(read_github_file(output)["overrides"])
+    # Older releases still select MiniMax-M3 even after its Nightly tier retires.
+    assert overrides["minimax-m3-810e"] == {
+        "priority": 1,
+        "queue_timeout_minutes": 120,
+        "execution_timeout_minutes": 210,
+        "recipe_timeout_minutes": 195,
+    }
     leaf = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
     worker = find_step(leaf["steps"], id="recipe")
     for hardware, row, light_perf, expected in (
@@ -5181,7 +5210,7 @@ def test_nightly_reuse_selection(tmp_path, models, scheduled, skip, override, ex
         ({"TARGET_REF": "releases/v0.34.0"}, False),
         ({"TARGET_REF": "a" * 40}, False),
         ({"SKIP_WHEEL_BUILD": "true"}, False),
-        ({"MODELS": "recipe:glm-5.3"}, False),
+        ({"MODELS": "recipe:glm-5.3-flash"}, False),
         ({"MODELS": ""}, False),
     ],
 )

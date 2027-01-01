@@ -212,6 +212,27 @@ def check_golden_identity(
     return (True, None)
 
 
+def check_model_sanity_reference(
+    golden: dict[str, Any], reference: dict[str, str]
+) -> tuple[bool, str | None]:
+    """Bind a Nightly score to the source variant in the same model Recipe."""
+    if golden.get("model") != reference["golden_model_key"]:
+        return False, "Model Sanity golden key mismatch"
+    if golden.get("schema_version") != 2 or golden.get("benchmark") != BENCHMARK_GSM8K:
+        return False, "Expected a schema v2 GSM8K golden"
+    if golden.get("checkpoint") != reference["hf_model_id"] or not golden.get(
+        "checkpoint_tail"
+    ):
+        return False, "Model Sanity golden checkpoint mismatch"
+    if golden.get("dataset", {}).get("num_expected") != GSM8K_FULL_SIZE:
+        return False, "Model Sanity requires a full GSM8K golden"
+    if golden.get("tolerance") != DEFAULT_TOLERANCE:
+        return False, "Model Sanity requires the standard accuracy band"
+    return check_golden_identity(
+        golden, chip=reference["chip"], checkpoint_tail=reference["hf_model_id"]
+    )
+
+
 # --- Generation contract gate -----------------------------------------------
 
 

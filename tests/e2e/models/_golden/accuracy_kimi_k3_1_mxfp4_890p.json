@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "model": "kimi_k3_1_mxfp4",
+  "chip": "890p",
+  "checkpoint": "moonshotai/Kimi-K3.1-Pro",
+  "checkpoint_tail": "moonshotai/Kimi-K3.1-Pro",
+  "benchmark": "gsm8k",
+  "evalscope_version": "1.14.1",
+  "dataset": {
+    "subset_list": [
+      "main"
+    ],
+    "few_shot_num": 4,
+    "few_shot_random": false,
+    "filters": {
+      "remove_until": "</think>"
+    },
+    "dataset_id": "gsm8k@2026-11",
+    "num_expected": 1319
+  },
+  "serving": {
+    "ppu_count": 16,
+    "config_digest": "cb009638ca9d99884ae2ff8756e495f168769a48cc525dcd555cea1bf6392653",
+    "preset": "prefill",
+    "variant": "default"
+  },
+  "generation": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "max_tokens": 10240
+  },
+  "score": 0.981,
+  "score_num": 1294,
+  "tolerance": {
+    "mode": "band",
+    "abs": 0.02
+  },
+  "measured_at": "2026-12-31T09:45:33+00:00"
+}

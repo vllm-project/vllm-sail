@@ -23,12 +23,73 @@ PCP = "--prefill-context-parallel-size"
 DCP = "--decode-context-parallel-size"
 LOCAL_DP = "--data-parallel-size-local"
 
-# Guard against a policy disappearing from selection or switching groups.
-# New pairs are discovered automatically, with no deployment allowlist.
-NIGHTLY_PAIRS = {
+# Fast still exercises both DeepSeek-V4-Flash layouts on demand.
+FAST_PAIRS = {
     ("deepseek-v4-flash", "deepseek-v4-flash-dp-ep"),
     ("qwen3.8-flash-next", "qwen3.8-flash-next-dp8-ep"),
 }
+
+# RFC #822. A recipe variant distinguishes weight formats that normalize to
+# the same precision. Pin the model, variant and precision independently.
+DS_PRO = ("deepseek-ai/DeepSeek-V4-Pro", "default", "mxfp4")
+DS_FLASH = ("deepseek-ai/DeepSeek-V4.1-Flash", "default", "mxfp4")
+GLM = ("zai-org/GLM-5.3", "default", "mxfp4")
+GLM_FLASH = ("zai-org/GLM-5.3-Flash", "default", "mxfp4")
+HY4 = ("Tencent-Hunyuan/Hy4-flash-FP8", "default", "fp8")
+KIMI = ("moonshotai/Kimi-K3.1-Pro", "default", "mxfp4")
+MINIMAX = ("MiniMaxAI/MiniMax-M3", "mxfp4_fp8", "mxfp4")
+MINIMAX_FLASH = ("MiniMaxAI/MiniMax-M3.1-Flash", "default", "fp8")
+QWEN_LARGE = ("Qwen/Qwen3.8-2.4T-A95B", "default", "mxfp4")
+Q_NEXT = ("Qwen/Qwen3.8-Flash-Next", "default", "mxfp4")
+STEP = ("stepfun-ai/Step-5-Preview", "default", "fp8")
+STEP_MX = (STEP[0], "mxfp4", "mxfp4")
+DS_INT8 = (DS_FLASH[0], "w8a8_int8", "w8a8_int8")
+KIMI_W4 = (KIMI[0], "w4a16", "w4a16")
+MM_INT8 = (MINIMAX_FLASH[0], "w8a8_int8", "w8a8_int8")
+QWEN4 = ("Qwen/Qwen4-35B-A3B", "bf16_810e", "bf16")
+
+# Policy -> model, preset, (TP, PP, DP, EP enabled), speculation.
+M890 = {
+    "deepseek-v4-pro": (DS_PRO, None, (8, 1, 1, False), None),
+    "deepseek-v4-pro-decode": (DS_PRO, "decode", (8, 1, 1, False), "mtp2"),
+    "deepseek-v4-pro-decode-ep": (DS_PRO, "decode_ep", (1, 1, 32, True), "dspark5"),
+    "deepseek-v4.1-flash": (DS_FLASH, None, (8, 1, 1, False), None),
+    "deepseek-v4.1-flash-decode": (DS_FLASH, "decode", (1, 1, 8, True), "dspark5"),
+    "glm-5.3-decode": (GLM, "decode", (8, 1, 1, False), "mtp2"),
+    "glm-5.3-decode-ep": (GLM, "decode_ep", (1, 1, 32, True), "mtp2"),
+    "glm-5.3-flash": (GLM_FLASH, None, (2, 1, 1, False), None),
+    "glm-5.3-flash-decode": (GLM_FLASH, "decode", (2, 1, 1, False), "mtp2"),
+    "glm-5.3-flash-dp-ep": (GLM_FLASH, "dp_ep_low_latency", (1, 1, 8, True), "mtp2"),
+    "hy4-flash-fp8": (HY4, None, (8, 1, 1, False), "dfly5"),
+    "kimi-k3.1-pro-prefill": (KIMI, "prefill", (8, 2, 1, True), None),
+    "kimi-k3.1-pro-decode-ep": (
+        KIMI,
+        "decode_ep",
+        (8, 1, 4, True),
+        "dspark5+replayssm",
+    ),
+    "minimax-m3-mxfp4": (MINIMAX, None, (8, 1, 1, False), None),
+    "minimax-m3-mxfp4-dp-ep": (MINIMAX, "dp_ep_low_latency", (1, 1, 8, True), None),
+    "minimax-m3.1-flash": (MINIMAX_FLASH, None, (8, 1, 1, True), None),
+    "minimax-m3.1-flash-decode": (MINIMAX_FLASH, "decode", (1, 1, 8, True), "dspark7"),
+    "qwen3.8-2.4t-a95b-decode-ep": (QWEN_LARGE, "decode_ep", (2, 1, 16, True), "mtp3"),
+    "qwen3.8-flash-next": (Q_NEXT, None, (4, 1, 1, False), "mtp3"),
+    "qwen3.8-flash-next-dp8-ep": (Q_NEXT, "dp_ep_low_latency", (1, 1, 8, True), "mtp3"),
+    "step-5-preview": (STEP, None, (8, 1, 1, False), None),
+    "step-5-preview-mxfp4-prefill": (STEP_MX, "prefill", (4, 2, 1, True), None),
+    "step-5-preview-mxfp4-decode": (STEP_MX, "decode", (4, 1, 2, True), "mtp3"),
+}
+E810 = {
+    "deepseek-v4.1-flash-810e": (DS_INT8, "decode_nographs", (8, 1, 1, False), None),
+    "deepseek-v4.1-flash-decode-810e": (DS_INT8, "decode", (1, 1, 8, True), "dspark5"),
+    "kimi-k3.1-pro-prefill-810e": (KIMI_W4, "prefill", (8, 4, 1, False), None),
+    "kimi-k3.1-pro-decode-ep-810e": (KIMI_W4, "decode_ep", (32, 1, 1, True), None),
+    "minimax-m3.1-flash-810e": (MM_INT8, "prefill", (8, 1, 1, False), None),
+    "minimax-m3.1-flash-decode-810e": (MM_INT8, "decode", (1, 1, 8, True), "dspark7"),
+    "qwen4-35b-a3b-810e": (QWEN4, None, (2, 1, 1, False), None),
+}
+NIGHTLY = M890 | E810
+CHIP_BY_HARDWARE = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}
 
 
 def _serving(resolved, scheduled):
@@ -71,7 +132,7 @@ def _serving(resolved, scheduled):
         assert topology["kind"] == "single_node"
         assert world <= capacity, "parallel sizes exceed devices_per_node"
     else:
-        assert resolved["tier"] == "fast_sanity"
+        assert resolved["tier"] in {"fast_sanity", "model_sanity"}
         assert topology["kind"] in {"multi_node", "multi_node_ep"}
         assert world == nodes * capacity, "multi-node jobs must use the full allocation"
     # A different public endpoint name or unused node capacity does not
@@ -116,8 +177,16 @@ def _gsm8k(policy, root):
     }
 
 
-def _check_golden(resolved, evaluation):
-    """Bind even shared dataset changes to the board's accuracy reference."""
+def _measurement(resolved):
+    return {
+        "chip": CHIP_BY_HARDWARE[resolved["hardware"]],
+        "golden_model_key": resolved["golden_model_key"],
+        "hf_model_id": resolved["hf_model_id"],
+    }
+
+
+def _check_golden(resolved, evaluation, reference):
+    """Check the measurement's identity and the actual run's GSM8K workload."""
     # Older goldens contain local dataset paths or omit filters entirely.
     # Check the public workload here even when every policy changes together.
     assert evaluation["dataset"] == "gsm8k@2026-11", "dataset"
@@ -125,18 +194,30 @@ def _check_golden(resolved, evaluation):
     assert evaluation["filters"] == {"remove_until": "</think>"}, "filters"
     assert evaluation["limit"] == evaluation["num_expected"] == gate.GSM8K_FULL_SIZE
     assert evaluation["seed"] == 42
-    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
-    key = resolved["golden_model_key"]
+    chip = reference["chip"]
+    key = reference["golden_model_key"]
     path = (
         recipe.REPO_ROOT / "tests/e2e/models/_golden" / gate.golden_filename(key, chip)
     )
+    assert path.is_file(), f"Missing GSM8K golden: {path.name}"
     golden = gate.read_golden(path)
     assert golden["model"] == key
+    assert gate.check_model_sanity_reference(golden, reference) == (True, None)
+    if chip == "810e":
+        recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
+        # A shared golden describes the measured layout only.
+        serving = golden["serving"]
+        if (
+            reference == _measurement(resolved)
+            and serving["preset"] == resolved["preset"]
+        ):
+            assert serving["ppu_count"] == resolved["ppu_count"]
+            assert serving["config_digest"] == resolved["config_digest"]
     dataset_id = golden["dataset"].get("dataset_id", "")
     if "@" in dataset_id:
         assert dataset_id == evaluation["dataset"]
     assert gate.check_golden_identity(
-        golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
+        golden, chip=chip, checkpoint_tail=reference["hf_model_id"]
     ) == (True, None)
     ok, reason = gate.check_generation_config(golden, evaluation["generation"])
     assert ok, reason
@@ -161,6 +242,16 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
     evaluation = None
     if tier == "model_sanity":
         assert not resolved["dummy_weights"]
+        # Sharing a score must never redirect the actual serving checkpoint.
+        doc = recipe._load_yaml(root / policy["recipe"])
+        variant = doc["variants"][resolved["variant"]]
+        identity = recipe._effective_variant_identity(doc["ppu"], doc["model"], variant)
+        assert (
+            resolved["resolved_model"]
+            == resolved["hf_model_id"]
+            == identity["hf_model_id"]
+        )
+        assert resolved["golden_model_key"] == identity["golden_model_key"]
         evaluation = _gsm8k(policy, root)
     return resolved, _serving(resolved, scheduled), evaluation
 
@@ -168,8 +259,8 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
 def _same_group(a, b):
     if a["hardware"] != b["hardware"]:
         return False
-    # Aliases can change model, variant or precision labels. A single board
-    # golden must never arbitrate two checkpoints, even across recipe files.
+    # Group actual launches by checkpoint, independent of whether multiple
+    # checkpoints use the same model-level accuracy reference.
     return (
         a["hf_model_id"] == b["hf_model_id"]
         or a["golden_model_key"] == b["golden_model_key"]
@@ -238,16 +329,123 @@ def test_selected_parallel_policies(tier, monkeypatch):
             continue
         seen.add(pair)
         _compare(pair, left, right)
-    assert NIGHTLY_PAIRS <= seen, f"{tier} pair missing or split"
-    if tier == "model_sanity":
-        for resolved, _, evaluation in cases.values():
-            _check_golden(resolved, evaluation)
+    if tier == "fast_sanity":
+        assert FAST_PAIRS <= seen, f"{tier} pair missing or split"
+    else:
+        _check_nightly_matrix(cases, seen)
+
+
+def _check_model_references(cases):
+    # The designated source must itself be an enrolled layout of this model.
+    # MiniMax-M3 uses MXFP4 and Qwen4 has only the 810E BF16 layout.
+    sources = {}
+    for resolved, _, _ in cases.values():
+        model = resolved["model_id"]
+        variant = {MINIMAX[0]: MINIMAX[1], QWEN4[0]: QWEN4[1]}.get(model, "default")
+        chip = "810e" if model == QWEN4[0] else "890p"
+        if (
+            resolved["variant"] == variant
+            and CHIP_BY_HARDWARE[resolved["hardware"]] == chip
+        ):
+            sources[model] = _measurement(resolved)
+    files = {
+        gate.golden_filename(r["golden_model_key"], r["chip"]) for r in sources.values()
+    }
+    assert len(files) == len(sources) == 12
+    contracts = {}
+    for slug, (resolved, _, evaluation) in cases.items():
+        model = resolved["model_id"]
+        assert resolved["golden_reference"] == sources[model], slug
+        # Batch size is a board-specific capacity setting. _compare checks
+        # it separately across parallel launches of each checkpoint.
+        contract = {k: v for k, v in evaluation.items() if k != "eval_batch_size"}
+        assert contracts.setdefault(model, contract) == contract, f"{slug} GSM8K drift"
+
+
+def _check_nightly_matrix(cases, seen):
+    assert set(cases) == set(NIGHTLY)
+    # Parallel launches of a given variant on one board must still share
+    # their checkpoint and evaluation, including the two MTP on/off pairs.
+    assert seen == {
+        (a, b)
+        for board in (M890, E810)
+        for a, b in combinations(sorted(board), 2)
+        if board[a][0] == board[b][0]
+    }
+    layouts = Counter()
+    for key, (resolved, flags, _) in cases.items():
+        model = (resolved["model_id"], resolved["variant"], resolved["precision"])
+        axes = (flags[TP], flags[PP], flags[DP], flags[EP])
+        # Step-5 expresses MTP as separate --spec-method and --spec-tokens.
+        spec = flags.get("--speculative-config", {})
+        method = spec.get("method", flags.get("--spec-method"))
+        tokens = spec.get("num_speculative_tokens", flags.get("--spec-tokens"))
+        speculation = f"{method}{tokens}" if method or tokens else None
+        if flags.get("--use-replayssm"):
+            speculation = f"{speculation}+replayssm"
+        hardware = resolved["hardware"]
+        assert hardware == ("zhenwu_m890" if key in M890 else "zhenwu_810e"), key
+        assert (model, resolved["preset"], axes, speculation) == NIGHTLY[key], key
+        cards = flags[TP] * flags[PP] * flags[DP]
+        capacity = 8 if hardware == "zhenwu_m890" else 16
+        assert resolved["ppu_count"] == cards, key
+        assert resolved["topology"]["devices_per_node"] == min(cards, capacity), key
+        layouts[hardware, model, axes] += 1
+    assert Counter(board for board, _, _ in layouts) == {
+        "zhenwu_m890": 21,
+        "zhenwu_810e": 7,
+    }
+    assert {layout for layout, count in layouts.items() if count > 1} == {
+        ("zhenwu_m890", DS_PRO, (8, 1, 1, False)),
+        ("zhenwu_m890", GLM_FLASH, (2, 1, 1, False)),
+    }
+    assert (len(M890), len(E810)) == (23, 7)
+    _check_model_references(cases)
+
+
+@pytest.mark.parametrize("slug", NIGHTLY)
+def test_nightly_golden(slug):
+    _, _, (tp, pp, dp, _), _ = NIGHTLY[slug]
+    path = recipe.DEFAULT_POLICY_ROOT / f"models/{slug}.yaml"
+    resolved, _, evaluation = _case(path, "model_sanity", tp * pp * dp)
+    _check_golden(resolved, evaluation, resolved["golden_reference"])
+
+
+def test_historical_minimax_int8_measurement_keeps_its_serving_identity():
+    path = recipe.DEFAULT_POLICY_ROOT / "models/minimax-m3.1-flash-810e.yaml"
+    resolved, _, evaluation = _case(path, "model_sanity", 8)
+    assert resolved["golden_reference"] != _measurement(resolved)
+    _check_golden(resolved, evaluation, _measurement(resolved))
+
+
+def test_retired_nightly_cases_stay_available_on_demand():
+    retired = {
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-dp-ep",
+        "glm-5.3",
+        "kimi-k2.6",
+        "minimax-m3",
+        "minimax-m3-dp-ep",
+        "deepseek-v4-flash-810e",
+        "kimi-k2.6-810e",
+        "minimax-m3-810e",
+        "qwen3.5-397b-a17b-810e",
+        "qwen3.8-27b-810e",
+        "qwen3.8-flash-next-810e",
+        "step-5-preview-810e",
+    }
+    full = build_recipe_matrix(
+        ",".join(sorted(retired)), hardware=None, pr_default=True
+    )
+    defaults = build_recipe_matrix("", hardware=None, pr_default=True)
+    assert [r["key"] for r in full["include"]] == sorted(retired)
+    assert retired.isdisjoint(r["key"] for r in defaults["include"])
 
 
 def _example(tmp_path, *, args=(), scheduled=4, checkpoint="Example/Model"):
     """Resolve two independent launches, sharing a real GSM8K policy by default."""
     policy_root = recipe.DEFAULT_POLICY_ROOT
-    base = policy_root / "models/deepseek-v4-flash.yaml"
+    base = policy_root / "models/deepseek-v4-pro.yaml"
     policy = yaml.safe_load(base.read_text())
     datasets = tmp_path / "tests/ppu/policy/datasets"
     datasets.mkdir(parents=True, exist_ok=True)
@@ -380,7 +578,7 @@ def test_probe_bench_and_server_seed_are_independent(tmp_path):
     ],
 )
 def test_shared_dataset_drift(field, value):
-    path = recipe.DEFAULT_POLICY_ROOT / "models/deepseek-v4-flash.yaml"
+    path = recipe.DEFAULT_POLICY_ROOT / "models/deepseek-v4-pro.yaml"
     policy = yaml.safe_load(path.read_text())
     resolved = recipe.resolve_recipe(
         recipe.REPO_ROOT / policy["recipe"],
@@ -391,7 +589,7 @@ def test_shared_dataset_drift(field, value):
     evaluation = _gsm8k(policy, recipe.REPO_ROOT)
     evaluation[field] = value
     with pytest.raises(AssertionError, match=field):
-        _check_golden(resolved, evaluation)
+        _check_golden(resolved, evaluation, resolved["golden_reference"])
 
 
 def test_revision_is_part_of_main_weights(tmp_path):

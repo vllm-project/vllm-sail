@@ -247,6 +247,16 @@ def _write_recipe_repo(root, monkeypatch, *, full_catalog=False, decode_policy=F
             dst = root / src.relative_to(ROOT)
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, dst)
+    # Quota and preset override tests need both tiers on the same TP4
+    # policy, even after the production Nightly matrix retired prefill.
+    fixture = root / policy.relative_to(ROOT)
+    doc = yaml.safe_load(fixture.read_text())
+    doc["tiers"]["model_sanity"] = yaml.safe_load(
+        policy.with_name("glm-5.3-decode.yaml").read_text()
+    )["tiers"]["model_sanity"]
+    for stage in doc["tiers"]["model_sanity"]["stages"]:
+        stage["preset"] = "prefill"
+    fixture.write_text(yaml.safe_dump(doc))
     for module in (ppu_recipe, ppu_e2e_select, ppu_recipe_runner):
         monkeypatch.setattr(module, "REPO_ROOT", root)
     return root / GLM_RECIPE.relative_to(ROOT), root / policy.relative_to(ROOT)
@@ -446,11 +456,13 @@ def test_hy4_flash_recipe_features_can_be_disabled_independently(feature) -> Non
     assert "--speculative-config" in flags
 
 
-def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
+def test_hy4_flash_recipe_is_nightly_only() -> None:
     recipe = "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml"
-    for tier in ("fast_sanity", "model_sanity"):
+    for tier, expected in (("fast_sanity", []), ("model_sanity", ["hy4-flash-fp8"])):
         entries = ppu_e2e_select._recipe_entries("", tier, hardware=None)
-        assert all(entry["recipe_path"] != recipe for entry, _ in entries)
+        assert [
+            entry["key"] for entry, _ in entries if entry["recipe_path"] == recipe
+        ] == expected
     rendered = ppu_recipe.render_ci_matrix_markdown()
     catalog = rendered.split(
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
@@ -504,7 +516,8 @@ def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:
     ],
 )
 def test_m890_nightly_mxfp4_parallelism(base, suffix, preset, axis):
-    flags = _nightly_launch(base, base + suffix, preset, 8)
+    reference = "glm-5.3-decode-ep" if base == "glm-5.3" else base
+    flags = _nightly_launch(reference, base + suffix, preset, 8)
     assert flags[f"--{axis}-parallel-size"] == "8"
     assert ("--enable-expert-parallel" in flags) == (axis == "data")
     if base.startswith("glm"):
@@ -520,16 +533,19 @@ def test_resolve_glm53_matches_catalog_and_supports_presets() -> None:
     policy = POLICY_DIR / "models" / "glm-5.3.yaml"
     decode_policy = POLICY_DIR / "models" / "glm-5.3-decode.yaml"
 
+    prefill = ppu_recipe.resolve_recipe(recipe, preset="prefill", cache="enabled")
+    assert prefill["ppu_count"] == 4
+    assert prefill["preset"] == "prefill"
+    assert prefill["hardware"] == "zhenwu_m890"
+    assert prefill["precision"] == "mxfp4"
+    _assert_default_model_flags(recipe, prefill)
+    assert "--speculative-config" not in prefill["flags"]
     resolved_ms = ppu_recipe.resolve_recipe(
-        recipe, policy_path=policy, tier="model_sanity"
+        recipe, policy_path=decode_policy, tier="model_sanity"
     )
-    assert resolved_ms["ppu_count"] == 4
-    assert resolved_ms["preset"] == "prefill"
-    assert resolved_ms["hardware"] == "zhenwu_m890"
-    assert resolved_ms["precision"] == "mxfp4"
     assert resolved_ms["runtime_env"] == {"VLLM_SERVER_DEV_MODE": "1"}
-    _assert_default_model_flags(recipe, resolved_ms)
-    assert "--speculative-config" not in resolved_ms["flags"]
+    assert resolved_ms["preset"] == "decode"
+    assert resolved_ms["ppu_count"] == 8
 
     resolved_fs = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="fast_sanity"
@@ -695,10 +711,7 @@ def test_glm_dsa_mega_moe_rejects_incompatible_checkpoints(variant):
 
 def test_resolve_dsv4_matches_catalog_and_dpep_preset() -> None:
     recipe = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
-    policy = POLICY_DIR / "models" / "deepseek-v4-flash.yaml"
-    resolved_default = ppu_recipe.resolve_recipe(
-        recipe, policy_path=policy, tier="model_sanity"
-    )
+    resolved_default = ppu_recipe.resolve_recipe(recipe, cache="enabled")
     assert resolved_default["ppu_count"] == 4
     _assert_default_model_flags(recipe, resolved_default)
 
@@ -837,14 +850,18 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
     policy_doc = ppu_recipe._load_yaml(policy)
     golden_key = f"{slug}-fp8"
 
-    resolved_ms = ppu_recipe.resolve_recipe(
-        recipe, policy_path=policy, tier="model_sanity"
-    )
+    if slug == "minimax-m3":
+        assert "model_sanity" not in policy_doc["tiers"]
+        resolved_ms = ppu_recipe.resolve_recipe(recipe, cache="enabled")
+    else:
+        resolved_ms = ppu_recipe.resolve_recipe(
+            recipe, policy_path=policy, tier="model_sanity"
+        )
+        assert resolved_ms["runtime_env"] == {"VLLM_SERVER_DEV_MODE": "1"}
     assert resolved_ms["ppu_count"] == 8
     assert resolved_ms["hf_model_id"] == hf_model_id
     assert resolved_ms["golden_model_key"] == golden_key
     assert resolved_ms["server_env"] == expected_env
-    assert resolved_ms["runtime_env"] == {"VLLM_SERVER_DEV_MODE": "1"}
     assert resolved_ms["variant"] == "default"
     assert resolved_ms["precision"] == "fp8"
     assert resolved_ms["served_name"] == hf_model_id.split("/")[1]
@@ -859,10 +876,18 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
     assert golden["model"] == golden_key
     assert golden["checkpoint"] == hf_model_id
     assert golden["checkpoint_tail"] == hf_model_id
-    stages = {
-        stage["id"]: stage for stage in policy_doc["tiers"]["model_sanity"]["stages"]
-    }
-    assert stages["eval-gsm8k"]["generation"] == golden["generation"]
+    if slug == "minimax-m3":
+        assert golden["generation"] == {
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "max_tokens": 10240,
+        }
+    else:
+        stages = {
+            stage["id"]: stage
+            for stage in policy_doc["tiers"]["model_sanity"]["stages"]
+        }
+        assert stages["eval-gsm8k"]["generation"] == golden["generation"]
 
     resolved_fs = ppu_recipe.resolve_recipe(
         recipe, policy_path=policy, tier="fast_sanity"
@@ -875,7 +900,10 @@ def test_resolve_tp8_fp8_recipes_and_golden_contracts(
 
     for tier in ("fast_sanity", "model_sanity"):
         matrix = ppu_e2e_select.build_recipe_matrix("", tier)["include"]
-        assert any(item["key"] == slug and item["ppu_count"] == 8 for item in matrix)
+        selected = any(
+            item["key"] == slug and item["ppu_count"] == 8 for item in matrix
+        )
+        assert selected == (tier == "fast_sanity" or slug != "minimax-m3")
 
 
 @pytest.mark.parametrize(
@@ -1095,7 +1123,7 @@ def test_minimax_quantized_serving_presets(model, variant) -> None:
 @pytest.mark.parametrize(
     "base, suffix, preset, tokens",
     [
-        ("minimax-m3", "-dp-ep", "dp_ep_low_latency", 0),
+        ("minimax-m3-mxfp4", "-dp-ep", "dp_ep_low_latency", 0),
         ("deepseek-v4.1-flash", "-decode", "decode", 5),
         ("minimax-m3.1-flash", "-decode", "decode", 7),
     ],
@@ -1113,26 +1141,15 @@ def test_m890_nightly_dp_ep(base, suffix, preset, tokens):
         assert "--speculative-config" not in flags
 
 
-def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
-    base_slug = "deepseek-v4-flash"
-    slug = f"{base_slug}-dp-ep"
-    matrix = ppu_e2e_select.build_recipe_matrix(slug, "model_sanity")
-    (entry,) = matrix["include"]
-    recipe = ROOT / entry["recipe_path"]
+def test_retired_eight_card_dp_ep_preset_stays_available() -> None:
+    slug = "deepseek-v4-flash-dp-ep"
+    recipe = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
+    base = ppu_recipe.resolve_recipe(recipe, cache="enabled")
     resolved = ppu_recipe.resolve_recipe(
-        recipe,
-        policy_path=ROOT / entry["policy_path"],
-        tier="model_sanity",
-        preset=entry["preset"],
+        recipe, preset="dp_ep_low_latency", cache="enabled"
     )
-    base = ppu_recipe.resolve_recipe(
-        recipe,
-        policy_path=POLICY_DIR / "models" / f"{base_slug}.yaml",
-        tier="model_sanity",
-    )
-    assert entry["ppu_count"] == resolved["ppu_count"] == 8
-    assert entry["preset"] == resolved["preset"] == "dp_ep_low_latency"
-    assert entry["config_digest"] == resolved["config_digest"] != base["config_digest"]
+    assert resolved["ppu_count"] == 8
+    assert resolved["config_digest"] != base["config_digest"]
     assert resolved["server_env"] == {
         "HGGC_EMBEDDED_COPY_THRESHOLD": "0x10000",
         "VLLM_ENGINE_READY_TIMEOUT_S": "60000",
@@ -1304,9 +1321,8 @@ def test_resolve_deepseek_v41_and_v4_pro_recipes(model, required):
 def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
     recipe = RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml"
     policy = POLICY_DIR / "models" / "kimi-k2.6.yaml"
-    resolved_ms = ppu_recipe.resolve_recipe(
-        recipe, policy_path=policy, tier="model_sanity"
-    )
+    assert "model_sanity" not in yaml.safe_load(policy.read_text())["tiers"]
+    resolved_ms = ppu_recipe.resolve_recipe(recipe, cache="enabled")
     assert resolved_ms["ppu_count"] == 8
     assert resolved_ms["server_env"] == {
         "DG_USE_MOE_DYNAMIC_TILE": "1",
@@ -1329,24 +1345,20 @@ def test_resolve_kimi_k26_recipe_and_sampling_contract() -> None:
     assert "dummy" in resolved_fs["flags"]
     assert "--hf-overrides" not in resolved_fs["flags"]
 
-    # The eval generation block is the sampling contract the golden gate
-    # compares key by key: any drift from the committed 890p golden fails
-    # the run before a score is even compared.
-    policy_doc = yaml.safe_load(policy.read_text())
-    eval_stage = next(
-        stage
-        for stage in policy_doc["tiers"]["model_sanity"]["stages"]
-        if stage["kind"] == "evalscope"
-    )
+    # Keep the historical sampling contract after retiring K2.6 from Nightly.
     golden = json.loads((GOLDENS / "accuracy_kimi_k2_6_mxfp4_890p.json").read_text())
-    assert eval_stage["generation"] == golden["generation"]
+    assert golden["generation"] == {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "max_tokens": 10240,
+    }
     assert resolved_ms["golden_model_key"] == golden["model"]
     assert resolved_ms["hf_model_id"] == golden["checkpoint_tail"]
 
 
 def test_config_digest_ignores_ephemeral_endpoint_and_tracks_changes() -> None:
     recipe = RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"
-    policy = POLICY_DIR / "models" / "glm-5.3.yaml"
+    policy = POLICY_DIR / "models" / "glm-5.3-decode.yaml"
     r1 = ppu_recipe.resolve_recipe(
         recipe,
         policy_path=policy,
@@ -1735,7 +1747,7 @@ def test_validate_rejects_unknown_keys_bad_env_json_and_leaks(tmp_path: Path) ->
     ],
 )
 def test_invalid_model_sanity_schedule(schedule):
-    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3-decode.yaml").read_text())
     policy["tiers"]["model_sanity"]["scheduling"] = schedule
     with pytest.raises(ppu_recipe.ValidationError, match="scheduling"):
         ppu_recipe.validate_policy_structure(policy, context="fixture")
@@ -1749,7 +1761,11 @@ def test_model_sanity_overrides_requires_model_policy_directory(tmp_path, monkey
 
 
 def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
-    keys = ["qwen3.8-27b-810e", "minimax-m3-810e", "minimax-m3.1-flash-810e"]
+    keys = [
+        "qwen4-35b-a3b-810e",
+        "kimi-k3.1-pro-prefill-810e",
+        "minimax-m3.1-flash-810e",
+    ]
     rows = ppu_e2e_select.build_recipe_matrix(
         ",".join(keys), "model_sanity", hardware="zhenwu_810e"
     )["include"]
@@ -1769,6 +1785,12 @@ def test_model_sanity_schedules_preserve_explicit_order_and_budgets():
 def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path, slug):
     policy = Path(f"tests/ppu/policy/models/{slug}.yaml")
     doc = yaml.safe_load((ROOT / policy).read_text())
+    if slug == "minimax-m3-810e":
+        # Reconstruct the release policy that predates the Nightly cutover.
+        template = POLICY_DIR / "models/minimax-m3.1-flash-810e.yaml"
+        doc["tiers"]["model_sanity"] = yaml.safe_load(template.read_text())["tiers"][
+            "model_sanity"
+        ]
     tier = doc["tiers"]["model_sanity"]
     trusted_schedule = tier.pop("scheduling")
     for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
@@ -1799,7 +1821,9 @@ def test_legacy_candidate_inherits_trusted_schedule_until_it_sets_one(tmp_path, 
 
 
 def test_validate_policy_guardrails_and_redaction_gate(tmp_path: Path) -> None:
-    base_pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    base_pol = yaml.safe_load(
+        (POLICY_DIR / "models" / "glm-5.3-decode.yaml").read_text()
+    )
 
     _check_bad_pol = partial(
         _check_invalid_mutation, base_pol, tmp_path / "bad_pol.yaml"
@@ -1915,7 +1939,6 @@ def test_trusted_fast_sanity_reads_pre_retirement_pr_policies(tmp_path, mode):
 
 def test_fast_sanity_only_policy_validates_without_model_sanity() -> None:
     policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
-    del policy["tiers"]["model_sanity"]
     ppu_recipe.validate_policy_structure(policy, context="test policy")
     assert set(policy["tiers"]) == {"fast_sanity"}
 
@@ -1927,7 +1950,7 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
     monkeypatch.setattr(ppu_e2e_select, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
     policy_dir = tmp_path / "tests/ppu/policy/models"
-    pilot = yaml.safe_load((policy_dir / "glm-5.3.yaml").read_text())
+    pilot = yaml.safe_load((policy_dir / "glm-5.3-decode.yaml").read_text())
     for tier in ("fast_sanity", "model_sanity"):
         single_tier = {**pilot, "tiers": {tier: pilot["tiers"][tier]}}
         ppu_recipe.validate_policy_structure(
@@ -2015,43 +2038,36 @@ def test_810e_recipe_admission_and_golden_identity() -> None:
     nightly = ppu_e2e_select.build_recipe_matrix(
         "", "model_sanity", hardware="zhenwu_810e"
     )["include"]
-    assert {row["key"] for row in nightly} == pr_810e - {"deepseek-v4.1-flash-810e"}
-    assert len(nightly) == 8
-    for row in nightly:
-        golden_path = (
-            ROOT
-            / "tests/e2e/models/_golden"
-            / f"accuracy_{row['golden_model_key']}_810e.json"
-        )
-        golden = accuracy_gate.read_golden(golden_path)
-        policy = ROOT / row["policy_path"]
+    assert len(nightly) == 7
+    assert {row["key"] for row in nightly} & pr_810e == {
+        "deepseek-v4.1-flash-810e",
+        "minimax-m3.1-flash-810e",
+    }
+    # Keep checking the retired 810E serving contracts independently of
+    # Nightly eligibility. test_nightly_golden covers every active row.
+    for slug in ("deepseek-v4-flash-810e", "step-5-preview-810e"):
+        doc = yaml.safe_load((POLICY_DIR / f"models/{slug}.yaml").read_text())
+        preset = "prefill"
         resolved = ppu_recipe.resolve_recipe(
-            ROOT / row["recipe_path"], policy_path=policy, tier="model_sanity"
+            ROOT / doc["recipe"],
+            variant=doc["variant"],
+            hardware=doc["hardware"],
+            preset=preset,
+            cache="enabled",
         )
-        stages = yaml.safe_load(policy.read_text())["tiers"]["model_sanity"]["stages"]
-        evaluation = next(stage for stage in stages if stage["kind"] == "evalscope")
-        assert accuracy_gate.check_golden_identity(
-            golden, chip="810e", checkpoint_tail=resolved["hf_model_id"]
-        ) == (True, None)
-        assert accuracy_gate.check_generation_config(
-            golden, evaluation["generation"]
-        ) == (True, None)
-        assert golden["dataset"]["num_expected"] == 1319
-        # The recorded Flash run predates FP8 KV and the DeepSeek parsers.
-        # Preserve its measured serving metadata when the launch flags change.
-        if row["key"] == "deepseek-v4-flash-810e":
-            assert row["preset"] == "prefill"
-            assert row["ppu_count"] == golden["serving"]["ppu_count"] == 8
+        golden = accuracy_gate.read_golden(
+            GOLDENS
+            / accuracy_gate.golden_filename(resolved["golden_model_key"], "810e")
+        )
+        assert resolved["ppu_count"] == golden["serving"]["ppu_count"]
+        if slug == "deepseek-v4-flash-810e":
+            assert resolved["ppu_count"] == 8
         else:
-            assert golden["serving"]["config_digest"] == row["config_digest"]
-        if row["key"] == "step-5-preview-810e":
-            assert row["preset"] == "prefill"
             flags = _flag_values(resolved["flags"])
             assert flags["--tensor-parallel-size"] == "16"
             assert flags["--max-model-len"] == "16384"
             assert "--spec-method" not in flags
             assert resolved["server_env"] == {"VLLM_ENGINE_READY_TIMEOUT_S": "3600"}
-        ppu_recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
 
     changed = ppu_e2e_select.build_recipe_matrix(
         "",
@@ -2625,7 +2641,7 @@ def test_runner_model_sanity_end_to_end_with_checked_in_policy(
     out_dir = tmp_path / "ms_out"
     res = ppu_recipe_runner.run_model_sanity(
         recipe_path=RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
-        policy_path=POLICY_DIR / "models" / "glm-5.3.yaml",
+        policy_path=POLICY_DIR / "models" / "glm-5.3-decode.yaml",
         results_dir=out_dir,
         parser_mode="skip",
         queue_s=1.5,
@@ -3216,10 +3232,9 @@ def test_empty_per_question_baseline_is_incomplete() -> None:
 
 def test_resolve_recipe_reports_enabled_features() -> None:
     dsv4_recipe = RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml"
-    dsv4_policy = POLICY_DIR / "models" / "deepseek-v4-flash.yaml"
-    assert ppu_recipe.resolve_recipe(
-        dsv4_recipe, policy_path=dsv4_policy, tier="model_sanity"
-    )["enabled_features"] == ["tool_calling", "reasoning"]
+    assert ppu_recipe.resolve_recipe(dsv4_recipe, cache="enabled")[
+        "enabled_features"
+    ] == ["tool_calling", "reasoning"]
     assert ppu_recipe.resolve_recipe(
         dsv4_recipe, preset="dp_ep_low_latency", cache="enabled"
     )["enabled_features"] == ["tool_calling", "reasoning", "spec_decoding"]
@@ -3274,6 +3289,9 @@ def test_rendered_recipe_matrix_includes_gates_and_public_content() -> None:
         assert token in catalog_section
     assert "`default` (baseline)" not in catalog_section
     for slug in ("deepseek-v4-flash", "glm-5.3", "deepseek-v4-flash-dp-ep"):
+        assert f"[`{slug}`]" not in nightly_section
+        assert f"[`{slug}`]" in fast_section
+    for slug in ("glm-5.3-decode-ep", "kimi-k3.1-pro-prefill", "qwen4-35b-a3b-810e"):
         assert f"[`{slug}`]" in nightly_section
     assert "eval-gsm8k" in nightly_section
     assert "±0.02" in nightly_section
@@ -4224,7 +4242,9 @@ def test_qwen38_flash_next_tp4_and_dp_ep_recipe_contracts() -> None:
 
 def test_hardware_precision_binding_contract(tmp_path: Path) -> None:
     glm_doc = yaml.safe_load((RECIPES_DIR / "zai-org" / "GLM-5.3.yaml").read_text())
-    glm_pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    glm_pol = yaml.safe_load(
+        (POLICY_DIR / "models" / "glm-5.3-decode.yaml").read_text()
+    )
     qwen_doc = yaml.safe_load((RECIPES_DIR / "Qwen" / "Qwen3.8-27B.yaml").read_text())
 
     # 1. Valid M890 (bf16/mxfp4/fp4/fp8) and 810E (bf16/int8/w8a8_int8/w4a8_int8) controls
@@ -4703,7 +4723,8 @@ def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
 
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
-    assert nightly_by_key["glm-5.3"]["preset"] == "prefill"
+    assert "glm-5.3" not in nightly_by_key
+    assert nightly_by_key["glm-5.3-decode-ep"]["preset"] == "decode_ep"
     assert nightly_by_key["glm-5.3-decode"]["preset"] == "decode"
     assert nightly_by_key["glm-5.3-decode"]["ppu_count"] == 8
 
@@ -4775,8 +4796,8 @@ def test_fast_selector_admits_multinode_but_skips_pd_and_wrong_hardware(
 
 
 def test_model_sanity_rejects_mismatched_stage_presets() -> None:
-    pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
-    pol["tiers"]["model_sanity"]["stages"][1]["preset"] = "decode"
+    pol = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3-decode.yaml").read_text())
+    pol["tiers"]["model_sanity"]["stages"][1]["preset"] = "prefill"
     with pytest.raises(
         ppu_recipe.ValidationError,
         match="all shared-server stages must agree on preset",
@@ -7455,7 +7476,9 @@ def test_resolved_command_diff_and_pr_template(
     qwen_pol_head = head_dir / "tests/ppu/policy/models/qwen3.8-27b.yaml"
     qwen_pol_doc = yaml.safe_load(qwen_pol_head.read_text(encoding="utf-8"))
     glm_pol_doc = yaml.safe_load(
-        (head_dir / "tests/ppu/policy/models/glm-5.3.yaml").read_text(encoding="utf-8")
+        (head_dir / "tests/ppu/policy/models/glm-5.3-decode.yaml").read_text(
+            encoding="utf-8"
+        )
     )
     qwen_pol_doc["accuracy_gate"] = copy.deepcopy(glm_pol_doc["accuracy_gate"])
     qwen_pol_doc["tiers"]["model_sanity"] = copy.deepcopy(
@@ -8557,58 +8580,35 @@ def test_pr462_r4_uuid_visible_devices_cross_child_and_worker_visibility(
         never_popen.assert_not_called()
 
 
-def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
-    from tests.e2e.models import _accuracy_gate as accuracy_gate
+@pytest.mark.parametrize("value", [0, -1, True, "5400", None, 1.5, 11700, 11701])
+def test_model_sanity_engine_ready_timeout_must_fit_recipe(value):
+    policy = yaml.safe_load(
+        (POLICY_DIR / "models/kimi-k3.1-pro-prefill.yaml").read_text()
+    )
+    policy["tiers"]["model_sanity"]["engine_ready_timeout_s"] = value
+    with pytest.raises(ppu_recipe.ValidationError, match="engine_ready_timeout_s"):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
 
-    matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
-    # Pin existing coverage and require every declared Nightly path exactly once.
-    declared = set()
-    for path in (POLICY_DIR / "models").glob("*.yaml"):
-        policy = yaml.safe_load(path.read_text())
-        if policy["hardware"] == "zhenwu_m890" and "model_sanity" in policy["tiers"]:
-            declared.add(path.stem)
-    assert {
-        "deepseek-v4-flash",
-        "deepseek-v4-flash-dp-ep",
-        "deepseek-v4-pro",
-        "deepseek-v4.1-flash",
-        "glm-5.3",
-        "glm-5.3-flash",
-        "kimi-k2.6",
-        "minimax-m3",
-        "minimax-m3-mxfp4",
-        "minimax-m3.1-flash",
-        "qwen3.8-flash-next",
-        "qwen3.8-flash-next-dp8-ep",
-        "step-5-preview",
-    } <= declared
-    assert sorted(item["key"] for item in matrix) == sorted(declared)
-    for item in matrix:
-        policy_path = ROOT / item["policy_path"]
-        recipe_path = ROOT / item["recipe_path"]
-        pol_doc = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
-        resolved = ppu_recipe.resolve_recipe(
-            recipe_path, policy_path=policy_path, tier="model_sanity"
+
+@pytest.mark.parametrize("suffix", ["prefill", "decode-ep"])
+def test_kimi_ready_timeout_only_applies_to_m890_model_sanity(suffix):
+    recipe = RECIPES_DIR / "moonshotai/Kimi-K3.1-Pro.yaml"
+    path = POLICY_DIR / f"models/kimi-k3.1-pro-{suffix}.yaml"
+    key = "VLLM_ENGINE_READY_TIMEOUT_S"
+    nightly = ppu_recipe.resolve_recipe(recipe, policy_path=path, tier="model_sanity")
+    assert nightly["server_env"][key] == "5400"
+    if suffix == "prefill":
+        golden = json.loads(
+            (GOLDENS / "accuracy_kimi_k3_1_mxfp4_890p.json").read_text()
         )
-        stages = {st["kind"]: st for st in pol_doc["tiers"]["model_sanity"]["stages"]}
-        golden_file = (
-            ROOT
-            / "tests"
-            / "e2e"
-            / "models"
-            / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], "890p")
-        )
-        assert golden_file.is_file(), (
-            f"Missing 890p golden for {item['key']}: {golden_file}"
-        )
-        golden = accuracy_gate.read_golden(golden_file)
-        assert accuracy_gate.check_golden_identity(
-            golden, chip="890p", checkpoint_tail=resolved["hf_model_id"]
-        ) == (True, None)
-        assert accuracy_gate.check_generation_config(
-            golden, stages["evalscope"]["generation"]
-        ) == (True, None)
+        assert nightly["config_digest"] == golden["serving"]["config_digest"]
+    fast = ppu_recipe.resolve_recipe(recipe, policy_path=path, tier="fast_sanity")
+    public = ppu_recipe.resolve_recipe(recipe, preset=nightly["preset"])
+    assert fast["server_env"][key] == public["server_env"][key] == "3600"
+    other = ppu_recipe.resolve_recipe(
+        recipe, policy_path=path.with_stem(path.stem + "-810e"), tier="model_sanity"
+    )
+    assert other["server_env"][key] == "3600"
 
 
 def test_long_context_presets_reject_noop_and_accept_real_override(
@@ -8908,7 +8908,11 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
         "accuracy_gate": {"method": "golden_band"},
         "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
     }
-    resolved = {"golden_model_key": "sample", "hardware": "zhenwu_m890"}
+    resolved = {
+        "golden_model_key": "sample-int8",
+        "hardware": "zhenwu_810e",
+        "golden_reference": {"golden_model_key": "sample", "chip": "890p"},
+    }
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
     golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
@@ -8919,13 +8923,19 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
     (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
     assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
     assert not ppu_recipe.model_sanity_has_accuracy_golden(
-        policy, {**resolved, "hardware": "zhenwu_810e"}
+        policy,
+        {
+            **resolved,
+            "golden_reference": {"golden_model_key": "sample", "chip": "810e"},
+        },
     )
     policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
 
-@pytest.mark.parametrize("policy_slug", ["minimax-m3", "minimax-m3-810e"])
+@pytest.mark.parametrize(
+    "policy_slug", ["minimax-m3.1-flash", "minimax-m3.1-flash-810e"]
+)
 @pytest.mark.parametrize("sigterm_phase", ["launch_return", "readiness", "cleanup"])
 def test_runner_sigterm_stops_start_new_session_server_process_group(
     tmp_path: Path, policy_slug: str, sigterm_phase: str
@@ -8957,7 +8967,7 @@ def test_runner_sigterm_stops_start_new_session_server_process_group(
             pids_file = Path(sys.argv[2])
             results_dir = Path(sys.argv[3])
             mode, sigterm_phase, policy_slug = sys.argv[4:7]
-            recipe = Path(sys.argv[1]) / "recipes/models/MiniMaxAI/MiniMax-M3.yaml"
+            recipe = Path(sys.argv[1]) / "recipes/models/MiniMaxAI/MiniMax-M3.1-Flash.yaml"
             policy = Path(sys.argv[1]) / "tests/ppu/policy/models" / (policy_slug + ".yaml")
             ready_file = pids_file.with_suffix(".ready")
             cleanup_file = pids_file.with_suffix(".cleanup")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise Model Sanity topology and supervision without enrolling new policies."""
+"""Exercise Model Sanity topology and supervision."""
 
 import signal
 import threading
@@ -122,7 +122,7 @@ def test_single_node_missing_dataset_fails_before_launch(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="GSM8K_DATASET_PATH"):
         runner.run_model_sanity(
             recipe_path=recipe.DEFAULT_RECIPES_ROOT / "zai-org/GLM-5.3.yaml",
-            policy_path=recipe.DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml",
+            policy_path=recipe.DEFAULT_POLICY_ROOT / "models/glm-5.3-decode.yaml",
             results_dir=tmp_path,
             parser_mode="skip",
         )
@@ -184,8 +184,7 @@ def test_multinode_setup_counts_against_recipe_budget(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError, match="setup exhausted"):
         runner.run_model_sanity(
             recipe_path=recipe.DEFAULT_RECIPES_ROOT / "zai-org/GLM-5.3.yaml",
-            policy_path=recipe.DEFAULT_POLICY_ROOT / "models/glm-5.3.yaml",
-            preset="decode_ep",
+            policy_path=recipe.DEFAULT_POLICY_ROOT / "models/glm-5.3-decode-ep.yaml",
             results_dir=tmp_path,
             parser_mode="skip",
         )

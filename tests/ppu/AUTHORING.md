@@ -215,8 +215,7 @@ CI runners. Promotion follows three tiers:
    The Fast Sanity selector supports single-node jobs on Zhenwu M890 (up to
    8 devices) and Zhenwu 810E (up to 16). On M890 it also accepts `multi_node`
    and `multi_node_ep` with internal load balancing, 2–4 nodes and at most
-   8 devices per node. Keep `pd_disagg` static-only. Nightly Model Sanity
-   still requires a single node.
+   8 devices per node. Keep `pd_disagg` static-only.
 
    **Qualifying a multi-node preset.** Select the existing preset in a Fast
    Sanity policy. For example, Kimi-K3.1-Pro `prefill` needs 2 × 8 devices and
@@ -249,13 +248,39 @@ CI runners. Promotion follows three tiers:
    and receipt of the first result. If synchronization fails, rank 0 records
    the failed attempt and retains available worker logs without retrying.
 
-3. **Tier 3 — Nightly `model_sanity` (One GSM8K gate per ready mainline precision)**
-   Maintain one full-dataset GSM8K + micro-E2E `model_sanity` policy per ready
-   mainline checkpoint (quantized or `bf16`, with a reviewed golden under
-   `tests/e2e/models/_golden/`). An 810E trial without a reviewed golden can
-   produce a candidate from a successful full-dataset evaluation, but the
-   accuracy gate stays failing until a human reviews and promotes it. Do **not**
-   duplicate Nightly GSM8K runs for serving-parameter tuning presets.
+3. **Tier 3 — Nightly `model_sanity`**
+
+   [RFC #822](https://github.com/vllm-project/vllm-sail/issues/822) defines
+   28 hardware, model, precision and parallelism combinations. DeepSeek-V4-Pro
+   TP8 and GLM-5.3-Flash TP2 each exercise both baseline and MTP decoding.
+   Scheduled Nightly runs 23 M890 policies and 7 810E policies. On a PR,
+   `/ci run nightly all` selects all 23 M890 policies, including five
+   multi-node jobs. Request 810E policies by name.
+
+   Each job uses real weights and one server for the chat probe, full GSM8K
+   (1,319 questions) and the throughput guard at concurrency 1 and 16. Use
+   the same preset and enabled cache for all stages. The 810E W8A8 TP8
+   DeepSeek-V4.1-Flash `decode_nographs` preset runs eager with auto KV dtype.
+   Keep graph execution enabled for the other policies.
+
+   M890 multi-node jobs use 2 × 8 or 4 × 8 devices on one rack. Both 810E
+   multi-node jobs use 2 × 16 on one segment. Rank 0 owns evaluation,
+   benchmarking and result export. Other ranks run headless. Validate
+   each layout separately, including offline loading of any draft weights.
+
+   Use one [GSM8K reference](../e2e/models/_golden/README.md) per canonical
+   Recipe `model_id` across chips, quantizations and parallel layouts.
+   The source is the default M890 variant unless the model has an explicit
+   entry in `_MODEL_SANITY_GOLDEN_SOURCES`. Verify the source checkpoint,
+   use matching sampling settings and preserve the ±0.02 accuracy band.
+   Capture the reference on the designated source variant and chip.
+   A full evaluation without a golden can export a candidate for review.
+   The accuracy gate stays red until the approved golden is committed.
+
+   Use `tiers.model_sanity.engine_ready_timeout_s` only when real-weight
+   startup needs extra time. Keep the positive integer below the Recipe
+   budget in seconds. Both M890 Kimi-K3.1-Pro layouts use 5400 seconds.
+   This override leaves the public Recipe and Fast Sanity unchanged.
 
    Use `tiers.model_sanity.scheduling` only for exceptions. Nightly orders
    each hardware lane by descending `priority` (0–999, default 0) and keeps
@@ -266,7 +291,7 @@ CI runners. Promotion follows three tiers:
    On 810E the workflow temporarily overrides the queue limit to 480 minutes
    after policy validation, including for older release matrices. It preserves
    each model's execution and Recipe limits. See the
-   [MiniMax M3 810E policy](policy/models/minimax-m3-810e.yaml) for an example.
+   [MiniMax M3.1 Flash 810E policy](policy/models/minimax-m3.1-flash-810e.yaml) for an example.
 
 ## 6. Reference Exemplar & Local Verification
 

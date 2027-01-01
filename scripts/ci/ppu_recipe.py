@@ -3761,6 +3761,34 @@ def _effective_variant_identity(
     }
 
 
+# Nightly compares all layouts of a canonical Recipe model to one source.
+# Keep the measured chip and checkpoint on disk. Only models whose reference
+# is not the default M890 variant need an override here.
+_MODEL_SANITY_GOLDEN_SOURCES = {
+    "MiniMaxAI/MiniMax-M3": ("mxfp4_fp8", "890p"),
+    "Qwen/Qwen4-35B-A3B": ("bf16_810e", "810e"),
+}
+
+
+def _model_sanity_golden_reference(recipe: Mapping[str, Any]) -> dict[str, str]:
+    model = recipe["model"]
+    variant, chip = _MODEL_SANITY_GOLDEN_SOURCES.get(
+        model["model_id"], ("default", "890p")
+    )
+    if variant not in recipe["variants"]:
+        raise ValidationError(
+            f"{model['model_id']}: missing Model Sanity golden source variant {variant!r}"
+        )
+    source = _effective_variant_identity(
+        recipe["ppu"], model, recipe["variants"][variant]
+    )
+    return {
+        "golden_model_key": source["golden_model_key"],
+        "hf_model_id": source["hf_model_id"],
+        "chip": chip,
+    }
+
+
 def _resolve_recipe_from_doc(
     recipe: Mapping[str, Any],
     *,
@@ -4229,6 +4257,10 @@ def _resolve_recipe_from_doc(
         "layer_override": eff_layers,
         "dummy_weights": eff_dummy,
     }
+    if tier == "model_sanity":
+        # Keep the real launch identity for mounting weights, validating
+        # distributed workers and exporting candidates from new measurements.
+        result["golden_reference"] = _model_sanity_golden_reference(recipe)
     if resolved_draft_model is not None:
         result["resolved_draft_model"] = resolved_draft_model
         result["draft_hf_model_id"] = draft_hf_model_id
@@ -6658,8 +6690,8 @@ def model_sanity_has_accuracy_golden(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
-    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
-    golden = accuracy.golden_filename(resolved["golden_model_key"], chip)
+    reference = resolved["golden_reference"]
+    golden = accuracy.golden_filename(reference["golden_model_key"], reference["chip"])
     return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
 
 

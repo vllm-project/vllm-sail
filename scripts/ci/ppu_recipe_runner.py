@@ -1409,13 +1409,16 @@ def run_model_sanity(
         )
 
         chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
+        reference = resolved["golden_reference"]
         golden_file = (
             REPO_ROOT
             / "tests"
             / "e2e"
             / "models"
             / "_golden"
-            / accuracy_gate.golden_filename(resolved["golden_model_key"], chip)
+            / accuracy_gate.golden_filename(
+                reference["golden_model_key"], reference["chip"]
+            )
         )
         golden = (
             None if not golden_file.exists() else accuracy_gate.read_golden(golden_file)
@@ -1455,8 +1458,8 @@ def run_model_sanity(
                         candidate, results_dir / "gsm8k.pending-review.json"
                     )
         else:
-            ok_id, id_err = accuracy_gate.check_golden_identity(
-                golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
+            ok_id, id_err = accuracy_gate.check_model_sanity_reference(
+                golden, reference
             )
             ok_cfg, cfg_err = accuracy_gate.check_generation_config(golden, gen_cfg)
             ok_acc, acc_err = accuracy_gate.check_accuracy_golden(score, num, golden)
@@ -1554,6 +1557,7 @@ def run_model_sanity(
             "variant": resolved["variant"],
             "hf_model_id": resolved["hf_model_id"],
             "golden_model_key": resolved["golden_model_key"],
+            "golden_reference": reference,
             "preset": resolved["preset"],
             "status": "pass" if acc_ok and bench_ok else "fail",
             "parser_checked": val_report["parser_checked"],
