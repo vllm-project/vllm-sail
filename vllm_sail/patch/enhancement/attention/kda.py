@@ -10,6 +10,8 @@ branches re-checked instead of the whole layer re-copied.
 
 from __future__ import annotations
 
+import inspect
+from functools import cache
 from types import ModuleType
 
 import torch
@@ -126,6 +128,14 @@ def is_flashkda_supported(
 patch(_MODULE, "is_flashkda_supported", **_META)(is_flashkda_supported)
 
 
+@cache
+def _accepts_raw_cu_seqlens(kernel) -> bool:
+    try:
+        return "raw_cu_seqlens" in inspect.signature(kernel).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _flashkda_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -169,6 +179,16 @@ def _flashkda_prefill(
         raise NotImplementedError(
             "PLA KDA does not expose intermediate checkpoint states"
         )
+    # The V900 packed kernel needs the actual cumulative offsets on the
+    # host. Use the non-speculative batch passed by the caller, including
+    # empty sequences. Prefill runs at the eager graph break.
+    kwargs = {}
+    if (
+        cu_seqlens is not None
+        and current_platform.is_device_capability((9, 0))
+        and _accepts_raw_cu_seqlens(flashkda_fwd)
+    ):
+        kwargs["raw_cu_seqlens"] = tuple(cu_seqlens.tolist())
     B, T, H, D = q.shape
     flashkda_fwd(
         q=q.view(B * T, H, D),
@@ -184,6 +204,7 @@ def _flashkda_prefill(
         initial_state=initial_state,
         final_state=final_state,
         cu_seqlens=cu_seqlens,
+        **kwargs,
     )
     return out, final_state
 

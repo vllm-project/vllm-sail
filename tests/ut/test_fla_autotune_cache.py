@@ -237,3 +237,48 @@ def test_missing_autotuner_is_diagnosed_without_replacing_kernel(
     assert module.get_fla_overrides() == {}
     assert target.kernel is original
     assert "no triton Autotuner" in caplog.text
+
+
+@pytest.mark.parametrize("v900", [True, False])
+@pytest.mark.parametrize("cache_supported", [True, False])
+@pytest.mark.parametrize("callable_chain", [True, False])
+def test_kkt_excludes_only_the_failing_launch(
+    cache_patch, monkeypatch, v900, cache_supported, callable_chain
+):
+    module, target, triton = cache_patch
+    backend = types.ModuleType("vllm_sail.utils.deep_gemm")
+    backend.is_ppu_17 = lambda: v900
+    monkeypatch.setitem(sys.modules, backend.__name__, backend)
+
+    if not cache_supported:
+
+        def autotune(configs, key):
+            return lambda fn: Autotuner(fn, configs, key)
+
+        triton.autotune = autotune
+
+    name = "chunk_scaled_dot_kkt_fwd_kernel"
+    module._TARGETS = {target.__name__: (name,)}
+    configs = [
+        types.SimpleNamespace(kwargs={"BK": bk}, num_warps=w, num_stages=s)
+        for bk, w, s in [(32, 8, 2), (32, 8, 3), (32, 4, 2), (64, 8, 2)]
+    ]
+    original = Autotuner(lambda **kw: kw, configs, ["H", "K"])
+    chain = Heuristics(original, {})
+    if not callable_chain:
+        monkeypatch.delattr(Heuristics, "__call__")
+    setattr(target, name, chain)
+    overrides = module.get_fla_overrides()
+    assert getattr(target, name) is chain and chain.fn is original
+    if callable_chain and (cache_supported or v900):
+        tuner = overrides[f"{target.__name__}.{name}"].fn
+        assert tuner is not original
+        assert original.configs is configs and not original.cache_results
+    else:
+        assert overrides == {}
+        tuner = original
+    assert len(configs) == 4
+    expected = configs[1:] if v900 else configs
+    assert all(a is b for a, b in zip(tuner.configs, expected, strict=True))
+    assert tuner.cache_results is cache_supported
+    assert tuner.keys is original.keys

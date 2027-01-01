@@ -152,6 +152,7 @@ def _build_stub_vllm(
         DEEPGEMM_MXFP4 = "DEEPGEMM_MXFP4"
         PPU_DEEPGEMM_MXFP4 = "PPU_DEEPGEMM_MXFP4"
         BATCHED_PPU_DEEPGEMM_MXFP4 = "BATCHED_PPU_DEEPGEMM_MXFP4"
+        PPU_DEEPGEMM_MXFP4_MXFP8 = "PPU_DEEPGEMM_MXFP4_MXFP8"
 
     kMxfp4Dynamic = object()
 
@@ -680,8 +681,9 @@ def test_oracle_make_quant_config_ppu_branch(
 
 
 @pytest.mark.requires_runtime
+@pytest.mark.parametrize("native_mx", [False, True])
 def test_oracle_convert_weights_preprocesses_scales(
-    monkeypatch: pytest.MonkeyPatch, mxfp4_module
+    monkeypatch: pytest.MonkeyPatch, mxfp4_module, native_mx
 ) -> None:
     torch = pytest.importorskip("torch")
 
@@ -694,6 +696,15 @@ def test_oracle_convert_weights_preprocesses_scales(
     deep_gemm = types.ModuleType("deep_gemm")
     deep_gemm.preprocess_mxfp4_scales = preprocess_mxfp4_scales  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "deep_gemm", deep_gemm)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_sail.utils.deep_gemm",
+        SimpleNamespace(
+            is_ppu_17=lambda: native_mx,
+            dg_has_renamed_entries=lambda: native_mx,
+            mxfp4_scales_to_ppu17_packed=lambda scale, weight: scale * 2,
+        ),
+    )
 
     mxfp4_module.install()
     oracle = modules["oracle"]
@@ -701,7 +712,9 @@ def test_oracle_convert_weights_preprocesses_scales(
     w1s = torch.zeros(2)
     w2s = torch.ones(2)
     result = oracle.convert_weight_to_mxfp4_moe_kernel_format(
-        oracle.Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4,
+        oracle.Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4_MXFP8
+        if native_mx
+        else oracle.Mxfp4MoeBackend.BATCHED_PPU_DEEPGEMM_MXFP4,
         object(),
         object(),
         "w1",
@@ -712,7 +725,9 @@ def test_oracle_convert_weights_preprocesses_scales(
         torch.ones(2),
     )
     assert len(state.preprocessed) == 2
-    assert torch.equal(result[2], w1s + 1)
+    factor = 2 if native_mx else 1
+    assert torch.equal(result[2], (w1s + 1) * factor)
+    assert torch.equal(result[3], (w2s + 1) * factor)
     assert result[4].dtype == torch.float32
     assert state.upstream_convert == []
 
@@ -749,6 +764,56 @@ def test_oracle_round_up_sizes_32_on_ppu_backends(
         "DEEPGEMM_MXFP4", 2881, 2881
     ) == (2881, 2881)
     assert state.upstream_round_up == [("DEEPGEMM_MXFP4", 2881, 2881)]
+
+
+@pytest.mark.parametrize(
+    "k,columns,expected",
+    [(256, 8, 8), (288, 10, 9), (384, 12, 12), (288, 12, 12)],
+)
+def test_ppu17_strips_only_the_unpaired_scale_byte(k, columns, expected):
+    class Raw:
+        dtype = "uint16"
+
+        def __init__(self, size):
+            self.shape = (4, 5120, size)
+
+        def contiguous(self):
+            return self
+
+        def view(self, dtype):
+            assert dtype == "uint8"
+            return self
+
+        def __getitem__(self, key):
+            assert key[0] is Ellipsis
+            return Raw(key[1].stop)
+
+    def transform(sf, n, logical_k, recipe, *, num_groups):
+        assert (n, logical_k, recipe, num_groups) == (5120, k, (1, 32), 4)
+        return sf.shape[-1]
+
+    dg = SimpleNamespace(transform_sf_into_required_layout=transform)
+    source = "vllm_sail/utils/deep_gemm.py"
+    namespace = {
+        "_lazy_init": lambda: None,
+        "importlib": SimpleNamespace(import_module=lambda _: dg),
+        "torch": SimpleNamespace(uint8="uint8", uint16="uint16"),
+        "_mxfp4_e8m0_scales_to_fp32": lambda raw: raw,
+    }
+    namespace["_decode_mxfp4_scale_pairs"] = function(
+        source, "_decode_mxfp4_scale_pairs", namespace
+    )
+    pack = function(source, "mxfp4_scales_to_ppu17_packed", namespace)
+    direct = function(source, "_ppu17_unified_fp4_operands", namespace)
+    weight = SimpleNamespace(dtype="int8", shape=(4, 5120, k // 2))
+    activation = SimpleNamespace(dtype="int8", shape=(7, k // 2))
+    assert pack(Raw(columns), weight) == expected
+    (_, a_sf), (_, b_sf) = direct((activation, Raw(columns)), (weight, Raw(columns)))
+    assert a_sf.shape[-1] == b_sf.shape[-1] == expected
+    raw = SimpleNamespace(dtype="uint8")
+    packed = SimpleNamespace(dtype="int32")
+    (_, a_sf), (_, b_sf) = direct((activation, raw), (weight, packed))
+    assert a_sf is raw and b_sf is packed
 
 
 def test_weight_conversion_preserves_experts_and_activation_keys():
@@ -795,6 +860,9 @@ def test_deepseek_v4_mxfp4_selector_preserves_activation_mode(
             kMxfp4Dynamic="mxfp4",
             select_mxfp4_moe_backend=lambda config, activation_key: activation_key,
         ),
+        "_use_native_situ": function(
+            "vllm_sail/registry/moe_backends/mxfp4.py", "_use_native_situ", {}
+        ),
         "_upstream_select_deepseek_v4": lambda config: "upstream",
     }
     fn = function(
@@ -838,3 +906,130 @@ def test_replacements_accept_upstream_keywords(
     assert_accepts_upstream_keywords(
         local, local_name, upstream_source_root, upstream, upstream_name
     )
+
+
+@pytest.mark.parametrize(
+    "backend", ["auto", "ppu_deep_gemm_w4a16", "ppu_deep_gemm_w4a8"]
+)
+def test_native_situ_selection(monkeypatch, backend):
+    path = "vllm_sail/registry/moe_backends/mxfp4.py"
+    dg = SimpleNamespace(
+        is_ppu_17=lambda: True,
+        is_deep_gemm_supported=lambda: True,
+        dg_has_renamed_entries=lambda: True,
+    )
+    monkeypatch.setitem(sys.modules, "vllm_sail.utils.deep_gemm", dg)
+    platform = SimpleNamespace(is_ppu=lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "vllm.platforms", SimpleNamespace(current_platform=platform)
+    )
+    warnings = []
+    logger = SimpleNamespace(warning_once=warnings.append)
+    monkeypatch.setitem(
+        sys.modules, "vllm.logger", SimpleNamespace(init_logger=lambda _: logger)
+    )
+    oracle = SimpleNamespace(
+        kMxfp8Dynamic="mx8",
+        select_mxfp4_moe_backend=lambda config, activation_key: (
+            config.moe_backend,
+            activation_key,
+        ),
+    )
+    enabled = function(path, "_use_native_situ", {})
+    select = function(
+        path,
+        "select_deepseek_v4_mxfp4_moe_backend",
+        {"oracle": oracle, "_use_native_situ": enabled},
+    )
+    config = SimpleNamespace(
+        moe_backend=backend,
+        activation=SimpleNamespace(value="situ"),
+        use_batched_activation_format=False,
+    )
+    assert select(config) == ("ppu_deep_gemm_w4a8", "mx8")
+    assert config.moe_backend == backend
+    assert bool(warnings) == (backend == "ppu_deep_gemm_w4a16")
+    config.use_batched_activation_format = True
+    assert not enabled(config)
+    config.use_batched_activation_format = False
+    dg.dg_has_renamed_entries = lambda: False
+    assert not enabled(config)
+    dg.dg_has_renamed_entries = lambda: True
+    dg.is_ppu_17 = lambda: False
+    assert not enabled(config)
+
+
+@pytest.mark.parametrize("error", [None, ValueError, NotImplementedError])
+def test_native_situ_auto_fallback(modules, error):
+    path = "vllm_sail/registry/moe_backends/mxfp4.py"
+    modules(
+        "vllm_sail.utils.deep_gemm",
+        is_ppu_17=lambda: True,
+        is_deep_gemm_supported=lambda: error is not None,
+        dg_has_renamed_entries=lambda: True,
+    )
+    modules("vllm.platforms", current_platform=_Platform)
+    warnings = []
+    logger = SimpleNamespace(warning_once=warnings.append)
+    modules("vllm.logger", init_logger=lambda _: logger)
+    config = SimpleNamespace(
+        moe_backend="auto",
+        activation=SimpleNamespace(value="situ"),
+        use_batched_activation_format=False,
+        has_bias=True,
+    )
+    calls = []
+
+    def select(candidate, activation_key):
+        calls.append((candidate.moe_backend, activation_key))
+        if candidate.moe_backend == "ppu_deep_gemm_w4a8":
+            assert candidate.has_bias and error is not None
+            raise error("unsupported expert bias")
+        assert candidate is config
+        return "portable"
+
+    namespace = {
+        "oracle": SimpleNamespace(
+            kMxfp8Dynamic="mx8", kMxfp4Dynamic="mx4", select_mxfp4_moe_backend=select
+        )
+    }
+    function(path, "_use_native_situ", namespace)
+    choose = function(path, "select_deepseek_v4_mxfp4_moe_backend", namespace)
+    assert choose(config) == "portable"
+    assert config.moe_backend == "auto"
+    expected = [("ppu_deep_gemm_w4a8", "mx8")] if error else []
+    assert calls == [*expected, ("auto", "mx4")]
+    if error:
+        for backend in ("ppu_deep_gemm_w4a8", "ppu_deep_gemm_w4a16"):
+            config.moe_backend = backend
+            with pytest.raises(error, match="unsupported expert bias"):
+                choose(config)
+            assert config.moe_backend == backend
+    assert not warnings
+
+
+def test_native_mx_quant_config_and_weight_conversion(modules, mxfp4_module):
+    backend = object()
+    modules(
+        "vllm.model_executor.layers.fused_moe.oracle.mxfp4",
+        Mxfp4MoeBackend=SimpleNamespace(PPU_DEEPGEMM_MXFP4_MXFP8=backend),
+    )
+    modules(
+        "vllm.model_executor.layers.fused_moe.config",
+        mxfp4_mxfp8_moe_quant_config=lambda **kwargs: kwargs,
+    )
+    namespace = {
+        "_ppu_backends": mxfp4_module._ppu_backends,
+        "_convert_ppu_weights": lambda *args: args,
+    }
+    make = function(MODULE_PATH, "install._make_quant_config", namespace)
+    assert make(backend, "s1", "s2") == {
+        "w1_scale": "s1",
+        "w2_scale": "s2",
+        "is_scale_swizzled": False,
+    }
+    weights = ("w1", "w2", "s1", "s2", None, None)
+    convert = function(MODULE_PATH, "install._convert_weight", namespace)
+    convert_gpt = function(MODULE_PATH, "install._convert_gpt_oss_weight", namespace)
+    assert convert(backend, object(), object(), *weights) == weights
+    assert convert_gpt(backend, object(), *weights) == weights

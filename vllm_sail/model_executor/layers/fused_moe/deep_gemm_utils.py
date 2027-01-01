@@ -21,6 +21,25 @@ from vllm_sail.utils.deep_gemm import (
 logger = init_logger(__name__)
 
 
+def check_bf16_moe_alignment(moe_config, weight_key, activation_key):
+    # The down projection consumes the local shard after activation.
+    if (
+        weight_key is None
+        and activation_key is None
+        and moe_config.in_dtype == torch.bfloat16
+        and is_ppu_17()
+        and (
+            moe_config.hidden_dim % 64
+            or moe_config.intermediate_size_per_partition % 64
+        )
+    ):
+        return (
+            False,
+            "V900 BF16 MoE requires both local GEMM K dimensions divisible by 64",
+        )
+    return True, None
+
+
 def prepare_ppu_fp8_weights(
     layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
 ):
@@ -460,6 +479,8 @@ def deepgemm_moe_permute(
     aq_out: torch.Tensor | None = None,
     is_block_wise_quant: bool = True,
     is_channel_wise_quant: bool = False,
+    *,
+    row_alignment: int | None = None,
 ):
     assert aq.ndim == 2
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
@@ -475,6 +496,10 @@ def deepgemm_moe_permute(
     block_m, block_k = get_mk_alignment_for_contiguous_layout(
         is_blockwise=is_block_wise_quant, is_mxfp4=is_mxfp4
     )
+
+    if row_alignment is not None:
+        assert row_alignment > 0 and row_alignment % block_m == 0
+        block_m = row_alignment
 
     M_sum = compute_aligned_M(
         M=topk_ids.size(0),

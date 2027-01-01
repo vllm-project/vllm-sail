@@ -56,6 +56,7 @@ def experts():
         mk=NS(FusedMoEExperts=Base),
         torch=NS(bfloat16="bf16", int8="int8"),
         MoEActivation=Activation,
+        check_bf16_moe_alignment=lambda *_: (True, None),
         _resize_cache=lambda buffer, shape: Tensor(shape, buffer),
         bf16_m_grouped_gemm_nt_masked=gemm,
         silu_mul_deep_gemm=legacy,

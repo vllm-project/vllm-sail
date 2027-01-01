@@ -7,10 +7,10 @@ modules. This enables Triton's disk cache of tuning results, in addition to
 its normal process-local cache.
 
 The plugin rebuilds each Autotuner through the live ``triton.autotune`` API
-with the same configuration plus ``cache_results=True`` and retains any
-surrounding Heuristics wrappers. On builds with non-callable decorator
-chains the dispatcher would hide the inner tuner. Apply the accepted cache
-setting to the original tuner in that case to preserve every reference.
+with disk caching when available. On V900 the KKT tuner also excludes one
+launch that the PPU compiler cannot lower. On builds with non-callable
+decorator chains the dispatcher would hide the inner tuner. Update that
+tuner in place to preserve all references and Heuristics wrappers.
 
 NOTE: this rebuild preserves the autotuner attributes it can read off the
 object (``key``, ``prune_configs_by``, ``reset_to_zero``, ``restore_value``,
@@ -104,8 +104,26 @@ def _autotuner_chain(kernel):
     return wrappers, kernel
 
 
-def _with_cache_results(tuner):
-    """Rebuild ``tuner`` with identical settings plus cache_results=True.
+def _supported_configs(kernel_name, configs):
+    if kernel_name != "chunk_scaled_dot_kkt_fwd_kernel":
+        return configs
+
+    from vllm_sail.utils.deep_gemm import is_ppu_17
+
+    if not is_ppu_17():
+        return configs
+    # The BF16 self-dot in KKT fails in llvm-irformatter for this launch.
+    # Keep the original config objects, order and all other tuning choices.
+    allowed = [
+        c
+        for c in configs
+        if (c.kwargs.get("BK"), c.num_warps, c.num_stages) != (32, 8, 2)
+    ]
+    return allowed if len(allowed) != len(configs) else configs
+
+
+def _with_cache_results(tuner, configs):
+    """Rebuild the tuner with supported configurations and optional caching.
 
     PPU triton builds expose a different ``autotune`` signature than
     upstream Triton (required positionals, no ``cache_results``), so the
@@ -150,9 +168,11 @@ def _with_cache_results(tuner):
         return has_varkw or name in params
 
     kwargs = {name: value for name, value in preserved.items() if accepted(name)}
+    if configs is not tuner.configs:
+        kwargs["configs"] = configs
     if accepted("cache_results"):
         kwargs["cache_results"] = True
-    else:
+    elif configs is tuner.configs:
         logger.warning(
             "vllm-sail: this triton autotune() has no cache_results parameter; "
             "skipping the FLA autotune cache patch."
@@ -198,8 +218,15 @@ def get_fla_overrides() -> dict:
                 )
                 continue
             wrappers, tuner = chain
+            configs = _supported_configs(kernel_name, tuner.configs)
+            # Core wraps non-callable KernelInterface objects in KernelOverride,
+            # hiding .fn and .values from heuristic updates and JIT warmup.
+            # Keep all aliases and filter even if disk caching is unavailable.
+            in_place = not callable(kernel) or not hasattr(kernel, "arg_names")
+            if in_place and configs is not tuner.configs:
+                tuner.configs = configs
             try:
-                rebuilt = _with_cache_results(tuner)
+                rebuilt = _with_cache_results(tuner, configs)
             except TypeError as exc:
                 logger.warning(
                     "vllm-sail: cannot rebuild %s.%s with this triton's "
@@ -212,11 +239,7 @@ def get_fla_overrides() -> dict:
                 continue
             if rebuilt is None:
                 continue
-            # Core wraps non-callable KernelInterface objects in KernelOverride,
-            # hiding .fn and .values from heuristic updates and JIT warmup.
-            # Keep these chains (and all aliases) intact. Only propagate a
-            # cache setting accepted by this build's own autotuner.
-            if not callable(kernel) or not hasattr(kernel, "arg_names"):
+            if in_place:
                 if hasattr(tuner, "cache_results") and getattr(
                     rebuilt, "cache_results", False
                 ):

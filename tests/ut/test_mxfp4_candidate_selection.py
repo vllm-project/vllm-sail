@@ -29,6 +29,7 @@ Backend = Enum(
             "XPU",
             "PPU_DEEPGEMM_MXFP4",
             "BATCHED_PPU_DEEPGEMM_MXFP4",
+            "PPU_DEEPGEMM_MXFP4_MXFP8",
             "PPU_DEEPGEMM_MXFP4_FP8",
             "BATCHED_PPU_DEEPGEMM_MXFP4_FP8",
             "PPU_DEEPGEMM_MXFP4_BF16",
@@ -109,7 +110,7 @@ def selection(
         "kFp8StaticTensorSym": "fp8",
         "kMxfp4Dynamic": "mxfp4",
         "envs": NS(VLLM_B12X_MOE_FP4_FORCE_A16=False, VLLM_STRICT_QUANT_SCHEME=False),
-        "oracle": NS(kMxfp4Dynamic="mxfp4"),
+        "oracle": NS(kMxfp4Dynamic="mxfp4", kMxfp8Dynamic="mxfp8"),
         "map_mxfp4_backend": map_backend,
         "backend_to_kernel_cls": lambda backend: [kernel(backend)],
         # The auto path reads the patched priority list; expanding the
@@ -424,3 +425,17 @@ def real_oracle_source(monkeypatch, upstream_source_root, modules):
             extend_enum(enum, member.name, member.value)
     monkeypatch.setattr(sys.modules[__name__], "Backend", enum)
     return path
+
+
+@pytest.mark.upstream_source
+def test_native_mxfp8_keeps_grouped_activation(real_oracle_source):
+    native = Backend.PPU_DEEPGEMM_MXFP4_MXFP8
+    (backend, _), calls, warnings, fmt = selection(
+        [native, Backend.PPU_DEEPGEMM_MXFP4_FP8],
+        requested="mxfp8",
+        explicit=True,
+        upstream=real_oracle_source,
+    )
+    assert backend is native
+    assert calls == [(native, "weights", "mxfp8", fmt)]
+    assert not warnings

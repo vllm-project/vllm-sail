@@ -45,6 +45,68 @@ def _load_attention(modules, upstream=object, metadata=None, ppu=True):
     return load_patch("vllm_sail/models/deepseek_v41/flashmla.py")
 
 
+@pytest.mark.parametrize("ppu", [True, False])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_prefill_padding_across_upstream_versions(modules, ppu, legacy):
+    class Upstream:
+        def __init__(self):
+            self.padded_heads = 64
+            if legacy:
+                self._prefill_num_heads = 8
+
+    module = _load_attention(modules, Upstream, ppu=ppu)
+    attn = module.DeepseekV41FlashMLAAttention()
+    if legacy:
+        assert attn._prefill_num_heads == (64 if ppu else 8)
+    else:
+        assert not hasattr(attn, "_prefill_num_heads")
+
+
+def test_tiled_prefill_uses_full_buffers_without_legacy_head_count(modules):
+    module = _load_attention(modules)
+    attn = module.DeepseekV41FlashMLAAttention()
+    q, out, sink = object(), object(), object()
+    calls = []
+
+    class Rows:
+        shape = (3, 8)
+
+        def __getitem__(self, rows):
+            return self
+
+        def unsqueeze(self, dim):
+            return self
+
+        def copy_(self, value):
+            assert value is out
+
+    hidden = Rows()
+    module.torch.Tensor = Rows
+    module.torch.empty_like = lambda x: out if x is q else Rows()
+    module.torch.ops = SimpleNamespace(
+        _C=SimpleNamespace(fused_deepseek_v4_kv_rope_insert=lambda *args: None)
+    )
+    module.mla.flash_mla_sparse_fwd = lambda **kw: calls.append(kw)
+    attn._run_parallel_input_projections = lambda x: (x, None, None)
+    attn._split_qkv_and_norm = lambda x: (x, None, x)
+    attn.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache=object())
+    attn.rotary_emb = SimpleNamespace(cos_sin_cache=object())
+    attn.compressor = attn.indexer = attn.compressed_cache_prefix = None
+    attn.compress_ratio = 0
+    attn.scale = 1.0
+    attn.attn_sink = sink
+    attn._tile_query = lambda *args: q
+    attn._prefill_groups = lambda *args: [(0, 3, object(), Rows(), [1, 2, 3])]
+    attn._o_proj = lambda x, positions: x
+    swa = SimpleNamespace(
+        slot_mapping=[0, 1, 2], block_size=64, num_decode_tokens=0, num_prefill_tokens=3
+    )
+    attn._stream_attention([0, 1, 2], hidden, {"swa": swa}, limit=2)
+    assert [call["topk_length"] for call in calls] == [[1, 2], [3]]
+    for call in calls:
+        assert (call["q"], call["attn_sink"], call["out"]) == (q, sink, out)
+
+
 @pytest.mark.parametrize("extra", [{}, {"pcp_partitioned": False}])
 def test_query_tiles_preserve_metadata_without_duplicate_kv_writes(modules, extra):
     module = _load_attention(modules)

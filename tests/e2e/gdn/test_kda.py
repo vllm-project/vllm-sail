@@ -807,6 +807,14 @@ def test_flashkda_correctness(production_wrapper):
         assert returned_out is actual_out
         assert returned_state is actual_state
     elif is_ppu(current_platform) and envs.VLLM_PPU_USE_PLA:
+        # Exercise the packed direct API with the same two sequence boundaries
+        # as the recurrent reference, independently of the production wrapper.
+        kwargs = {}
+        if current_platform.is_device_capability((9, 0)):
+            import inspect
+
+            if "raw_cu_seqlens" in inspect.signature(flashkda_fwd).parameters:
+                kwargs["raw_cu_seqlens"] = tuple(cu_seqlens.tolist())
         flashkda_fwd(
             q.view(B * T, H, D),
             k.view(B * T, H, D),
@@ -821,6 +829,7 @@ def test_flashkda_correctness(production_wrapper):
             initial_state=initial_state,
             final_state=actual_state,
             cu_seqlens=cu_seqlens,
+            **kwargs,
         )
     else:
         workspace = torch.empty(

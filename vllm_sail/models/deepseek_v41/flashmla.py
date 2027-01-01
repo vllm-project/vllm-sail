@@ -2,6 +2,7 @@
 """Preserve V4.1 cache sharing, projection precision and initialized PPU padding."""
 
 from copy import copy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -36,6 +37,24 @@ def _query_only_swa(swa):
     return query_swa
 
 
+def _kernel_page_spec(spec, backend):
+    if spec is None or not is_ppu(current_platform):
+        return spec
+    # Split interleaved pages before grouping only for a fixed kernel size.
+    sizes = backend.get_supported_kernel_block_sizes(spec)
+    if len(sizes) != 1:
+        return spec
+    size = sizes[0]
+    if (
+        isinstance(size, int)
+        and not isinstance(size, bool)
+        and 0 < size < spec.block_size
+        and spec.block_size % size == 0
+    ):
+        return replace(spec, block_size=size, page_size_padded=None)
+    return spec
+
+
 class PPUDeepseekV41FlashMLABackend(DeepseekV4FlashMLABackend):
     @classmethod
     def supports_compute_capability(cls, capability):
@@ -49,8 +68,17 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
 
     backend_cls = PPUDeepseekV41FlashMLABackend
 
+    def get_compressed_kv_cache_spec(self, vllm_config):
+        return _kernel_page_spec(
+            super().get_compressed_kv_cache_spec(vllm_config), self.backend_cls
+        )
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        # Older vLLM slices prefill to the live SM90 heads. Keep the full
+        # output stride on PPU so contiguous() cannot redirect writes.
+        if is_ppu(current_platform) and hasattr(self, "_prefill_num_heads"):
+            self._prefill_num_heads = self.padded_heads
         # DeepseekV41ForCausalLM publishes the PPU W8A8 decision before building
         # layers; snapshot it like the PPU V4 recipe instead of re-deriving it.
         self._ppu_int8 = int8_w8a8_enabled()
@@ -73,6 +101,13 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         if is_ppu(current_platform):
+            # V900 cannot use the smaller SM90 sparse decode kernels.
+            if current_platform.is_device_capability_family(90):
+                if num_heads > 128:
+                    raise ValueError(
+                        f"V900 FlashMLA supports at most 128 heads, got {num_heads}"
+                    )
+                return 64 if num_heads <= 64 else 128
             return PPUV4FlashMLAAttention.get_padded_num_q_heads(num_heads)
         return super().get_padded_num_q_heads(num_heads)
 
@@ -95,11 +130,13 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
     def _o_proj(self, o, positions):
         if not is_ppu(current_platform):
             return super()._o_proj(o, positions)
+        # Projection weights cover only the local heads, excluding decode padding.
+        o = o[:, : self.n_local_heads]
         if self._ppu_int8 and self.wo_a.weight.dtype == torch.int8:
             from vllm_sail.models.deepseek_v4.ops.o_proj import deep_gemm_int8_o_proj
 
             return deep_gemm_int8_o_proj(
-                o[:, : self.n_local_heads],
+                o,
                 positions,
                 self.rotary_emb.cos_sin_cache,
                 self.wo_a,
@@ -246,15 +283,14 @@ class DeepseekV41FlashMLAAttention(UpstreamFlashMLAAttention):
                     local = slice(i - begin, stop - begin)
                     q = self._tile_query(qr, kv, positions, rows, query_meta)
                     out = torch.empty_like(q)
-                    heads = self._prefill_num_heads
                     mla.flash_mla_sparse_fwd(
-                        q=q[:, :heads],
+                        q=q,
                         kv=cache,
                         indices=indices[local].unsqueeze(1),
                         sm_scale=self.scale,
-                        attn_sink=self.attn_sink[:heads],
+                        attn_sink=self.attn_sink,
                         topk_length=lengths[local],
-                        out=out[:, :heads],
+                        out=out,
                     )
                     result[rows].copy_(self._o_proj(out, positions[rows]))
                     del q, out

@@ -25,6 +25,9 @@ from vllm.models.kimi_k3.nvidia.latent_moe_runner import (
     LatentMoERunner,
     LatentTailTier,
 )
+from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
+    _low_latency_table as _upstream_low_latency_table,
+)
 from vllm.models.kimi_k3.nvidia.model import KimiRoutedOutputTransform
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
@@ -195,3 +198,19 @@ def from_spec(cls, spec):
             if f.init and f.name in accepted
         }
     )
+
+
+@patch(
+    "vllm.models.kimi_k3.nvidia.low_latency_gemm",
+    "_low_latency_table",
+    reason=(
+        "The CUDA projection plans select CuTe or dsv3_fused_a_gemm for small "
+        "batches. Neither kernel is available on PPU. Let the layer use its "
+        "normal linear method during initialization and dynamic dispatch."
+    ),
+    remove_when="Upstream gates projection plans on platform kernel availability.",
+)
+def _low_latency_table():
+    if is_ppu(current_platform):
+        return None
+    return _upstream_low_latency_table()

@@ -79,6 +79,19 @@ def _resolve_sail_cuda_pla_prefill() -> None:
         try:
             from pla.prefill.flashqla import chunk_gated_delta_rule_fwd
             from pla.prefill.flashqla.ops import SUPPORTED_HEAD_CONFIGS
+        except RuntimeError as exc:
+            # Some PLA builds expose decode on more devices than FlashQLA.
+            # Only treat a missing prefill generation as an optional backend.
+            if not str(exc).startswith(
+                "pla.prefill.flashqla's _C facade does not support "
+            ):
+                raise
+            logger.warning_once(
+                "PLA FlashQLA does not support this device. "
+                "Using Triton/FLA for GDN prefill."
+            )
+            _resolved = True
+            return
         except ImportError:
             logger.warning_once(
                 "VLLM_SAIL_USE_PLA is enabled but the PPU `pla` prefill package "

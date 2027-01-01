@@ -19,10 +19,30 @@ kda_constructor = _kda_constructor
 
 
 @pytest.mark.parametrize("num_heads", [12, 24])
-def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("error", [None, TypeError, ValueError])
+def test_pla_prefill_preserves_caller_buffers(
+    monkeypatch, kda_constructor, num_heads, native, error
+):
     calls = []
     pla = ModuleType("pla.prefill.flashkdapro")
-    pla.flashkda_fwd = lambda **kw: calls.append(kw)
+
+    def forward(*, raw_cu_seqlens=None, **kw):
+        calls.append(dict(kw, raw_cu_seqlens=raw_cu_seqlens))
+
+    probes = []
+
+    class Kernel:
+        @property
+        def __signature__(self):
+            probes.append(self)
+            if error:
+                raise error("no native signature")
+            return inspect.signature(forward)
+
+        __call__ = staticmethod(forward)
+
+    pla.flashkda_fwd = Kernel()
     monkeypatch.setitem(sys.modules, pla.__name__, pla)
     monkeypatch.setenv("VLLM_SAIL_USE_PLA", "1")
 
@@ -38,18 +58,21 @@ def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
         def view(self, *shape):
             return SimpleNamespace(shape=shape)
 
-    namespace = {
-        "current_platform": SimpleNamespace(is_ppu=lambda: True),
-        "ppu_envs": SimpleNamespace(VLLM_SAIL_USE_PLA=True),
-        "logger": SimpleNamespace(info_once=lambda *args: None),
-    }
-    fn = function(
-        "vllm_sail/patch/enhancement/attention/kda.py", "_flashkda_prefill", namespace
-    )
+    fn = kda_constructor().provider._flashkda_prefill
+    platform = sys.modules["vllm.platforms"].current_platform
+    platform.is_device_capability = lambda cap: native and cap == (9, 0)
     tensors = [Tensor() for _ in range(12)]
     q, k, v, g, beta, a, initial, seq, out, final, workspace, checkpoint = tensors
+    seq.tolist = lambda: [0, 2, 2, 5]
     bias = Bias()
-    result = fn(q, k, v, g, beta, a, bias, -5.0, initial, seq, out, final, workspace)
+    for _ in range(2):
+        result = fn(
+            q, k, v, g, beta, a, bias, -5.0, initial, seq, out, final, workspace
+        )
+    assert len(probes) == int(native)
+    assert calls[0]["cu_seqlens"] is seq
+    expected = (0, 2, 2, 5) if native and not error else None
+    assert [call["raw_cu_seqlens"] for call in calls] == [expected, expected]
     assert result == (out, final)
     assert calls[0]["out"] is out and calls[0]["final_state"] is final
     assert calls[0]["dt_bias"].shape == (num_heads, 128)
@@ -71,7 +94,7 @@ def test_pla_prefill_preserves_caller_buffers(monkeypatch, num_heads):
             workspace,
             checkpoint_state=checkpoint,
         )
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])

@@ -73,7 +73,6 @@ EXPECTED_MODULES = {
     "llama4",
     "minimax_m3",
     "minimax_m3_msa",
-    "minimax_m3_ops",
     "moe_marlin_gate",
     "prefill_eplb",
     "qwen3_fused_quant",
@@ -400,6 +399,7 @@ _EXPECTED_TARGETS = {
     ),
     ("vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner._select_tail_tier"),
     "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner.__init__",
+    "vllm.models.kimi_k3.nvidia.low_latency_gemm._low_latency_table",
     "vllm.models.kimi_k3.nvidia.model.KimiRoutedOutputTransform.forward",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_k_norm_quant_insert",
     "vllm.models.kimi_k3.nvidia.ops.dsa_indexer.indexer_q_quant_fold_weights",
@@ -3699,3 +3699,21 @@ def test_step5_soft_fp8_imports_with_triton_placeholder_and_real_libdevice(
     result = json.loads(proc.stdout)
     expected_libdevice = "REAL_CUDA_LIBDEVICE" if has_extra else "PLACEHOLDER_TLDEVICE"
     assert result == {"libdevice": expected_libdevice}
+
+
+@pytest.mark.parametrize("ppu", [True, False])
+def test_kimi_low_latency_table(ppu):
+    from types import SimpleNamespace
+
+    from tests.support.source import function
+
+    table = object()
+    select = function(
+        MODELS_PATCH_DIR / "kimi_k3.py",
+        "_low_latency_table",
+        dict(
+            current_platform=SimpleNamespace(is_ppu=lambda: ppu),
+            _upstream_low_latency_table=lambda: table,
+        ),
+    )
+    assert select() is (None if ppu else table)
