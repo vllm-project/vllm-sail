@@ -21,9 +21,12 @@ _NVIDIA = "vllm.models.deepseek_v41.nvidia"
 
 def _guard_legacy_predicate(architecture: str) -> None:
     provider = f"{_NVIDIA}.specialized_decode.{architecture}"
-    # Upstream #77746 removed both providers and their dispatch paths. Check
-    # for each module before import so errors inside a present provider surface.
-    if find_spec(provider) is None:
+    # #77746 removed the providers. Wheel overlays can leave namespace-only
+    # directories behind. A real provider still has an executable module.
+    spec = find_spec(provider)
+    if spec is None or (
+        spec.origin is None and spec.submodule_search_locations is not None
+    ):
         return
     name = f"is_{architecture}"
     original = getattr(import_module(provider), name)

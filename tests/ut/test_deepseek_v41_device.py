@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+from importlib import import_module
 from importlib.machinery import ModuleSpec
 from importlib.metadata import PackageNotFoundError, distribution
 
@@ -59,6 +60,21 @@ def test_install_detects_each_legacy_decode_provider(modules, legacy):
 
     for name, provider in zip(legacy, providers, strict=True):
         assert getattr(provider, f"is_{name}")() is False
+
+
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_removed_providers_left_as_namespace_packages(modules, tmp_path, preloaded):
+    from types import SimpleNamespace as NS
+
+    prefix = "vllm.models.deepseek_v41.nvidia.specialized_decode"
+    modules(prefix, __path__=[str(tmp_path)])
+    modules("vllm.platforms", current_platform=NS(is_ppu=lambda: True))
+    for architecture in ("ampere", "hopper"):
+        (tmp_path / architecture).mkdir()
+        if preloaded:
+            import_module(f"{prefix}.{architecture}")
+
+    load_patch("vllm_sail/patch/enhancement/models/deepseek_v41_device.py")
 
 
 @pytest.mark.parametrize("ppu", [False, True])

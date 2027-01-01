@@ -16,7 +16,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from tests.support.modules import load_patch
-from tests.support.source import definition
+from tests.support.source import definition, function
 from vllm_sail import envs
 
 # The prefill module imports torch at module scope, so every test needs it.
@@ -140,10 +140,18 @@ def fp8_prefill(monkeypatch, modules):
         return out[:, :heads, :], out
 
     def _forward_fp8_kv_separate_prefill_decode(
-        self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+        self,
+        q,
+        kv_c_and_k_pe_cache,
+        topk_indices,
+        attn_metadata,
+        *,
+        return_all_lse=False,
     ):
-        upstream_separate_calls.append((self, q, topk_indices, attn_metadata))
-        return "upstream-separate", None
+        upstream_separate_calls.append(
+            (self, q, topk_indices, attn_metadata, return_all_lse)
+        )
+        return "upstream-separate", "all-lse" if return_all_lse else None
 
     class FP8SeparatePrefillDecode:
         pass
@@ -613,6 +621,113 @@ def test_separate_path_keeps_upstream_shapes_when_the_flag_is_off(fp8_prefill):
     assert not fp8_prefill.kernel_calls
     assert run.attn_out == "upstream-separate"
     assert len(fp8_prefill.upstream_separate_calls) == 1
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_all_lse_request_uses_parent_or_reports_quantized_limit(fp8_prefill, quantized):
+    fp8_prefill.backend.sail_envs = NS(**{ENV: quantized})
+    impl = fp8_prefill.impl(num_heads=64)
+    args = (object(), object(), object(), object())
+    if quantized:
+        with pytest.raises(RuntimeError, match="all-row LSE"):
+            impl._forward_fp8_kv_separate_prefill_decode(*args, return_all_lse=True)
+        assert not fp8_prefill.upstream_separate_calls
+    else:
+        result = impl._forward_fp8_kv_separate_prefill_decode(
+            *args, return_all_lse=True
+        )
+        assert result == ("upstream-separate", "all-lse")
+        assert fp8_prefill.upstream_separate_calls[0][-1] is True
+    assert not fp8_prefill.kernel_calls
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("decode_tokens", [0, 2, TOKENS])
+def test_parent_all_lse_assembles_prefill_and_dcp_decode_rows(
+    fp8_prefill, upstream_source_root, monkeypatch, decode_tokens
+):
+    """Run the pinned parent bodies with host doubles for kernels and collectives."""
+    fp8_prefill.backend.sail_envs = NS(**{ENV: False})
+    fp8_prefill.config.pcp = fp8_prefill.config.dcp = 2 if decode_tokens else 1
+    impl = fp8_prefill.impl(num_heads=64)
+    assert impl.pcp_dcp_kv_gather == bool(decode_tokens)
+    impl.prefill_padding = impl.num_heads = 64
+    impl.kv_lora_rank = 512
+    impl.index_group = None
+    impl.workspace_specs = ()
+    impl.softmax_scale = 1.0
+    q = torch.zeros(TOKENS, impl.num_heads, 576, dtype=torch.bfloat16)
+    kv = torch.zeros(2, 64, 656, dtype=torch.uint8)
+    indices = torch.zeros(TOKENS, TOPK, dtype=torch.int32)
+    fp8_metadata = fp8_prefill.fp8_metadata_class()
+    fp8_metadata.num_decodes = fp8_metadata.num_decode_tokens = decode_tokens
+    fp8_metadata.num_prefill_tokens = TOKENS - decode_tokens
+    fp8_metadata.is_shardq_local = True
+    fp8_metadata.decode = NS(kernel_metadata=object()) if decode_tokens else None
+    chunk = NS(
+        chunk_tot_seqlen=KV_ROWS,
+        tokens_slice=slice(decode_tokens, TOKENS),
+        block_table=[0],
+        workspace_starts=[0],
+    )
+    fp8_metadata.prefill = (
+        NS(chunks=[chunk], request_ids=[0], workspace_starts=[0])
+        if decode_tokens < TOKENS
+        else None
+    )
+    metadata = NS(
+        fp8_extra_metadata=fp8_metadata,
+        block_size=64,
+        req_id_per_token=torch.zeros(TOKENS, dtype=torch.int32),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+    )
+
+    def decode(query, packed, topk, meta, *, kernel_metadata):
+        assert packed is kv and meta is metadata
+        assert kernel_metadata is fp8_metadata.decode.kernel_metadata
+        assert topk.shape == (decode_tokens, TOPK)
+        shape = query.shape[:2]
+        return query.new_full((*shape, 512), 2), torch.full(shape, 12.0)
+
+    def prefill(query, workspace, topk, scale, *, topk_length, out):
+        assert workspace.dtype == torch.bfloat16
+        assert workspace.shape == (KV_ROWS, 1, 576)
+        assert topk.shape == (TOKENS - decode_tokens, 1, TOPK)
+        assert topk_length.shape == (TOKENS - decode_tokens,)
+        return out.fill_(3), None, torch.full(query.shape[:2], 13.0)
+
+    impl._forward_fp8_kv_mixed_batch = decode
+    impl._gather_prefill_chunk = lambda chunk, workspace, topk, *args: (
+        workspace,
+        topk,
+        torch.full((topk.shape[0],), 10, dtype=torch.int32),
+    )
+    upstream = fp8_prefill.upstream
+    path = upstream_source_root / UPSTREAM
+    namespace = {**vars(upstream), "torch": torch, "flash_mla_sparse_fwd": prefill}
+    function(path, "_fp8_kv_pages", namespace)
+    for name in ("_forward_fp8_kv_separate_prefill_decode", "_bf16_flash_mla_kernel"):
+        body = function(path, f"FlashMLASparseImpl.{name}", namespace)
+        monkeypatch.setattr(upstream.FlashMLASparseImpl, name, body)
+
+    output, lse = impl._forward_fp8_kv_separate_prefill_decode(
+        q, kv, indices, metadata, return_all_lse=True
+    )
+    assert output.shape == (TOKENS, impl.num_heads, 512)
+    assert output.dtype == torch.bfloat16
+    assert lse.shape == (TOKENS, impl.num_heads)
+    assert lse.dtype == torch.float32
+    assert output[:decode_tokens].eq(2).all()
+    assert output[decode_tokens:].eq(3).all()
+    assert lse[:decode_tokens].eq(12).all()
+    assert lse[decode_tokens:].eq(13).all()
+    if decode_tokens < TOKENS:
+        (gather,) = fp8_prefill.gather_calls
+        assert gather[0] is kv
+        assert gather[1].shape == (KV_ROWS, 576)
+    else:
+        assert not fp8_prefill.gather_calls
+    assert not fp8_prefill.kernel_calls
 
 
 def test_copy_is_skipped_only_when_the_kernel_owns_the_buffer(fp8_prefill):

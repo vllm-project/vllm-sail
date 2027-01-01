@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """MoE host-offload assignment and expert override dispatch, without kernels."""
 
+import ast
 import functools
 import importlib.util
 import inspect
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
 
-from tests.support.source import function
+from tests.support.source import definition, function
 
 PATCH = "vllm_sail/patch/enhancement/triton_moe.py"
 FUSED = "vllm/model_executor/layers/fused_moe/fused_moe.py"
 EXPERTS = "vllm/model_executor/layers/fused_moe/experts/triton_moe.py"
+LORA = "vllm/model_executor/layers/fused_moe/experts/lora_experts_mixin.py"
+KERNEL = "vllm_sail/model_executor/layers/fused_moe/triton_kernels.py"
 
 
 class Tensor:
@@ -48,6 +52,18 @@ class Tensor:
         start, stop, step = index.indices(self.shape[0])
         assert step == 1
         return Tensor((stop - start, *self.shape[1:]), self.dtype, self.device)
+
+    def new_zeros(self, shape):
+        return Tensor(shape, self.dtype, self.device)
+
+    def view_as(self, other):
+        assert self.shape == other.shape
+        return self
+
+    def add_(self, other):
+        assert self.shape == other.shape
+        self.lora_delta = other
+        return self
 
 
 def context(modules, resident, source_root=None, copied=True, functional=False):
@@ -187,7 +203,15 @@ def check_assignment(ctx, resident, actual, sorted_index):
         assert all(call[0][sorted_index] is ctx.aligned[0] for call in ctx.calls)
 
 
-def check_apply(modules, resident, router, source_root=None, copied=True, defer=False):
+def check_apply(
+    modules,
+    resident,
+    router,
+    source_root=None,
+    copied=True,
+    defer=False,
+    lora_mode=None,
+):
     ctx = context(modules, resident, source_root, copied)
 
     def route(value):
@@ -236,6 +260,105 @@ def check_apply(modules, resident, router, source_root=None, copied=True, defer=
         _apply_router_weight_in_gemm2=route,
         _finalize_expert_output=finalize,
     )
+    if lora_mode is not None:
+        aux_stream = object() if lora_mode == "dual" else None
+        records, waits, lora_launches = [], [], []
+        metadata = tuple(object() for _ in range(4))
+        events = [NS(wait=lambda i=i: waits.append(i)) for i in range(4)]
+        layer._lora_context = NS(
+            aux_stream_for=lambda _: aux_stream,
+            original_hidden_states=None,
+            events=events,
+        )
+        ctx.namespace["torch"].zeros_like = lambda x: Tensor(x.shape, x.dtype, x.device)
+
+        def run_on_aux_stream(fn, start, done, stream):
+            assert stream is aux_stream and stream is not None
+            records.append((start, done))
+            return fn()
+
+        helper_source = source_root / LORA
+        state_node = definition(helper_source, "MoELoRAState")
+        namespace = {
+            "dataclass": dataclass,
+            "run_on_aux_stream": run_on_aux_stream,
+            "__name__": __name__,
+        }
+        future = ast.parse("from __future__ import annotations").body
+        state_module = ast.Module(body=[*future, state_node], type_ignores=[])
+        exec(
+            compile(
+                ast.fix_missing_locations(state_module), str(helper_source), "exec"
+            ),
+            namespace,
+        )
+        helpers = {
+            name: function(helper_source, f"LoRAExpertsMixin.{name}", namespace)
+            for name in (
+                "fork_w13_lora",
+                "join_w13_lora",
+                "fork_w2_lora",
+                "join_w2_lora",
+                "_apply_w13_lora",
+                "_apply_w2_lora",
+            )
+        }
+
+        def apply_w13(
+            context,
+            *,
+            y,
+            x,
+            topk_ids,
+            topk_weights,
+            expert_map,
+            num_tokens,
+            top_k_num,
+            add_inputs=True,
+        ):
+            assert (context, x, topk_ids, topk_weights, expert_map) == (
+                layer._lora_context,
+                ctx.hidden,
+                ctx.ids,
+                ctx.weights,
+                None,
+            )
+            assert (num_tokens, top_k_num, y.shape) == (2, 2, (2, 2, 8))
+            assert len(ctx.calls) == (0 if aux_stream else 1)
+            assert not ctx.events
+            lora_launches.append(("w13", add_inputs))
+            return metadata
+
+        def apply_w2(
+            context,
+            *,
+            y,
+            x,
+            topk_weights,
+            sorted_token_ids_lora,
+            expert_ids_lora,
+            num_tokens_post_padded_lora,
+            token_lora_mapping,
+            num_tokens,
+            top_k_num,
+            add_inputs=True,
+        ):
+            assert context is layer._lora_context and topk_weights is ctx.weights
+            assert (
+                sorted_token_ids_lora,
+                expert_ids_lora,
+                num_tokens_post_padded_lora,
+                token_lora_mapping,
+            ) == metadata
+            assert x is ctx.events[0][1][1]
+            assert (num_tokens, top_k_num, y.shape) == (2, 2, (2, 2, 4))
+            assert len(ctx.calls) == (1 if aux_stream else 2)
+            lora_launches.append(("w2", add_inputs))
+
+        layer.apply_w13_lora = apply_w13
+        layer.apply_w2_lora = apply_w2
+        for name, helper in helpers.items():
+            setattr(layer, name, functools.partial(helper, layer))
     path, name = (
         (PATCH, "apply") if copied else (source_root / EXPERTS, "TritonExperts.apply")
     )
@@ -268,6 +391,18 @@ def check_apply(modules, resident, router, source_root=None, copied=True, defer=
         assert [event[0] for event in ctx.events] == ["activation"]
         return
     assert result is None
+    if lora_mode is not None:
+        assert lora_launches == [
+            ("w13", aux_stream is None),
+            ("w2", aux_stream is None),
+        ]
+        assert records == (
+            [(events[0], events[1]), (events[2], events[3])] if aux_stream else []
+        )
+        assert waits == ([1, 3] if aux_stream else [])
+        assert all(
+            hasattr(args[2], "lora_delta") is bool(aux_stream) for args, _ in ctx.calls
+        )
     assert ctx.calls[0][0][9] is False and ctx.calls[1][0][9] is router
     assert [event[0] for event in ctx.events] == ["activation", "route", "finalize"]
     assert ctx.events[1] == ("route", router)
@@ -377,6 +512,84 @@ def test_actual_host_assignment_and_override_helpers(
     modules, upstream_source_root, copied, resident, router
 ):
     check_apply(modules, resident, router, upstream_source_root, copied)
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("lora_mode", ["single", "dual"])
+def test_copied_experts_use_target_lora_lifecycle(
+    modules, upstream_source_root, lora_mode
+):
+    check_apply(
+        modules, None, False, upstream_source_root, copied=True, lora_mode=lora_mode
+    )
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("resident", [None, 0])
+def test_ppu_kernel_reads_assignment_only_for_aligned_routes(
+    modules, upstream_source_root, resident
+):
+    ctx = context(modules, resident, upstream_source_root)
+    sorted_ids, _, padded = ctx.namespace["_prepare_expert_assignment"](
+        ctx.ids, ctx.config, 2, 2, 32, None, weights_host_resident=resident is not None
+    )
+    reads = []
+
+    class Value(int):
+        def to(self, dtype):
+            return self
+
+    class Pointer:
+        def __add__(self, offset):
+            assert offset == 0
+            return self
+
+    def load(pointer):
+        assert pointer is not None, (
+            "naive routing does not allocate a padded-token counter"
+        )
+        reads.append(pointer)
+        return Value(64 if pointer is padded else 5)
+
+    node = definition(Path(__file__).resolve().parents[2] / KERNEL, "fused_moe_kernel")
+    route = next(
+        i
+        for i, stmt in enumerate(node.body)
+        if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == "offs"
+    )
+    end = next(
+        i
+        for i, stmt in enumerate(node.body[route:], route)
+        if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == "token_mask"
+    )
+    probe = ast.parse("def route(): return offs_token").body[0]
+    probe.body[:0] = node.body[route:end]
+    namespace = dict(
+        tl=NS(
+            arange=lambda *a: Value(0),
+            int64=object(),
+            load=load,
+            where=lambda cond, yes, no: Value(yes if cond else no),
+        ),
+        BLOCK_SIZE_M=16,
+        pid_m=0,
+        naive_block_assignment=sorted_ids is None,
+        num_tokens_post_padded_ptr=padded,
+        sorted_token_ids_ptr=None if sorted_ids is None else Pointer(),
+        num_valid_tokens=4,
+    )
+    exec(
+        compile(
+            ast.fix_missing_locations(ast.Module(body=[probe], type_ignores=[])),
+            KERNEL,
+            "exec",
+        ),
+        namespace,
+    )
+    assert namespace["route"]() == (0 if resident is None else 5)
+    assert reads == (
+        [] if resident is None else [padded, namespace["sorted_token_ids_ptr"]]
+    )
 
 
 def check_functional(modules, resident, source_root=None, copied=True):

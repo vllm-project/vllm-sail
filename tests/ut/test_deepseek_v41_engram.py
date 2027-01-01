@@ -168,6 +168,40 @@ def patched_engram(modules):
 
 
 @pytest.mark.parametrize(
+    "dtype,peer_rows,out_dtype,packed_fp4,use_ppu_lookup",
+    [
+        ("int8", 0, "bf16", False, True),
+        ("fp8", 0, "bf16", False, True),
+        ("fp8", 32, "bf16", False, False),
+        ("fp8", 0, "uint8", False, False),
+        ("uint8", 0, "bf16", True, False),
+    ],
+)
+def test_sm80_lookup_routes_only_compatible_rows_to_software_bf16(
+    patched_engram, modules, dtype, peer_rows, out_dtype, packed_fp4, use_ppu_lookup
+):
+    provider, _, _, _ = patched_engram
+    modules("torch", float8_e4m3fn="fp8", bfloat16="bf16")
+    modules("vllm.platforms").current_platform.is_device_capability = (
+        lambda cap: cap == (8, 0)
+    )
+    ppu_lookup = Mock()
+    modules("vllm_sail.models.deepseek_v41.ops.engram_lookup", lookup=ppu_lookup)
+    table = SimpleNamespace(
+        weight=SimpleNamespace(dtype=dtype),
+        weight_dtype=dtype,
+        peer_rows=peer_rows,
+        packed_fp4=packed_fp4,
+    )
+    ids, out = object(), SimpleNamespace(dtype=out_dtype)
+    provider.ParallelEngramEmbedding.lookup(table, ids, out, True)
+    if use_ppu_lookup:
+        ppu_lookup.assert_called_once_with(table, ids, out, True)
+    else:
+        ppu_lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "assigned, visible, index",
     [
         ([5], range(6), 5),  # cuda:5 is outside the logical ID range.

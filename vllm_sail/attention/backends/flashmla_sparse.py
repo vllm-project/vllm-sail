@@ -85,18 +85,31 @@ class PPUFlashMLASparseImpl(sparse.FlashMLASparseImpl):
         )
 
     def _forward_fp8_kv_separate_prefill_decode(
-        self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+        self,
+        q,
+        kv_c_and_k_pe_cache,
+        topk_indices,
+        attn_metadata,
+        *,
+        return_all_lse=False,
     ):
         if not self._sail_quantized_prefill:
+            # Older providers have no keyword, but retain the default behavior.
+            options = {"return_all_lse": True} if return_all_lse else {}
             return super()._forward_fp8_kv_separate_prefill_decode(
-                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata, **options
             )
         from vllm_sail.attention.backends.sparse_mla_fp8_prefill import (
             _forward_fp8_kv_separate_prefill_decode,
         )
 
         return _forward_fp8_kv_separate_prefill_decode(
-            self, q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+            self,
+            q,
+            kv_c_and_k_pe_cache,
+            topk_indices,
+            attn_metadata,
+            return_all_lse=return_all_lse,
         )
 
     def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:

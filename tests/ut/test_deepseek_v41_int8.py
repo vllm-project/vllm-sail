@@ -103,6 +103,7 @@ def installed(monkeypatch, patch_utils_module):
     module(
         "torch",
         float32="fp32",
+        float8_e4m3fn="fp8",
         uint8="uint8",
         int8="int8",
         bfloat16="bf16",
@@ -382,7 +383,7 @@ def test_fp8_lookup_preserves_main_native_routes(installed, cap, packed, peer_ro
     state = installed
     state.platform.capability = cap
     embedding = types.SimpleNamespace(
-        weight=types.SimpleNamespace(dtype="fp8"), peer_rows=peer_rows
+        weight=types.SimpleNamespace(dtype="fp8"), peer_rows=peer_rows, packed_fp4=False
     )
     output = types.SimpleNamespace(dtype="uint8" if packed else "bf16")
     expected = (

@@ -321,8 +321,14 @@ def _forward_fp8_kv_separate_prefill_decode(
     kv_c_and_k_pe_cache: torch.Tensor,
     topk_indices: torch.Tensor,
     attn_metadata: _flashmla_sparse.FlashMLASparseMetadata,
+    *,
+    return_all_lse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The lse covers the decode rows and is only returned under PCP+DCP."""
+    if return_all_lse:
+        raise _unsupported(
+            "all-row LSE is unavailable without quantized prefill auxiliary outputs"
+        )
     separate_prefill_decode = (
         _flashmla_sparse.FlashMLASparseMetadata.FP8SeparatePrefillDecode
     )

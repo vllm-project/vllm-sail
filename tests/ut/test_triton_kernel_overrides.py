@@ -75,6 +75,87 @@ def worker(modules):
     return platform, dispatcher, sampler
 
 
+@pytest.mark.upstream_source
+@pytest.mark.parametrize(
+    "capability,peer_rows,packed,fp4,software,byte_view",
+    [
+        ((8, 0), 32, False, False, True, False),
+        ((8, 0), 32, True, False, True, False),
+        ((8, 0), 0, True, False, True, True),
+        ((8, 0), 0, False, False, True, True),
+        ((8, 0), 32, False, True, False, False),
+        ((8, 0), 0, False, True, False, False),
+        ((8, 9), 32, False, False, False, False),
+    ],
+)
+def test_engram_override_handles_target_launch_without_software_flag(
+    worker,
+    modules,
+    upstream_source_root,
+    capability,
+    peer_rows,
+    packed,
+    fp4,
+    software,
+    byte_view,
+):
+    platform, dispatcher, _ = worker
+    platform.get_device_capability.return_value = capability
+    modules("torch", uint8="uint8", float8_e4m3fn="e4m3")
+    platform.register_triton_kernel_overrides()
+    launcher = dispatcher.register_kernels.call_args.args[0][
+        f"{ENGRAM}._engram_lookup_kernel"
+    ]
+    kernel = modules("vllm_sail.triton_kernels.engram")._engram_lookup_kernel
+    device = NS(index=1)
+    bytes_tensor = NS(device=device, dtype="uint8")
+    dtype = "int64" if peer_rows else "uint8" if fp4 else "e4m3"
+    weight = NS(device=device, dtype=dtype, view=Mock(return_value=bytes_tensor))
+    indices = NS(shape=(2, 1), device=device, stride=lambda: (1, 1))
+    out = NS(
+        dtype="uint8" if packed else "bf16",
+        stride=lambda dim: 272,
+        data_ptr=lambda: 4096,
+    )
+    table = NS(
+        _storage=lambda: (weight, object()),
+        _uses_small_host_pages=False,
+        _num_sms=16,
+        peer_rows=peer_rows,
+        peer_ptrs=weight,
+        packed_fp4=fp4,
+        part_n_hash_cols=1,
+        n_hash_cols=1,
+        head_start=0,
+        vocab_start_idx=0,
+        vocab_end_idx=64,
+        dim=256,
+        block_size=32,
+    )
+    lookup = function(
+        upstream_source_root / "vllm/models/deepseek_v41/common/engram.py",
+        "ParallelEngramEmbedding.lookup",
+        dict(
+            torch=NS(uint8="uint8"),
+            tl=NS(uint8="uint8", uint64="uint64"),
+            triton=NS(cdiv=lambda n, d: (n + d - 1) // d),
+            current_platform=NS(
+                has_device_capability=lambda cap: 10 * capability[0] + capability[1]
+                >= cap
+            ),
+            _engram_lookup_thresholds=lambda _: (None, None),
+            _engram_lookup_kernel=launcher,
+        ),
+    )
+    lookup(table, indices, out)
+    assert kernel.run.call_args.kwargs.get("SOFTWARE_FP8", False) is software
+    assert kernel.run.call_args.args[0] is (bytes_tensor if byte_view else weight)
+    if byte_view:
+        weight.view.assert_called_once_with("uint8")
+    else:
+        weight.view.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "cap,bins,enable",
     [
@@ -210,6 +291,8 @@ def test_registered_jit_arguments_match_core(worker, modules, upstream_source_ro
         )
         if name == "_attn_res_kernel":
             impl = modules("vllm_sail.triton_kernels.kimi_k3_attn_res")._attn_res_kernel
+        if name == "_engram_lookup_kernel":
+            impl = modules("vllm_sail.triton_kernels.engram")._engram_lookup_kernel
         expected = [arg.arg for arg in node.args.args]
         if name == "_per_token_group_quant_int8":
             expected.append("use_rounding")

@@ -3,12 +3,12 @@
 
 
 def _common_overrides() -> dict:
-    from vllm_sail.triton_kernels.engram import _engram_lookup_kernel
+    from vllm_sail.triton_kernels.engram import EngramLookupLaunch
     from vllm_sail.triton_kernels.int8_quant import _per_token_group_quant_int8
     from vllm_sail.triton_kernels.kimi_k3_attn_res import AttnResLaunch
 
     return {
-        "vllm.models.deepseek_v41.common.engram._engram_lookup_kernel": _engram_lookup_kernel,
+        "vllm.models.deepseek_v41.common.engram._engram_lookup_kernel": EngramLookupLaunch(),
         "vllm.models.kimi_k3.nvidia.ops.attn_res._attn_res_kernel": AttnResLaunch(),
         "vllm.model_executor.layers.quantization.utils.int8_utils._per_token_group_quant_int8": _per_token_group_quant_int8,
     }
