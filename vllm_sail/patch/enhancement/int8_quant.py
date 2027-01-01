@@ -7,14 +7,8 @@ quantization that (a) can be forced onto the Triton path even though the compile
 truncating. The compiled kernel truncates, which costs measurable accuracy on
 PPU's INT8 W8A8 path.
 
-Two patches, both verbatim copies of the upstream bodies with the changed lines
-marked. Verbatim rather than delegating because the additions are interleaved with
-the existing logic — a new ``tl.constexpr`` inside the kernel and two new
-parameters threaded through the wrapper — and Triton kernels cannot be wrapped
-after the fact anyway.
-
-``@patch`` sits **outside** ``@triton.jit`` so that the fully-decorated Triton
-object is what gets installed; see ``vllm_sail/patch/README.md``.
+The Python wrapper adds two opt-in arguments. The worker registers the PPU
+kernel separately, and this wrapper resolves it directly for standalone use.
 
 ## Divergence from the in-tree fork
 
@@ -22,7 +16,7 @@ The fork also replaces the wrapper's ``num_warps`` heuristic with a hardcoded
 ``num_warps = 2`` **unconditionally**, i.e. for every caller on every platform.
 Two other upstream call sites use this Triton path
 (``fused_moe/utils.py`` and ``models/deepseek_v2.py``), so in the fork they
-silently lost the heuristic too. Here it is guarded on ``current_platform.is_ppu()``
+silently lost the heuristic too. Here it is guarded on ``is_ppu(current_platform)``
 so the tuning applies where it was measured and upstream behaviour is preserved
 everywhere else.
 """
@@ -30,74 +24,10 @@ everywhere else.
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import triton
 
 from vllm_sail.patch.utils import patch
-
-
-@patch(
-    "vllm.model_executor.layers.quantization.utils.int8_utils",
-    "_per_token_group_quant_int8",
-    reason=(
-        "PPU's INT8 W8A8 dense path needs round-to-nearest quantization; the "
-        "upstream kernel truncates, which costs accuracy. Adds a `use_rounding` "
-        "tl.constexpr that defaults to False, so every existing caller keeps "
-        "upstream behaviour exactly."
-    ),
-    remove_when=(
-        "upstream's per-token-group INT8 quantization offers a rounding mode "
-        "(e.g. a `rounding=` argument), making this copy unnecessary."
-    ),
-)
-@triton.jit
-def _per_token_group_quant_int8(
-    # Pointers to inputs and output
-    y_ptr,
-    y_q_ptr,
-    y_s_ptr,
-    # Stride of input
-    y_stride,
-    # Columns of input
-    N,
-    # Avoid to divide zero
-    eps,
-    # Information for int8
-    int8_min,
-    int8_max,
-    # Meta-parameters
-    BLOCK: tl.constexpr,
-    # PPU MODIFICATION: begin -- opt-in round-to-nearest; default preserves upstream
-    use_rounding: tl.constexpr = False,
-    # PPU MODIFICATION: end
-):
-    """A Triton-accelerated function to perform per-token-group
-    quantization on a tensor.
-
-    This function converts the tensor values into int8 values.
-    """
-    # Map the program id to the row of X and Y it should compute.
-    g_id = tl.program_id(0)
-    y_ptr += g_id * y_stride
-    y_q_ptr += g_id * y_stride
-    y_s_ptr += g_id
-
-    cols = tl.arange(0, BLOCK)  # N <= BLOCK
-    mask = cols < N
-
-    y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    # Quant
-    _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax / int8_max
-    # PPU MODIFICATION: begin
-    if use_rounding:
-        clamp_val = tl.clamp(y / y_s, int8_min, int8_max)
-        y_q = tl.extra.cuda.libdevice.round(clamp_val).to(y_q_ptr.dtype.element_ty)
-    else:
-        y_q = tl.clamp(y / y_s, int8_min, int8_max).to(y_q_ptr.dtype.element_ty)
-    # PPU MODIFICATION: end
-
-    tl.store(y_q_ptr + cols, y_q, mask=mask)
-    tl.store(y_s_ptr, y_s)
+from vllm_sail.platform_utils import is_ppu
 
 
 @patch(
@@ -178,12 +108,16 @@ def per_token_group_quant_int8(
     # The fork hardcodes num_warps = 2 for every platform. Two other upstream
     # callers use this Triton path (fused_moe/utils.py, models/deepseek_v2.py),
     # so the tuning is applied only on PPU, where it was measured.
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         num_warps = 2
     else:
         num_warps = min(max(BLOCK // 256, 1), 8)
     # PPU MODIFICATION: end
     num_stages = 1
+    # PPU MODIFICATION: begin
+    from vllm_sail.triton_kernels.int8_quant import _per_token_group_quant_int8
+
+    # PPU MODIFICATION: end
     _per_token_group_quant_int8[(M,)](
         x,
         x_q,

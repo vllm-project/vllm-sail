@@ -11,8 +11,27 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.modules import load_patch
+from tests.support.source import definition
+
+
+@pytest.mark.upstream_source
+def test_fla_overrides_only_target_autotuners(upstream_source_root, modules):
+    modules("vllm.logger", init_logger=logging.getLogger)
+    cache = load_patch("vllm_sail/triton_kernels/fla_autotune_cache.py")
+    for module, kernels in cache._TARGETS.items():
+        path = upstream_source_root / (module.replace(".", "/") + ".py")
+        for name in kernels:
+            decorators = definition(path, name).decorator_list
+            assert any(
+                getattr(getattr(d, "func", None), "attr", None) == "autotune"
+                for d in decorators
+            ), f"{module}.{name}"
+
 
 class Autotuner:
+    arg_names = ("N",)
+
     def __init__(self, fn, configs, key, cache_results=False):
         self.fn = fn
         self.configs = configs
@@ -22,8 +41,12 @@ class Autotuner:
     def run(self, **kwargs):
         return self.fn(**kwargs)
 
+    __call__ = run
+
 
 class Heuristics:
+    arg_names = ("N",)
+
     def __init__(self, fn, values):
         self.fn = fn
         self.values = values
@@ -33,13 +56,13 @@ class Heuristics:
             kwargs[name] = value(kwargs)
         return self.fn.run(**kwargs)
 
+    __call__ = run
+
 
 @pytest.fixture
-def cache_patch(monkeypatch, patch_utils_module):
+def cache_patch(monkeypatch):
     logger = types.ModuleType("vllm.logger")
     logger.init_logger = logging.getLogger
-    importing = types.ModuleType("vllm.triton_utils.importing")
-    importing.HAS_TRITON = False
     triton_utils = types.ModuleType("vllm.triton_utils")
 
     def autotune(configs, key, cache_results=False):
@@ -49,17 +72,12 @@ def cache_patch(monkeypatch, patch_utils_module):
     for name, module in {
         "vllm.logger": logger,
         "vllm.triton_utils": triton_utils,
-        "vllm.triton_utils.importing": importing,
-        "vllm_sail.patch.utils": patch_utils_module,
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
-    path = (
-        Path(__file__).parents[2] / "vllm_sail/patch/performance/fla/autotune_cache.py"
-    )
+    path = Path(__file__).parents[2] / "vllm_sail/triton_kernels/fla_autotune_cache.py"
     spec = importlib.util.spec_from_file_location("_test_fla_cache", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.HAS_TRITON = True
     target = types.ModuleType("_test_fla_ops")
     monkeypatch.setitem(sys.modules, target.__name__, target)
     module._TARGETS = {target.__name__: ("kernel",)}
@@ -67,7 +85,7 @@ def cache_patch(monkeypatch, patch_utils_module):
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2])
-def test_install_preserves_heuristics_and_enables_inner_cache(
+def test_override_preserves_heuristics_and_enables_inner_cache(
     cache_patch, depth, caplog
 ):
     module, target, _ = cache_patch
@@ -77,20 +95,39 @@ def test_install_preserves_heuristics_and_enables_inner_cache(
         original = Heuristics(original, {"EVEN": lambda args: args["N"] % 2 == 0})
     target.kernel = original
 
-    module._install()
-
-    rebuilt = target.kernel
+    kernel = module.get_fla_overrides()["_test_fla_ops.kernel"]
+    rebuilt = kernel
     for _ in range(depth):
         assert isinstance(rebuilt, Heuristics)
         rebuilt = rebuilt.fn
     assert rebuilt.cache_results is True
     assert rebuilt.configs is tuner.configs
     assert rebuilt.keys is tuner.keys
-    assert target.kernel.run(N=4) == ({"N": 4, "EVEN": True} if depth else {"N": 4})
+    assert kernel.run(N=4) == ({"N": 4, "EVEN": True} if depth else {"N": 4})
     assert "skipping the cache_results patch" not in caplog.text
-    assert target.kernel.__vllm_sail_patch__["_test_fla_ops.kernel"] is original
-    # Captured upstream references and patch-drift metadata retain the old chain.
+    assert target.kernel is original
     assert tuner.cache_results is False
+
+
+@pytest.mark.upstream_source
+@pytest.mark.parametrize("arg_names", [None, ["N"]])
+def test_non_callable_fla_chain_preserves_aliases_and_heuristics(
+    cache_patch, upstream_source_root, arg_names
+):
+    module, target, _ = cache_patch
+    path = upstream_source_root / "vllm/triton_utils/dispatcher.py"
+    core = types.ModuleType("vllm.triton_utils.dispatcher")
+    exec(compile(path.read_text(), str(path), "exec"), vars(core))
+    tuner = Autotuner(lambda **kw: kw, [object()], ["N"])
+    target.kernel = alias = types.SimpleNamespace(
+        fn=tuner, values={"EVEN": lambda _: False}
+    )
+    if arg_names:
+        alias.arg_names = arg_names
+    core.register_kernels(module.get_fla_overrides())
+    core.override_kernel_heuristics({"_test_fla_ops.kernel": {"EVEN": True}})
+    assert target.kernel is alias and alias.fn is tuner
+    assert alias.values["EVEN"]({}) and tuner.cache_results
 
 
 def test_rebuild_preserves_pruning_benchmark_and_user_hooks(cache_patch):
@@ -117,8 +154,8 @@ def test_rebuild_preserves_pruning_benchmark_and_user_hooks(cache_patch):
 
     triton.autotune = autotune
     target.kernel = Heuristics(tuner, {})
-    module._install()
-    assert target.kernel.fn.configs is tuner.configs
+    rebuilt = module.get_fla_overrides()["_test_fla_ops.kernel"]
+    assert rebuilt.fn.configs is tuner.configs
     assert captured["prune_configs_by"] == {
         "perf_model": tuner.perf_model,
         "top_k": 0.5,
@@ -155,7 +192,7 @@ def test_generated_hooks_are_recreated_without_initializing_driver(cache_patch):
 
     triton.autotune = autotune
     target.kernel = tuner
-    module._install()
+    assert module.get_fla_overrides()
     assert "do_bench" not in captured
     assert "pre_hook" not in captured
     assert "post_hook" not in captured
@@ -170,8 +207,7 @@ def test_ppu_positional_only_signature(cache_patch):
 
     triton.autotune = autotune
     target.kernel = Autotuner(lambda **kw: kw, [object()], ["N"])
-    module._install()
-    assert target.kernel.cache_results is True
+    assert module.get_fla_overrides()["_test_fla_ops.kernel"].cache_results is True
 
 
 def test_triton_without_disk_cache_keeps_original_kernel(cache_patch, caplog):
@@ -184,7 +220,7 @@ def test_triton_without_disk_cache_keeps_original_kernel(cache_patch, caplog):
     target.kernel = original = Heuristics(
         Autotuner(lambda **kw: kw, [object()], ["N"]), {}
     )
-    module._install()
+    assert module.get_fla_overrides() == {}
     assert target.kernel is original
     assert "no cache_results parameter" in caplog.text
 
@@ -198,22 +234,6 @@ def test_missing_autotuner_is_diagnosed_without_replacing_kernel(
     if cycle:
         original.fn = original
     target.kernel = original
-    module._install()
+    assert module.get_fla_overrides() == {}
     assert target.kernel is original
     assert "no triton Autotuner" in caplog.text
-
-
-def test_no_triton_installs_nothing(cache_patch):
-    module, target, _ = cache_patch
-    module.HAS_TRITON = False
-    # No target kernel exists. Looking it up would fail.
-    module._install()
-    assert not hasattr(target, "kernel")
-
-
-def test_reapplication_is_rejected_by_patch_framework(cache_patch):
-    module, target, _ = cache_patch
-    target.kernel = Heuristics(Autotuner(lambda **kw: kw, [object()], ["N"]), {})
-    module._install()
-    with pytest.raises(RuntimeError, match="already patched"):
-        module._install()

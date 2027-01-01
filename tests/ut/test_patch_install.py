@@ -16,6 +16,7 @@ import sys
 import pytest
 
 import vllm_sail.patch as patch_pkg
+from vllm_sail.platform_utils import is_ppu
 
 _INTEGER_KV_PATCH_TARGETS = (
     ("vllm.models.deepseek_v41.attention", "DeepseekV4SWACache.bind_kv_cache"),
@@ -167,30 +168,28 @@ def test_integer_kv_patches_actually_land(
 
 
 @pytest.mark.requires_runtime
-def test_sparse_topk_topp_histogram_patch(installed_patches) -> None:
+def test_sparse_topk_topp_histogram_override(installed_patches) -> None:
     from vllm.platforms import current_platform
+    from vllm.triton_utils import HAS_TRITON
     from vllm.v1.worker.gpu.sample import topk_topp_triton
 
-    from vllm_sail.patch.performance import topk_topp_sparse_histogram
-    from vllm_sail.patch.utils import original_of
+    from vllm_sail.triton_kernels import topk_topp_sparse_histogram
 
     target = "vllm.v1.worker.gpu.sample.topk_topp_triton._histogram"
-    records = [record for record in installed_patches if record.target == target]
+    assert all(record.target != target for record in installed_patches)
+    if is_ppu(current_platform):
+        current_platform.register_triton_kernel_overrides()
+        current_platform.register_triton_kernel_overrides()
     config = (topk_topp_triton.BINS, topk_topp_triton.ROUNDS, topk_topp_triton.WARPS)
-    on_m890 = (
-        current_platform.is_ppu() and current_platform.get_device_capability() == (8, 9)
+    on_m890 = is_ppu(current_platform) and current_platform.get_device_capability() == (
+        8,
+        9,
     )
-    if not on_m890 or config != (8192, 4, 16):
-        assert not records
+    if not HAS_TRITON or not on_m890 or config != (8192, 4, 16):
         assert topk_topp_triton._histogram is not topk_topp_sparse_histogram._histogram
         return
 
-    assert len(records) == 1
-    replacement = topk_topp_triton._histogram
-    assert replacement is topk_topp_sparse_histogram._histogram
-    assert original_of(replacement, target) is not replacement
-    with pytest.raises(RuntimeError, match="already patched"):
-        topk_topp_sparse_histogram.install()
+    assert topk_topp_triton._histogram is topk_topp_sparse_histogram._histogram
 
 
 @pytest.mark.requires_runtime

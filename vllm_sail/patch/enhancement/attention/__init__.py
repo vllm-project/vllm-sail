@@ -51,7 +51,6 @@ from vllm_sail.patch.enhancement.attention import (
     sparse_attn_indexer,  # noqa: F401
     sparse_mqa_indexer,  # noqa: F401 (requires mla_indexer and indexer_topk)
     sparse_attn_indexer_kpool,  # noqa: F401
-    triton_decode_attention,  # noqa: F401
     dsv41_kv_record,  # noqa: F401
     dsv41_swa_mxfp8_insert,  # noqa: F401 (needs the kv_mxfp8 decision above)
     dsv41_kv_insert_mxfp8,  # noqa: F401 (same 528B write side)

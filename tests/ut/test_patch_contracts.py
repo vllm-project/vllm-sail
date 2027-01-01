@@ -210,12 +210,9 @@ def target_problems(root, hooks):
             failures.append(f"{hook.target}: missing required target")
         elif isinstance(resolved.node, FUNC_NODES):
             if hook.node is None:
-                # The Autotuner rebuild retains the original fn. The real
-                # installer is exercised in test_fla_autotune_cache.py.
-                if hook.path != PATCH_ROOT / "performance/fla/autotune_cache.py":
-                    failures.append(
-                        f"{hook.target}: unresolved callable replacement at {hook.path}:{hook.line}"
-                    )
+                failures.append(
+                    f"{hook.target}: unresolved callable replacement at {hook.path}:{hook.line}"
+                )
                 continue
             problems = compatibility_problems(hook.node, resolved.node)
             # Existing feature-specific adapters deliberately add PPU inputs.

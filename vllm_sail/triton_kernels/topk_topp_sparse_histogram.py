@@ -18,9 +18,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample import topk_topp_triton as _upstream
 
 from vllm_sail.patch.bodies import bind_body
-from vllm_sail.patch.utils import patch
-
-_MODULE = "vllm.v1.worker.gpu.sample.topk_topp_triton"
 
 
 def _with_target_globals(fn):
@@ -119,46 +116,3 @@ def _histogram(
         hist_row + BINS - 1, last_count, mask=last_count > 0, sem="relaxed", scope="gpu"
     )
     # PPU MODIFICATION: end
-
-
-def install() -> None:
-    """Install before vLLM warms up the cooperative filter kernel."""
-    # Deferred into install(): importing this module then needs only the
-    # sampler's own dependencies, matching qsa_select_config.install().
-    from vllm.logger import init_logger
-    from vllm.platforms import current_platform
-
-    logger = init_logger(__name__)
-    if not current_platform.is_ppu():
-        return
-    config = (_upstream.BINS, _upstream.ROUNDS, _upstream.WARPS)
-    if config != (8192, 4, 16):
-        logger.info_once(
-            "Using upstream top-k/top-p histogram: (BINS, ROUNDS, WARPS)=%s; "
-            "the sparse histogram requires (8192, 4, 16).",
-            config,
-            scope="process",
-        )
-        return
-    capability = current_platform.get_device_capability()
-    if capability != (8, 9):
-        logger.info_once(
-            "Using upstream top-k/top-p histogram: PPU capability=%s; "
-            "the sparse histogram requires Zhenwu M890 (8, 9).",
-            capability,
-            scope="process",
-        )
-        return
-    patch(
-        _MODULE,
-        "_histogram",
-        reason=(
-            "Dense 8192-bin local histogram updates are slow on PPU. Update "
-            "occupied bins directly and reduce the open last bin once per chunk."
-        ),
-        remove_when=(
-            "Upstream uses sparse or equivalent aggregated histogram counting "
-            "on Zhenwu M890, avoiding per-block dense 8192-bin histograms "
-            "while preserving the open last bin and exact sampling cutoff."
-        ),
-    )(_histogram)

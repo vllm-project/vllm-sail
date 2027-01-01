@@ -119,10 +119,6 @@ _ATTENTION_TARGETS = (
         "DeepseekV32IndexerMetadataBuilder.update_draft_decode_metadata",
     ),
     (
-        "vllm.v1.attention.ops.triton_decode_attention",
-        "_decode_grouped_att_m_fwd",
-    ),
-    (
         "vllm.model_executor.kernels.mhc.tilelang",
         "_hc_prenorm_gemm_outputs",
     ),
@@ -319,28 +315,11 @@ def test_fla_ops_package_exports_current_decode(installed) -> None:
 
 
 @pytest.mark.requires_runtime
-def test_fla_autotune_cache_results_follows_triton_availability(installed) -> None:
-    """cache_results rebuilds land iff real triton is present.
+def test_general_plugins_leave_fla_autotuners_to_worker(installed) -> None:
+    from vllm_sail.triton_kernels.fla_autotune_cache import _TARGETS
 
-    The rebuilds only make sense for genuine Autotuner objects; with vLLM's
-    triton placeholder the kernels are plain functions and the patch module
-    must install nothing rather than faking it.
-    """
-    from vllm.triton_utils.importing import HAS_TRITON
-
-    autotune_targets = [
-        record.target
-        for record in installed
-        if "flash_linear_attention.ops" in record.target
-        and record.reason.startswith("Fork adds cache_results=True")
-    ]
-    if HAS_TRITON:
-        # Stock Triton rebuilds all 17; PPU triton builds with divergent
-        # autotune() signatures or wrapper classes skip rebuilds with a
-        # warning, so only the upper bound is portable.
-        assert len(autotune_targets) <= 17, autotune_targets
-    else:
-        assert autotune_targets == [], autotune_targets
+    targets = {f"{mod}.{name}" for mod, names in _TARGETS.items() for name in names}
+    assert targets.isdisjoint(record.target for record in installed)
 
 
 def test_gdn_fused_decode_env_gate_both_ways(monkeypatch) -> None:
@@ -526,15 +505,14 @@ def test_phase4_metadata_shape(installed) -> None:
 
 
 @pytest.mark.upstream_source
-def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
-    upstream_source_root,
+@pytest.mark.parametrize("lk,lv", [(576, 512), (288, 256)])
+def test_upstream_grouped_decode_dispatch_preserves_ppu_tiles(
+    upstream_source_root, lk, lv
 ):
+    # The old PPU BLOCK=16 assignment was overwritten by BLOCK=32 before
+    # launch. Both MLA layouts already take the non-ROCm path upstream.
     name = "_decode_grouped_att_m_fwd"
-    platform = SimpleNamespace(
-        is_rocm=lambda: False, is_ppu=lambda: True, is_device_capability=lambda _: False
-    )
     namespace = {
-        "current_platform": platform,
         "is_hip_": False,
         "triton": SimpleNamespace(
             next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
@@ -548,20 +526,15 @@ def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
         name,
         namespace,
     )
-    patched = function(
-        "vllm_sail/patch/enhancement/attention/triton_decode_attention.py",
-        name,
-        namespace,
-    )
 
     def tensor(shape):
         return SimpleNamespace(shape=shape, stride=lambda dim: 1)
 
     args = (
-        tensor((3, 32, 576)),
-        tensor((4, 16, 1, 576)),
-        tensor((4, 16, 1, 512)),
-        tensor((3, 32, 4, 513)),
+        tensor((3, 32, lk)),
+        tensor((4, 16, 1, lk)),
+        tensor((4, 16, 1, lv)),
+        tensor((3, 32, 4, lv + 1)),
         tensor((3, 16)),
         tensor((3,)),
         4,
@@ -571,9 +544,11 @@ def test_grouped_decode_dispatch_matches_upstream_grid_and_launch_arguments(
         1,
         1,
     )
-    grid, launch = patched(*args, is_mla=True)
-    assert (grid, launch) == original(*args, is_mla=True)
+    grid, launch = original(*args, is_mla=True)
     assert grid == (2, 3, 4)
+    assert launch["BLOCK_N"] == 32
+    assert launch["BLOCK_DMODEL"] == lv
+    assert launch["BLOCK_DPE"] == lk - lv
 
 
 @pytest.mark.requires_runtime
@@ -581,6 +556,7 @@ def test_triton_mla_registers_warmup_on_the_runtime_dispatcher(installed):
     provider = importlib.import_module("vllm.v1.attention.ops.triton_decode_attention")
     consumer = importlib.import_module("vllm.v1.attention.backends.mla.triton_mla")
     launcher = provider._decode_grouped_att_m_fwd
+    assert not getattr(launcher, PATCH_MARKER, None)
     assert consumer._decode_grouped_att_m_fwd is launcher
     assert callable(launcher.register_warmup)
 
@@ -605,13 +581,11 @@ def test_phase4_plugin_modules_import_without_hardware(installed) -> None:
         "vllm_sail.patch.enhancement.attention.mla_prefill_flash_attn",
         "vllm_sail.patch.enhancement.attention.mla_attention",
         "vllm_sail.patch.enhancement.attention.mla_indexer",
-        "vllm_sail.patch.enhancement.attention.triton_decode_attention",
         "vllm_sail.patch.enhancement.attention.sparse_attn_indexer",
         "vllm_sail.patch.enhancement.attention.mhc_tilelang",
         "vllm_sail.patch.enhancement.attention.kv_cache_interface",
         "vllm_sail.patch.enhancement.attention.packed_token_cache_split",
-        "vllm_sail.patch.performance.fla",
-        "vllm_sail.patch.performance.fla.autotune_cache",
+        "vllm_sail.triton_kernels.fla_autotune_cache",
     ):
         module = importlib.import_module(module_name)
         assert module is not None, module_name
