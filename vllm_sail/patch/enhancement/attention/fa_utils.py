@@ -24,6 +24,10 @@ def get_flash_attn_version(
     requires_softcap: bool = False,
     fp8_kv_cache: bool = False,
 ) -> int | None:
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if current_platform.is_xpu():
         return 2
     if current_platform.is_rocm():
@@ -47,7 +51,7 @@ def get_flash_attn_version(
             # Blackwell (SM100+, restrict to SM100 for now): prefer FA4
             fa_version = 4
         # PPU MODIFICATION: begin
-        elif current_platform.is_ppu() and is_fa_version_supported(3):
+        elif is_ppu(current_platform) and is_fa_version_supported(3):
             # PPU NOTE (kai): prefer FA3
             fa_version = 3
         # PPU MODIFICATION: end
@@ -183,6 +187,10 @@ def flash_attn_supports_kv_cache_dtype(
     head_size_v: int | None = None,
     has_sinks: bool = False,
 ) -> bool:
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if kv_cache_dtype == "fp8_e5m2":
         return False
     if current_platform.is_xpu():
@@ -201,7 +209,7 @@ def flash_attn_supports_kv_cache_dtype(
         and head_size_v in (None, head_size)
     )
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # PPU FA3 takes q/k/v descales; sm_80 has no FP8 tensor support.
         return fa_version == 3 and current_platform.supports_fp8()
     # PPU MODIFICATION: end
@@ -227,7 +235,10 @@ _CONSUMERS = {
         "vllm.v1.attention.backends.turboquant_attn",
         "vllm.v1.attention.backends.mla.prefill.flash_attn",
     ),
-    "flash_attn_supports_kv_cache_dtype": ("vllm.v1.attention.backends.flash_attn",),
+    "flash_attn_supports_kv_cache_dtype": (
+        "vllm.v1.attention.backends.flash_attn",
+        "vllm.v1.attention.backends.flash_attn_diffkv",
+    ),
 }
 for _name, _consumers in _CONSUMERS.items():
     _replacement = getattr(_fa_utils, _name)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""PPU patch: run the sparse-MQA prefill through FlashMLA's quantized kernel.
+"""Run the sparse-MQA prefill through FlashMLA's quantized kernel.
 
 Model-independent: the gate is the kernel contract (an ``fp8_ds_mla`` cache with
 the 512 | 64 MLA head layout), not a model name. Kimi K3.1-Pro is the motivating
@@ -25,16 +25,15 @@ the equivalent workload.
 
 The ``fp8_ds_mla`` cache cannot be handed to that kernel (its rows carry per-token
 scales in a 656-byte layout), so the only bf16 KV source is the FP8->BF16
-upconverted prefill workspace of the separate prefill/decode path. The patch
-therefore has three parts:
+upconverted prefill workspace of the separate prefill/decode path. The registered PPU implementation makes three changes.
 
-1. ``use_fp8_mixed_batch`` returns False, so prefill rows take
+1. ``_compute_fp8_mixed_batch`` returns False, so prefill rows take
    ``_forward_fp8_kv_separate_prefill_decode``: each chunk's KV is upconverted
    into the bf16 workspace, and decode rows keep the FP8 decode kernel.
-2. ``FlashMLASparseImpl._bf16_flash_mla_kernel`` calls the quantized kernel on
+2. ``PPUFlashMLASparseImpl._bf16_flash_mla_kernel`` calls the quantized kernel on
    that workspace chunk instead of the bf16 ``flash_mla_sparse_fwd``, and hands
    it the preallocated ``out`` when that buffer satisfies the kernel contract.
-3. ``FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode`` stops padding
+3. ``PPUFlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode`` stops padding
    the ShardQ output workspace's head axis, which is what makes ``out`` usable,
    and skips the per-chunk ``copy_`` once the kernel wrote into it.
 
@@ -83,7 +82,7 @@ Contract mapping (Kimi K3.1-Pro, TP8):
            this route, so ``compute_aux=False``.
 
 Gate: ``VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1`` switches the prefill route and
-validates each layer in ``FlashMLASparseImpl.__init__``. Upstream can skip
+validates each layer in ``PPUFlashMLASparseImpl.__init__``. Upstream can skip
 ``use_fp8_mixed_batch`` for PCP+DCP gather and non-quantized caches. Only a
 validated instance can use the quantized kernel and its unpadded workspace.
 ``_bf16_flash_mla_kernel`` also checks the per-call tensors. Unsupported
@@ -101,27 +100,14 @@ deployments must set ``VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=0`` for upstream routing
 
 from __future__ import annotations
 
-from functools import wraps
-
 import torch
-
 import vllm.v1.attention.backends.mla.flashmla_sparse as _flashmla_sparse
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from vllm_sail import envs as sail_envs
-from vllm_sail.patch.utils import patch
-
-_MODULE = "vllm.v1.attention.backends.mla.flashmla_sparse"
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
-
-# Captured before patching so every non-rewritten path can delegate.
-_upstream_init = _flashmla_sparse.FlashMLASparseImpl.__init__
-_upstream_use_fp8_mixed_batch = _flashmla_sparse.use_fp8_mixed_batch
-_upstream_bf16_flash_mla_kernel = (
-    _flashmla_sparse.FlashMLASparseImpl._bf16_flash_mla_kernel
-)
 
 try:
     from flash_mla import flash_mla_sparse_quantized_fwd  # noqa: F401
@@ -142,15 +128,6 @@ _TOPK_MULTIPLE = 64
 _ROPE_HEAD_DIM = 64
 # flash_mla's `out` contract: 16-byte-aligned base address.
 _OUT_ALIGNMENT = 16
-
-
-def _quantized_prefill_in_place(self) -> bool:
-    """True when this impl's prefill chunks run the quantized kernel.
-
-    Mirrors ``_bf16_flash_mla_kernel``'s own gate, so the call site and the
-    kernel can never disagree about whether ``out`` will be honoured.
-    """
-    return getattr(self, "_sail_quantized_prefill", False)
 
 
 def _quantized_kernel_out(
@@ -194,7 +171,7 @@ def _skip_prefill_copy(
 
 
 def _unsupported(reason: str) -> RuntimeError:
-    """The one error this patch raises: flag on, deployment unsupported."""
+    """Explain why this deployment cannot enable quantized prefill."""
     return RuntimeError(
         f"VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1 cannot be used here: {reason}. "
         "Set VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=0 to keep upstream's prefill route."
@@ -208,7 +185,7 @@ def _require_quantized_prefill(use_dcp: bool) -> None:
     """
     if not _FLASHMLA_QUANTIZED_AVAILABLE:
         raise _unsupported("flash_mla.flash_mla_sparse_quantized_fwd is not importable")
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         raise _unsupported("the current platform is not PPU")
     try:
         capability = current_platform.get_device_capability()
@@ -277,47 +254,7 @@ def _assert_quantized_prefill_inputs(
         )
 
 
-@patch(
-    _MODULE,
-    "use_fp8_mixed_batch",
-    reason=(
-        "With fewer than MIN_HEADS_FOR_BF16_PREFILL query heads per rank "
-        "(Kimi K3.1-Pro TP8: 12) upstream runs every sparse-MQA prefill token "
-        "through the FP8 sparse decode kernel (flash_mla_with_kvcache). The "
-        "flash_mla wheel shipped in the PPU image exports "
-        "flash_mla_sparse_quantized_fwd (native Q8/KV8 E4M3, in-kernel "
-        "quantization of a bf16 gather), which needs the upconverted bf16 KV "
-        "rows that only the separate prefill/decode path produces."
-    ),
-    remove_when=(
-        "upstream's sparse-MQA prefill route on PPU runs a quantized sparse "
-        "prefill kernel without the FP8 mixed-batch decode call."
-    ),
-)
-def use_fp8_mixed_batch(
-    num_heads: int, use_hisparse: bool, use_dcp: bool
-) -> bool:
-    if sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL:
-        return False
-    return _upstream_use_fp8_mixed_batch(num_heads, use_hisparse, use_dcp)
-
-
-@patch(
-    _MODULE,
-    "FlashMLASparseImpl.__init__",
-    reason=(
-        "PCP+DCP gather and non-quantized caches skip use_fp8_mixed_batch. "
-        "Validate the actual layer before enabling quantized prefill."
-    ),
-    remove_when="upstream validates every sparse MLA layer for quantized prefill.",
-)
-@wraps(_upstream_init)
-def init_sparse_mla(self, *args, **kwargs):
-    _upstream_init(self, *args, **kwargs)
-    self._sail_quantized_prefill = False
-    if not sail_envs.VLLM_SAIL_SPARSE_MLA_FP8_PREFILL or self.fp8_use_mixed_batch:
-        return
-
+def validate_prefill(self) -> None:
     if self.pcp_dcp_kv_gather:
         raise _unsupported("PCP+DCP KV gather is unsupported")
     if self.kv_cache_dtype != "fp8_ds_mla":
@@ -325,29 +262,12 @@ def init_sparse_mla(self, *args, **kwargs):
             f"layer kv cache dtype {self.kv_cache_dtype} is not fp8_ds_mla"
         )
     _require_quantized_prefill(self.dcp_world_size > 1)
-    self._sail_quantized_prefill = True
     logger.info_once(
         "VLLM_SAIL_SPARSE_MLA_FP8_PREFILL=1: sparse-MQA prefill takes the "
         "separate prefill/decode path on PPU (fp8_use_mixed_batch=False)."
     )
 
 
-@patch(
-    _MODULE,
-    "FlashMLASparseImpl._bf16_flash_mla_kernel",
-    reason=(
-        "The upstream bf16 sparse prefill kernel pads the query heads to a "
-        "multiple of 64 and runs BF16 tensor operations. flash_mla's "
-        "flash_mla_sparse_quantized_fwd computes the same sparse attention with "
-        "native Q8/KV8 E4M3 tensor operations on the unpadded bf16 query, "
-        "masking partial head tiles internally; sglang-for-sail already runs "
-        "it on the same hardware."
-    ),
-    remove_when=(
-        "upstream selects flash_mla_sparse_quantized_fwd (or another quantized "
-        "sparse prefill kernel) for the FlashMLASparseImpl prefill on PPU."
-    ),
-)
 def _bf16_flash_mla_kernel(
     self,
     q: torch.Tensor,
@@ -359,17 +279,6 @@ def _bf16_flash_mla_kernel(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if actual_num_heads is None:
         actual_num_heads = q.shape[1]
-
-    if not _quantized_prefill_in_place(self):
-        return _upstream_bf16_flash_mla_kernel(
-            self,
-            q,
-            kv_c_and_k_pe_cache,
-            topk_indices,
-            topk_length=topk_length,
-            actual_num_heads=actual_num_heads,
-            out=out,
-        )
 
     _assert_quantized_prefill_inputs(q, kv_c_and_k_pe_cache, topk_indices.shape[-1])
 
@@ -406,31 +315,12 @@ def _bf16_flash_mla_kernel(
     return output, lse
 
 
-@patch(
-    _MODULE,
-    "FlashMLASparseImpl._forward_fp8_kv_separate_prefill_decode",
-    reason=(
-        "flash_mla_sparse_quantized_fwd masks partial head tiles internally, so "
-        "the ShardQ branch does not need the output workspace padded to a "
-        "multiple of prefill_padding (64). Dropping the padding makes padded_out "
-        "an exact contiguous [n, h_q, 512] buffer -- the only shape the quantized "
-        "kernel accepts as `out` -- so the prefill chunks write straight into "
-        "attn_out and the per-chunk copy_, a ~96 MiB read plus a ~96 MiB write "
-        "per layer on Kimi K3.1-Pro TP8, disappears. Only the ShardQ branch is "
-        "changed: the plain path returns compact_out, a different workspace, and "
-        "still needs the copy."
-    ),
-    remove_when=(
-        "upstream hands the sparse-MQA prefill kernel an unpadded `out` on the "
-        "ShardQ branch, or stops copying the kernel output into attn_out."
-    ),
-)
 def _forward_fp8_kv_separate_prefill_decode(
     self,
     q: torch.Tensor,
     kv_c_and_k_pe_cache: torch.Tensor,
     topk_indices: torch.Tensor,
-    attn_metadata: "FlashMLASparseMetadata",
+    attn_metadata: _flashmla_sparse.FlashMLASparseMetadata,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The lse covers the decode rows and is only returned under PCP+DCP."""
     separate_prefill_decode = (
@@ -605,9 +495,7 @@ def _forward_fp8_kv_separate_prefill_decode(
         # contiguous, which is the only shape the kernel accepts as `out`; the
         # plain branch keeps the padding because attn_out is compact_out there
         # and the kernel output still has to be copied into it.
-        in_place_prefill = (
-            fp8_metadata.is_shardq_local and _quantized_prefill_in_place(self)
-        )
+        in_place_prefill = fp8_metadata.is_shardq_local
         padded_heads = (
             q.shape[1]
             if in_place_prefill

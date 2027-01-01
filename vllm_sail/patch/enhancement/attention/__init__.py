@@ -4,9 +4,8 @@
 
 Import order notes:
 
-* ``flashmla_ops`` must come before ``flashmla_backend`` /
-  ``flashmla_sparse_backend``: their builders call the availability probes and
-  symbol getters at import/construction time.
+* ``flashmla_ops`` precedes ``glm_shardq``, which imports the upstream sparse
+  backend. The provider also rebinds aliases in already loaded consumers.
 * ``mla_indexer`` rebinds ``has_deep_gemm`` / ``get_paged_mqa_logits_metadata``
   on the indexer module, so it must come after ``enhancement.deep_gemm_redirect``
   (already imported by the parent package) but is otherwise independent.
@@ -32,10 +31,7 @@ from vllm_sail.patch.enhancement.attention import (
     glm5next_kda,  # noqa: F401
     glm5next_pcp,  # noqa: F401
     glm_pcp_graph,  # noqa: F401
-    flash_attn,  # noqa: F401
     flashmla_ops,  # noqa: F401
-    flashmla_backend,  # noqa: F401
-    flashmla_sparse_backend,  # noqa: F401
     kv_cache_interface,  # noqa: F401
     mhc_tilelang,  # noqa: F401
     mhc_delayed,  # noqa: F401
@@ -46,7 +42,6 @@ from vllm_sail.patch.enhancement.attention import (
     indexer_topk,  # noqa: F401
     minimax_dspark,  # noqa: F401
     musespark_routing,  # noqa: F401
-    mla_prefill_flash_attn,  # noqa: F401
     packed_token_cache_split,  # noqa: F401
     sparse_attn_indexer,  # noqa: F401
     sparse_mqa_indexer,  # noqa: F401 (requires mla_indexer and indexer_topk)

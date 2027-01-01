@@ -5,16 +5,66 @@
 
 from __future__ import annotations
 
-from vllm.models.hy_v4_flash.nvidia import attention as _attention
-from vllm.models.hy_v4_flash.nvidia import compressed_indexer as _indexer
+from importlib import import_module
+
+from vllm.models.hy_v4.nvidia.flashmla_sparse import (
+    HYV4FlashMLASparseBackend,
+    HYV4FlashMLASparseImpl,
+)
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _ATTENTION_MODULE = "vllm.models.hy_v4_flash.nvidia.attention"
 _INDEXER_MODULE = "vllm.models.hy_v4_flash.nvidia.compressed_indexer"
 
+
+class PPUHYV4FlashMLASparseImpl(HYV4FlashMLASparseImpl):
+    def _should_use_bf16_small_head_kernel(self, actual_num_heads: int) -> bool:
+        # Keep HYV4's learnable sink, but pad to the SAIL kernel's 64/128 heads.
+        return False
+
+
+@patch(
+    "vllm.models.hy_v4.nvidia.flashmla_sparse",
+    "HYV4FlashMLASparseBackend",
+    reason=(
+        "HYV4MLAAttention._resolve_sink_backend imports this class directly. "
+        "Its inherited GPU capability check disables the learnable sink on "
+        "PPU major 8 even when the selected sparse backend supports it."
+    ),
+    remove_when=(
+        "HYV4 obtains its sink backend through the attention registry or "
+        "validates against the selected backend's device capabilities."
+    ),
+)
+class PPUHYV4FlashMLASparseBackend(HYV4FlashMLASparseBackend):
+    """Keep HYV4's sink kernels, metadata builder and cache identity."""
+
+    @staticmethod
+    def get_impl_cls():
+        if not is_ppu(current_platform):
+            return HYV4FlashMLASparseBackend.get_impl_cls()
+        return PPUHYV4FlashMLASparseImpl
+
+    @classmethod
+    def supports_compute_capability(cls, capability):
+        if not is_ppu(current_platform):
+            return super().supports_compute_capability(capability)
+
+        from vllm_sail.attention.backends.flashmla_sparse import (
+            PPUFlashMLASparseBackend,
+        )
+
+        return PPUFlashMLASparseBackend.supports_compute_capability(capability)
+
+
+# Importing attention defines both SWA subclasses in swa.py. They must see
+# the sink backend above when Python builds their method resolution order.
+_attention = import_module(_ATTENTION_MODULE)
+_indexer = import_module(_INDEXER_MODULE)
 _upstream_attention_init = _attention.HYV4FlashAttention.__init__
 _upstream_indexer_forward = _indexer.FlashCompressedIndexer.forward
 
@@ -309,7 +359,7 @@ _ppu_indexer_forward = bind_body(forward, _indexer)
     remove_when="HY4 Flash selects model attention through platform capabilities rather than its NVIDIA-only constructor gate.",
 )
 def attention_init(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_attention_init(
             self, vllm_config, config, layer_idx, topk_indices_buffer, prefix
         )
@@ -325,6 +375,6 @@ def attention_init(self, vllm_config, config, layer_idx, topk_indices_buffer, pr
     remove_when="Flash IndexPool resolves paged MQA metadata and scoring through a platform provider.",
 )
 def indexer_forward(self, hidden_states, q_c, positions, rope=None):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_indexer_forward(self, hidden_states, q_c, positions, rope)
     return _ppu_indexer_forward(self, hidden_states, q_c, positions, rope)

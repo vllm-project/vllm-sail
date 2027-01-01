@@ -19,7 +19,7 @@ PPU ships the upstream ``flash_mla`` package, so the plugin:
   ``FlashMLASchedMeta`` exactly like the non-FP8 path) and the FP8 decode is
   dispatched through ``flash_mla.flash_mla_with_kvcache`` (qkv_fp8), which fills
   its scheduling metadata lazily from that ``FlashMLASchedMeta``. The paired
-  ``_build_decode`` patch (see ``flashmla_backend``) keeps upstream's dense-FP8
+  ``PPUFlashMLAMetadataBuilder._build_decode`` keeps upstream's dense-FP8
   int32/CUDA-graph metadata path off PPU. The sail kernel exposes no descale
   parameters, so the caller quantizes q with ``descale_q``, folds
   ``q_scale * k_scale`` into ``softmax_scale`` (QK part) and rescales the output
@@ -42,6 +42,7 @@ from vllm.v1.attention.ops import flashmla as _flashmla_ops
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.utils import PATCH_MARKER, patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.v1.attention.ops.flashmla"
 
@@ -194,7 +195,7 @@ def _fm_fmha_nvtx_push(call_kwargs: dict) -> bool:
     remove_when="PPU builds vLLM's FlashMLA extension, or upstream grows a pluggable FlashMLA provider.",
 )
 def _is_flashmla_available() -> tuple[bool, str | None]:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         if _ppu_flashmla_available():
             return True, None
         return (
@@ -215,7 +216,7 @@ def _is_flashmla_available() -> tuple[bool, str | None]:
     remove_when="upstream's capability check accepts PPU for dense FlashMLA.",
 )
 def is_flashmla_dense_supported() -> tuple[bool, str | None]:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         is_available, maybe_reason = _is_flashmla_available()
         if not is_available:
             return False, maybe_reason
@@ -234,7 +235,7 @@ def is_flashmla_dense_supported() -> tuple[bool, str | None]:
     remove_when="upstream's capability check accepts PPU for sparse FlashMLA.",
 )
 def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         is_available, maybe_reason = _is_flashmla_available()
         if not is_available:
             return False, maybe_reason
@@ -254,7 +255,7 @@ def is_flashmla_sparse_supported() -> tuple[bool, str | None]:
     remove_when="PPU builds vLLM's FlashMLA extensions, or upstream grows a pluggable FlashMLA provider.",
 )
 def flash_mla_sparse_fwd(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from flash_mla import flash_mla_sparse_fwd as _ppu_impl
 
         return _ppu_impl(*args, **kwargs)
@@ -274,7 +275,7 @@ def flash_mla_sparse_fwd(*args, **kwargs):
     remove_when="PPU builds vLLM's FlashMLA extensions, or upstream grows a pluggable FlashMLA provider.",
 )
 def flash_mla_with_kvcache(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from flash_mla import flash_mla_with_kvcache as _ppu_impl
 
         # PPU MODIFICATION: begin
@@ -300,7 +301,7 @@ def flash_mla_with_kvcache(*args, **kwargs):
     remove_when="PPU builds vLLM's FlashMLA extensions, or upstream grows a pluggable FlashMLA provider.",
 )
 def get_mla_metadata(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from flash_mla import get_mla_metadata as _ppu_impl
 
         return _ppu_impl(*args, **kwargs)
@@ -316,14 +317,14 @@ def get_mla_metadata(*args, **kwargs):
         "dense kernel, which fills its scheduling metadata lazily from a "
         "FlashMLASchedMeta -- the same object the non-FP8 get_mla_metadata "
         "returns -- so this forwards to the sail get_mla_metadata instead of "
-        "producing upstream's int32 tensors. The paired _build_decode patch "
-        "(flashmla_backend) attaches this sched meta to the field forward_mqa's "
+        "producing upstream's int32 tensors. PPUFlashMLAMetadataBuilder "
+        "attaches this sched meta to the field forward_mqa's "
         "FP8 branch reads, keeping upstream's tensor/CUDA-graph copies off PPU."
     ),
     remove_when="PPU builds the FP8 dense FlashMLA metadata extension natively.",
 )
 def get_mla_metadata_dense_fp8(*args, **kwargs):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from flash_mla import get_mla_metadata as _ppu_impl
 
         # The sail get_mla_metadata ignores its arguments and returns
@@ -390,7 +391,7 @@ def flash_mla_with_kvcache_fp8(
     descale_q=None,
     descale_k=None,
 ):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         from flash_mla import FlashMLASchedMeta
         from flash_mla import flash_mla_with_kvcache as _ppu_dense_fwd
 

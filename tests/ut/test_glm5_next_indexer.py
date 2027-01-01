@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """810E paged-KV block-size contract for the GLM-5.3-Flash kpool indexer.
 
-Runs on a bare CPU runner: the patch module imports its vLLM targets at import
-time, so this test loads ``glm5_next_indexer.py`` through importlib with those
-targets stubbed in ``sys.modules`` (via the shared ``patch_utils_module``
-harness) instead of importing the real framework.
+Run the consumer hook and PPU subclass against CPU-only upstream doubles.
 
 The platform stub models vLLM's real capability semantics: an integer ``arch``
 equal to ``DeviceCapability.to_int()`` (810E ``(8, 0)`` -> 80, 890P ``(8, 9)``
@@ -16,17 +13,12 @@ uses.
 
 from __future__ import annotations
 
-import importlib.util
-import pathlib
-import sys
 import types
 
 import pytest
 
-ROOT = pathlib.Path(__file__).parents[2]
-PATCH_FILE = (
-    ROOT / "vllm_sail" / "patch" / "enhancement" / "models" / "glm5_next_indexer.py"
-)
+from tests.support.modules import load_patch
+
 BACKEND = "vllm.v1.attention.backends.mla.indexer"
 UPSTREAM_BLOCK_SIZES = [128, 256]  # the upstream default this patch must preserve
 
@@ -56,23 +48,9 @@ def _next_power_of_2(n):
 
 
 @pytest.fixture
-def installed(monkeypatch, patch_utils_module):
-    modules: dict[str, types.ModuleType] = {}
-
-    def module(name, **attrs):
-        if name not in modules:
-            result = types.ModuleType(name)
-            result.__path__ = []
-            modules[name] = result
-            monkeypatch.setitem(sys.modules, name, result)
-            parent, _, leaf = name.rpartition(".")
-            if parent:
-                setattr(module(parent), leaf, result)
-        modules[name].__dict__.update(attrs)
-        return modules[name]
-
+def installed(modules, request):
     platform = types.SimpleNamespace(
-        ppu=True,
+        ppu=getattr(request, "param", True),
         arch=CAP_810E,
         is_ppu=lambda: platform.ppu,
         # Exact capability match (major, minor) — what the shipped predicate uses.
@@ -102,23 +80,38 @@ def installed(monkeypatch, patch_utils_module):
         def get_supported_kernel_block_sizes(kv_cache_spec=None):
             return list(UPSTREAM_BLOCK_SIZES)
 
-    module("vllm.config", get_current_vllm_config=lambda: config)
-    module("vllm.platforms", current_platform=platform)
-    module("vllm.v1.attention.backend", MultipleOf=_MultipleOf)
-    module(BACKEND, Glm5NextIndexerBackend=Glm5NextIndexerBackend)
-    module(
-        "vllm_sail.patch.utils",
-        patch=patch_utils_module.patch,
-        PATCH_MARKER=patch_utils_module.PATCH_MARKER,
+    class Cache:
+        def get_attn_backend(self):
+            return Glm5NextIndexerBackend
+
+    modules("vllm.logger", init_logger=lambda name: None)
+    modules("vllm.config", get_current_vllm_config=lambda: config)
+    modules("vllm.platforms", current_platform=platform)
+    modules("vllm.v1.attention.backend", MultipleOf=_MultipleOf)
+    modules(BACKEND, Glm5NextIndexerBackend=Glm5NextIndexerBackend)
+    modules("vllm.models.glm5next.common.attention", Glm5NextIndexerCache=Cache)
+    plugin = load_patch("vllm_sail/attention/backends/glm5_next_indexer.py")
+    modules(
+        "vllm_sail.attention.backends.glm5_next_indexer",
+        PPUGlm5NextIndexerBackend=plugin.PPUGlm5NextIndexerBackend,
     )
-
-    spec = importlib.util.spec_from_file_location("_test_glm5_indexer", PATCH_FILE)
-    assert spec is not None and spec.loader is not None
-    patched = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(patched)
-    assert patched is not None
-
-    return platform, Glm5NextIndexerBackend, config
+    patch_path = "vllm_sail/patch/enhancement/models/glm5_next_indexer.py"
+    original = Cache.get_attn_backend
+    patch = load_patch(patch_path)
+    assert Cache.get_attn_backend is patch.get_attn_backend
+    target = (
+        "vllm.models.glm5next.common.attention.Glm5NextIndexerCache.get_attn_backend"
+    )
+    assert Cache.get_attn_backend.__vllm_sail_patch__[target] is original
+    with pytest.raises(RuntimeError, match="already patched"):
+        load_patch(patch_path)
+    assert (
+        Glm5NextIndexerBackend.get_supported_kernel_block_sizes()
+        == UPSTREAM_BLOCK_SIZES
+    )
+    backend = Cache().get_attn_backend()
+    assert (backend is Glm5NextIndexerBackend) is (not platform.ppu)
+    return platform, backend, config
 
 
 def _sizes(backend_cls, **kwargs):
@@ -199,6 +192,15 @@ def test_810e_enters_branch_under_exact_capability(installed):
     ) == [_MultipleOf(4 * 64)]
 
 
+def test_v900_requires_exactly_64_rows(installed):
+    platform, backend_cls, _ = installed
+    platform.arch = 90
+    assert _sizes(backend_cls) == [4 * 64]
+    spec = types.SimpleNamespace(tokens_per_state=3)
+    assert _sizes(backend_cls, kv_cache_spec=spec) == [3 * 64]
+
+
+@pytest.mark.parametrize("installed", [False], indirect=True)
 def test_non_ppu_passthrough_is_unchanged(installed):
     platform, backend_cls, _ = installed
     platform.ppu = False
