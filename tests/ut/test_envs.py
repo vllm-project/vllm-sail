@@ -74,6 +74,8 @@ BOOL_DEFAULTS = {
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
     "FUSED_ATTN_METADATA_CACHE": True,
     "FUSED_ATTN_FP4_DIRECT": False,
+    "MOONCAKE_EP_PRELOAD": False,
+    "MOONCAKE_EP_RECV_HOOK": False,
 }
 INT_DEFAULTS = {
     "INT8_MEGA_MOE_CHUNK_SIZE": 0,
@@ -85,6 +87,7 @@ INT_DEFAULTS = {
     "KPOOL_MAX_DENSE_POOLS": 1 << 21,
     "STEP5_DSA_SCORE_MAX_BYTES": 1 << 30,
     "DEEPEP_LL_MAX_TOKENS": 0,
+    "MOONCAKE_EP_BUFFER_MB": 0,
 }
 BACKENDS = ("MOE_BACKEND", "DENSE_BACKEND")
 # String env vars with a non-None default and no legacy VLLM_PPU_* alias.

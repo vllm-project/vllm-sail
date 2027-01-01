@@ -107,6 +107,20 @@ reaches a tuned kernel, while tensor-parallel size 1 keeps two and runs FA3's
 QSA-aware generic kernel. Correctness is unaffected. Use `triton` to compare
 against the Triton kernel on your own shape.
 
+### MooncakeEP on PPU
+
+To use the Mooncake sailSHMEM low-latency transport, install the PPU Mooncake
+runtime, set `SAILSHMEM_DIR` to the sailSHMEM installation, and explicitly set
+`PPU_EP_BACKEND=ppu-ll` before starting vLLM with
+`--all2all-backend mooncake_ep`. These settings allow the plugin to load
+`mooncake_ppu_ll` before DeepEP binds the process-wide JIT compiler.
+
+Python API users and workers that do not receive the backend on their command
+line must also set `VLLM_SAIL_MOONCAKE_EP_PRELOAD=1` **before** importing
+`vllm_sail` and select `mooncake_ep` in the engine configuration. The preload
+flag alone does not select a backend. An explicit command-line backend takes
+precedence. Leave the flag unset in shared environments and for DeepEP runs.
+
 ## Simulated MoE routing
 
 Set `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=fused_uniform_random` for PPU
