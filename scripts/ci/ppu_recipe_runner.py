@@ -37,16 +37,23 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
-from ppu_fast_sanity_cluster import PROBE_BUDGET, FastSanityCluster  # noqa: E402
+from ppu_fast_sanity_cluster import (  # noqa: E402
+    PROBE_BUDGET,
+    FastSanityCluster,
+    ModelSanityCluster,
+    SanityCluster,
+)
 from ppu_recipe import (  # noqa: E402
     SINGLE_NODE_MAX_DEVICES_BY_HARDWARE,
     ValidationError,
     _validate_resolved_topology_and_placeholders,
     check_fast_sanity_compatibility,
+    check_model_sanity_compatibility,
     check_single_node_sanity_compatibility,
     infer_fast_sanity_layer_override,
+    model_sanity_schedule,
     redact_and_verify_public_payload,
-    render_fast_sanity_node,
+    render_sanity_node,
     resolve_local_checkpoint_dir,
     resolve_recipe,
     validate_paths,
@@ -229,7 +236,7 @@ def _wait_server_ready(
     port: int,
     expected_served_name: str,
     timeout: int,
-    cluster: FastSanityCluster | None = None,
+    cluster: SanityCluster | None = None,
     label: str = "",
 ) -> float:
     t0 = time.monotonic()
@@ -753,7 +760,7 @@ def _launch_resolved_server(
     log_path: Path,
     model_dir: Path | None = None,
     max_devices: int | None = None,
-    cluster: FastSanityCluster | None = None,
+    cluster: SanityCluster | None = None,
 ) -> subprocess.Popen[bytes]:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in resolved.get("server_env", {}).items()})
@@ -765,11 +772,13 @@ def _launch_resolved_server(
     eff_max_devices = _resolve_runner_device_budget(
         resolved, max_devices=max_devices, env=env
     )
-    check = (
-        check_fast_sanity_compatibility
-        if cluster
-        else check_single_node_sanity_compatibility
-    )
+    check = check_single_node_sanity_compatibility
+    if cluster:
+        check = (
+            check_model_sanity_compatibility
+            if resolved["tier"] == "model_sanity"
+            else check_fast_sanity_compatibility
+        )
     incompat_reason = check(resolved, max_devices=eff_max_devices, base_env=env)
     if incompat_reason is not None:
         raise ValidationError(
@@ -785,7 +794,7 @@ def _launch_resolved_server(
         env["HUGGINGFACE_HUB_CACHE"] = hub_root
     argv = resolved["argv"]
     if cluster:
-        argv, node_env = render_fast_sanity_node(
+        argv, node_env = render_sanity_node(
             resolved,
             node_rank=cluster.rank,
             master_addr=cluster.master_addr,
@@ -807,6 +816,52 @@ def _launch_resolved_server(
         )
     finally:
         log_fh.close()
+
+
+@contextlib.contextmanager
+def _sanity_server(
+    label: str,
+    log_path: Path,
+    attempt: dict[str, Any],
+    *,
+    cluster: SanityCluster | None,
+    max_devices: int | None,
+    model_dir: Path | None = None,
+):
+    """Own one server group through rank setup, launch and coordinated teardown."""
+    proc = None
+
+    def launch(resolved):
+        nonlocal proc
+        _record_phase("server_startup")
+        # Defer cancellation until we have the process group to reap.
+        sig_state["cleaning_up"] = True
+        try:
+            proc = _launch_resolved_server(
+                resolved,
+                log_path=log_path,
+                model_dir=model_dir,
+                max_devices=max_devices,
+                cluster=cluster,
+            )
+        finally:
+            sig_state["cleaning_up"] = False
+        if sig_state["terminated"]:
+            raise SystemExit(128 + signal.SIGTERM)
+        return proc
+
+    with _sigterm_cleanup_guard() as sig_state:
+        try:
+            yield launch
+        finally:
+            try:
+                if cluster and not sig_state["terminated"]:
+                    cluster.stop(label, attempt["status"] == "fail")
+            finally:
+                sig_state["cleaning_up"] = True
+                stopped = _stop_server(proc, sig_state=sig_state)
+                if cluster and stopped is False:
+                    cluster.sync_error = "local server cleanup"
 
 
 def _attempt_fast_sanity_once(
@@ -842,7 +897,6 @@ def _attempt_fast_sanity_once(
         served_model_name=base_name,
     )
     log_path = results_dir / f"vllm_serve_{label}.log"
-    proc: subprocess.Popen[bytes] | None = None
     t_start = time.monotonic()
     # A worker may lose the result broadcast. Keep a complete local attempt
     # so that it can still report a synchronization failure and exit cleanly.
@@ -855,22 +909,16 @@ def _attempt_fast_sanity_once(
         "config_digest": resolved["config_digest"],
         "ppu_count": resolved["ppu_count"],
     }
-    with _sigterm_cleanup_guard() as sig_state:
+    with _sanity_server(
+        label,
+        log_path,
+        attempt,
+        model_dir=model_dir,
+        max_devices=max_devices,
+        cluster=cluster,
+    ) as launch:
         try:
-            _record_phase("server_startup")
-            sig_state["cleaning_up"] = True
-            try:
-                proc = _launch_resolved_server(
-                    resolved,
-                    log_path=log_path,
-                    model_dir=model_dir,
-                    max_devices=max_devices,
-                    cluster=cluster,
-                )
-            finally:
-                sig_state["cleaning_up"] = False
-            if sig_state["terminated"]:
-                raise SystemExit(128 + signal.SIGTERM)
+            proc = launch(resolved)
             if cluster and cluster.rank:
                 cluster.serve_until_stop(label, proc, ready_timeout + PROBE_BUDGET)
                 return attempt
@@ -922,15 +970,6 @@ def _attempt_fast_sanity_once(
                 attempt["cold_start_s"] = round(time.monotonic() - t_start, 3)
             attempt.update(status="fail", error=_sanitize_error_text(str(exc)))
             return attempt
-        finally:
-            try:
-                if cluster and not sig_state["terminated"]:
-                    cluster.stop(label, attempt["status"] == "fail")
-            finally:
-                sig_state["cleaning_up"] = True
-                stopped = _stop_server(proc, sig_state=sig_state)
-                if cluster and stopped is False:
-                    cluster.sync_error = "local server cleanup"
 
 
 def run_fast_sanity(
@@ -1211,6 +1250,7 @@ def run_model_sanity(
     max_devices: int | None = None,
 ) -> dict[str, Any]:
     """Run ``model_sanity``: 1 server -> probe -> GSM8K 1319 -> drain/reset -> bench [1,16]."""
+    started = time.monotonic()
     results_dir.mkdir(parents=True, exist_ok=True)
     val_report = validate_paths(
         [recipe_path, policy_path], vllm_parser_mode=parser_mode
@@ -1240,16 +1280,19 @@ def run_model_sanity(
             "EvalScope requires an integer seed and a positive integer batch size"
         )
 
-    resolved = resolve_recipe(
-        recipe_path,
-        policy_path=policy_path,
-        tier="model_sanity",
-        variant=variant,
-        preset=preset,
-        assets_map_path=assets_map,
-        port=port,
-        served_model_name=f"recipe-ms-{secrets.token_hex(4)}",
-    )
+    def resolve(name: str):
+        return resolve_recipe(
+            recipe_path,
+            policy_path=policy_path,
+            tier="model_sanity",
+            variant=variant,
+            preset=preset,
+            assets_map_path=assets_map,
+            port=port,
+            served_model_name=name,
+        )
+
+    resolved = resolve(f"recipe-ms-{secrets.token_hex(4)}")
     ms_effective_env = {
         **os.environ,
         **{k: str(v) for k, v in resolved.get("server_env", {}).items()},
@@ -1257,36 +1300,46 @@ def run_model_sanity(
     ms_max_devices = _resolve_runner_device_budget(
         resolved, max_devices=max_devices, env=ms_effective_env
     )
-    ms_incompat = check_single_node_sanity_compatibility(
-        resolved, max_devices=ms_max_devices, base_env=ms_effective_env
+    topology = resolved["topology"]
+    nodes = topology["nodes"]
+    if str(nodes) != os.environ.get("PPU_CI_RECIPE_NODES", "1"):
+        raise ValidationError("Model Sanity recipe differs from scheduled node count")
+    ms_incompat = check_model_sanity_compatibility(
+        resolved,
+        hardware=os.environ.get("PPU_CI_RECIPE_HARDWARE") if nodes > 1 else None,
+        max_devices=ms_max_devices,
+        base_env=ms_effective_env,
     )
     if ms_incompat is not None:
         raise ValidationError(
             f"run_model_sanity requires OpenAI HTTP server: {ms_incompat}"
         )
+    cluster = None
+    label = "model_sanity"
     unique_served = resolved["served_name"]
-    gsm8k_path = os.environ.get("GSM8K_DATASET_PATH", "")
-    if not gsm8k_path:
-        raise OSError("GSM8K_DATASET_PATH must be set for model_sanity")
-
-    ppu_gsm8k_eval = importlib.import_module("scripts.eval.ppu_gsm8k_eval")
-    accuracy_gate = importlib.import_module("tests.e2e.models._accuracy_gate")
+    if nodes > 1:
+        schedule = model_sanity_schedule(policy["tiers"][label], context=label)
+        minutes = schedule["recipe_timeout_minutes"]
+        if configured := os.environ.get("SAIL_K8S_RECIPE_TIMEOUT_MINUTES"):
+            minutes = min(minutes, int(configured))
+        if minutes <= 0:
+            raise ValidationError("Model Sanity requires a positive recipe timeout")
+        # Cover setup, readiness, GSM8K and the benchmark with one budget.
+        # Reserve time for coordinated shutdown before the outer pod timeout.
+        setup_s = int(os.environ.get("PPU_CI_RECIPE_SETUP_SECONDS", "0"))
+        deadline = started + minutes * 60 - min(120, minutes * 30) - max(0, setup_s)
+        if deadline <= time.monotonic():
+            raise TimeoutError("Model Sanity setup exhausted the recipe budget")
+        try:
+            cluster = ModelSanityCluster.connect(topology, port)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
 
     log_path = results_dir / "vllm_serve_model_sanity.log"
-    proc: subprocess.Popen[bytes] | None = None
-    sig_state = {"terminated": False}
-    prev_sigterm = _install_sigterm_guard(sig_state)
-    try:
-        _record_phase("server_startup")
-        sig_state["cleaning_up"] = True
-        try:
-            proc = _launch_resolved_server(
-                resolved, log_path=log_path, max_devices=max_devices
-            )
-        finally:
-            sig_state["cleaning_up"] = False
-        if sig_state["terminated"]:
-            raise SystemExit(128 + signal.SIGTERM)
+    candidate = None
+
+    def evaluate(proc):
+        nonlocal candidate
         ready_budget = max(
             ready_timeout,
             int(
@@ -1386,9 +1439,10 @@ def run_model_sanity(
                     score_num=round(score * num),
                 )
                 redact_and_verify_public_payload(candidate, allow_loopback=False)
-                accuracy_gate.write_golden(
-                    candidate, results_dir / "gsm8k.pending-review.json"
-                )
+                if not cluster:
+                    accuracy_gate.write_golden(
+                        candidate, results_dir / "gsm8k.pending-review.json"
+                    )
         else:
             ok_id, id_err = accuracy_gate.check_golden_identity(
                 golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
@@ -1528,18 +1582,70 @@ def run_model_sanity(
             "micro_e2e_passed": bench_ok,
             "bench": bench_results,
         }
+        return summary
+
+    def write_summary(summary):
         (results_dir / "summary.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        return summary
-    finally:
+
+    summary = {"tier": label, "model_id": policy["model_id"]}
+    attempt = {"status": "pass"}
+    with _sanity_server(
+        label, log_path, attempt, cluster=cluster, max_devices=max_devices
+    ) as launch:
         try:
-            sig_state["cleaning_up"] = True
-            _stop_server(proc, sig_state=sig_state)
-        finally:
-            _restore_sigterm_guard(prev_sigterm)
-            if sig_state["terminated"]:
-                raise SystemExit(128 + signal.SIGTERM)
+            if cluster:
+                unique_served, port, digest = cluster.broadcast(
+                    f"{label}/target", (unique_served, port, resolved["config_digest"])
+                )
+                if cluster.rank:
+                    resolved = resolve(unique_served)
+                    if resolved["config_digest"] != digest:
+                        raise ValidationError(
+                            "Model Sanity workers resolved different configurations"
+                        )
+
+            if not cluster or not cluster.rank:
+                gsm8k_path = os.environ.get("GSM8K_DATASET_PATH", "")
+                if not gsm8k_path:
+                    raise OSError("GSM8K_DATASET_PATH must be set for model_sanity")
+                ppu_gsm8k_eval = importlib.import_module("scripts.eval.ppu_gsm8k_eval")
+                accuracy_gate = importlib.import_module(
+                    "tests.e2e.models._accuracy_gate"
+                )
+
+            if cluster and deadline <= time.monotonic():
+                raise TimeoutError(
+                    "Model Sanity rendezvous exhausted the recipe budget"
+                )
+            proc = launch(resolved)
+            if not cluster:
+                summary = evaluate(proc)
+                write_summary(summary)
+                return summary
+
+            timeout = deadline - time.monotonic()
+            if cluster.rank:
+                cluster.serve_until_stop(label, proc, timeout)
+            else:
+                with cluster.monitor(label, proc, timeout):
+                    summary = evaluate(proc)
+                attempt["status"] = summary["status"]
+        except Exception as exc:
+            if not cluster:
+                raise
+            attempt.update(status="fail", error=_sanitize_error_text(str(exc)))
+
+    # Exchange only the outcome. Metrics and per-question results stay on rank 0.
+    outcome = cluster.collect(label, log_path, attempt)
+    if cluster.rank:
+        return outcome
+    summary.update(outcome)
+    if candidate and "error" not in outcome and summary.get("micro_e2e_passed"):
+        accuracy_gate.write_golden(candidate, results_dir / "gsm8k.pending-review.json")
+    write_summary(summary)
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:

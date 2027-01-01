@@ -181,7 +181,7 @@ try:
             ),
         ],
     }
-    if tier == "fast_sanity" and os.environ.get("PPU_CI_RECIPE_NODES", "1") != "1":
+    if tier in {"fast_sanity", "model_sanity"} and os.environ.get("PPU_CI_RECIPE_NODES", "1") != "1":
         provenance["runner_sources"].append(
             source_record("scripts/ci/ppu_fast_sanity_cluster.py")
         )
@@ -463,4 +463,8 @@ if [[ -n "${PPU_CI_DEVICE_COUNT:-}" ]]; then
     runner_args+=(--max-devices "${PPU_CI_DEVICE_COUNT}")
 fi
 
+if [[ "${TIER}" == "model_sanity" && "${PPU_CI_RECIPE_NODES:-1}" != 1 ]]; then
+    # The outer recipe timeout includes wheel installation and offline checks.
+    export PPU_CI_RECIPE_SETUP_SECONDS="${SECONDS}"
+fi
 python "${ROOT_DIR}/scripts/ci/ppu_recipe_runner.py" "${runner_args[@]}"
