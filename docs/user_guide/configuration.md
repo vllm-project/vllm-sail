@@ -60,6 +60,12 @@ An explicit choice still requires the corresponding library, device support and
 compatible tensor layout. Avoid setting overlapping backend controls while
 diagnosing a selection issue.
 
+For `mixed_precision_w4` checkpoints, use `--moe-backend ppu_deep_gemm` to
+request the experimental packed INT4 DeepGEMM expert path. It requires Zhenwu
+810E, BF16, DP=EP=1, standard SiLU experts without bias or LoRA, both local GEMM
+K dimensions divisible by 32, and a SAIL DeepGEMM build with packed INT4 support.
+Automatic selection for these checkpoints uses ACEXT.
+
 INT8 dense `deepgemm` is used for BF16 output without bias. Layers with bias
 use ACEXT when selected and available, otherwise Triton fuses bias in its GEMM.
 Symmetric INT8 dense layers fall back to Triton when neither DeepGEMM nor ACEXT
