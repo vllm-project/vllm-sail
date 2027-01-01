@@ -6,6 +6,8 @@ set -Eeuo pipefail
 mode=${1:?Usage: ppu_k8s_pod_entrypoint.sh pin-ut|upstream-reuse|recipe-sanity|model-test|ppu-probe-bisect|recipe-mount-probe|recipe-mounts|recipe-fast-mounts}
 dataset_root=/nas_aisw/datasets
 dg_cache_root=/nas_aisw/vllmci_dgcache
+triton_nas_root=/nas_aisw/vllmci_tritoncache
+triton_exec_root=/var/cache/vllm-ci/triton
 if [[ "$mode" == recipe-mount-probe || "$mode" == recipe-mounts || "$mode" == recipe-fast-mounts ]]; then
     hf_home="${dataset_root}/hf_cache"
     gsm="${dataset_root}/datasets/vision/EvalScope/data/gsm8k/v2/gsm8k"
@@ -156,6 +158,18 @@ PY
 
     volumes="${dataset_root}:${dataset_root}:ro,${dg_cache_root}:${dg_cache_root}:rw"
     [[ "${PR_CANDIDATE:?}" =~ ^(true|false)$ ]] || exit 2
+    # Only the runner's trusted Nightly policy may request a writable mount.
+    # PR Nightly runs with non-PR wheel verification but is still a candidate.
+    case "${PPU_CI_TRITON_CACHE_MODE:-off}" in
+        off) ;;
+        seed) [[ "$PR_CANDIDATE" == true ]] || exit 2 ;;
+        shared)
+            [[ "$mode" == recipe-mounts && "$PR_CANDIDATE" == false ]] || exit 2
+            volumes+=",${triton_nas_root}:${triton_exec_root}:rw"
+            printf '::add-mask::%s\n' "$triton_nas_root"
+            ;;
+        *) exit 2 ;;
+    esac
     if [[ "$PR_CANDIDATE" == true ]]; then
         [[ "${ART_NONCE:-}" =~ ^[0-9a-f]{32}$ &&
             "${MOUNT_JOB_NAME:-}" =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
@@ -724,6 +738,29 @@ PY
     export DG_JIT_CACHE_DIR="${dg_cache_root}" DG_CACHE_DIR="${dg_cache_root}"
 }
 
+prepare_triton_cache() {
+    local access=${PPU_CI_TRITON_CACHE_MODE:-off} helper selected rc=0
+    case "$access" in
+        off) return 0 ;;
+        seed) ;;
+        shared)
+            [[ "${TIER:-}" =~ ^(model_sanity|light_perf)$ &&
+                "$PPU_CI_REQUIRE_PR_ARTIFACT" == false && "$skip_wheel_install" == false ]] || exit 2
+            ;;
+        *) echo 'Invalid Triton cache mode' >&2; exit 2 ;;
+    esac
+    helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/ppu_k8s_triton_cache.py"
+    # Include filesystem probes in the hard deadline. On failure never
+    # expose a partial copy or an inherited cache to the worker.
+    selected="$(timeout -k 2s 45s python -I -B "$helper" "$access" "${PPU_CI_RECIPE_HARDWARE:-}" \
+        "$triton_nas_root" "$triton_exec_root")" || rc=$?
+    if (( rc != 0 )) || [[ "$selected" != /* || "$selected" == *$'\n'* ]]; then
+        echo "[triton-cache] private mode=$access exit=$rc" >&2
+        selected="$(mktemp -d "${TMPDIR:-/tmp}/ppu-triton-private.XXXXXX")"
+    fi
+    export TRITON_CACHE_DIR="$selected"
+}
+
 case "${mode}" in
     pin-ut)
         export VLLM_SOURCE_ROOT="${upstream_dir}"
@@ -758,6 +795,7 @@ case "${mode}" in
         : "${RECIPE_PATH:?RECIPE_PATH is required for recipe-sanity}"
         : "${POLICY_PATH:?POLICY_PATH is required for recipe-sanity}"
         prepare_recipe_environment
+        prepare_triton_cache
         export PPU_RECIPE_SOURCE_SHA="${PPU_CI_SOURCE_SHA}"
         export PPU_CI_DEVICE_COUNT
         export TIER="${TIER:-fast_sanity}"

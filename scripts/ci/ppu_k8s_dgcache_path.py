@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 
-def _sdk_version() -> str:
+def sdk_version() -> str:
     # Use the same compiler macros as the DeepGEMM wheel build. The wheel's
     # local version identifies its build SDK, which can differ from this SDK.
     sdk = (
@@ -36,15 +36,15 @@ def _sdk_version() -> str:
     return ".".join(match.groups())
 
 
-def _deep_gemm_version() -> str:
+def package_version(distribution: str) -> str:
     # Preserve the full installed version, including dev and local build tags.
-    version = importlib.metadata.version("deep-gemm")
+    version = importlib.metadata.version(distribution)
     if not version or not re.fullmatch(r"[0-9][a-zA-Z0-9._+!-]{0,127}", version):
-        raise ValueError("unrecognized DeepGEMM version")
+        raise ValueError(f"unrecognized {distribution} version")
     return version
 
 
-def _check_directory(path: Path, *, allow_missing: bool) -> None:
+def check_directory(path: Path, *, allow_missing: bool) -> None:
     # Reject aliases to another version, including dangling symlinks.
     try:
         mode = path.lstat().st_mode
@@ -59,19 +59,19 @@ def _check_directory(path: Path, *, allow_missing: bool) -> None:
 def cache_path(root: Path, *, read_only: bool) -> Path:
     phase = "sdk"
     try:
-        sdk = _sdk_version()
+        sdk = sdk_version()
         phase = "deep-gemm"
-        dg = _deep_gemm_version()
+        dg = package_version("deep-gemm")
         phase = "directory"
         path = root / f"sdk-{sdk}" / f"dg-{dg}"
         # PR workers can pass a missing source to the existing cold-start path.
-        _check_directory(root, allow_missing=read_only)
+        check_directory(root, allow_missing=read_only)
         for directory in (path.parent, path):
             if not read_only:
                 directory.mkdir(exist_ok=True)
-            _check_directory(directory, allow_missing=read_only)
+            check_directory(directory, allow_missing=read_only)
         for name in ("cache", "tmp"):
-            _check_directory(path / name, allow_missing=True)
+            check_directory(path / name, allow_missing=True)
     except (
         OSError,
         ValueError,

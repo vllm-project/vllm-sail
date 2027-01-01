@@ -38,6 +38,10 @@ on:
         description: Light Perf jobs resolved by the Nightly selector at the target SHA
         type: string
         default: ""
+      request_triton_write:
+        description: Request shared Triton access subject to trusted Nightly policy
+        type: boolean
+        default: false
       runtime_version:
         description: Nightly runtime version selected by the workflow ref
         type: string
@@ -389,6 +393,26 @@ jobs:
           python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image --github-output "$GITHUB_OUTPUT"
           printf '::add-mask::%s\n' /nas_aisw/datasets
 
+      # Use the verified checkout to decide both the mount and worker mode.
+      - name: Select Triton cache access before staging the worker
+        id: triton-cache
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          HARDWARE: ${{ inputs.hardware }}
+          PPU_TRITON_NIGHTLY_WRITERS: ${{ vars.PPU_TRITON_NIGHTLY_WRITERS }}
+          PPU_TRITON_PR_NIGHTLY_READERS: ${{ vars.PPU_TRITON_PR_NIGHTLY_READERS }}
+          REQUEST_WRITE: ${{ inputs.request_triton_write }}
+          PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
+          PR_MODE: ${{ inputs.pr_mode }}
+          SOURCE_SHA: ${{ inputs.pr_head_sha }}
+          WHEEL_SHA: ${{ inputs.wheel_source_sha }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          SKIP_WHEEL_BUILD: ${{ inputs.skip_wheel_build }}
+          VLLM_REF_OVERRIDE: ${{ inputs.vllm_ref }}
+          RUNTIME_IMAGE: ${{ steps.runtime-image.outputs.image }}
+          DISPATCH_USER: ${{ github.event.sender.type == 'User' && github.event.sender.login || '' }}
+        run: python3 -IS "$TRUSTED_DIR/scripts/ci/ppu_triton_cache_policy.py" >> "$GITHUB_OUTPUT"
+
       # cluster-run stages the whole workspace. Probe the NAS before checking
       # out candidate code or downloading its wheels.
       - name: Resolve PR model checkpoint on the cluster
@@ -418,6 +442,7 @@ jobs:
       - name: Set the Recipe worker mounts
         id: mounts
         env:
+          PPU_CI_TRITON_CACHE_MODE: ${{ steps.triton-cache.outputs.mode }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
           PR_CANDIDATE: ${{ inputs.selected_matrix != '' }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
@@ -470,6 +495,7 @@ jobs:
         id: recipe
         uses: t-head/ci-infra/cluster-run@ba98a604774ac1d5c5bcbf69fcb5694fd91f3d51
         env:
+          PPU_CI_TRITON_CACHE_MODE: ${{ steps.triton-cache.outputs.mode }}
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
           SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}

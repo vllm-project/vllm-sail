@@ -467,6 +467,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'test "${PPU_CI_SKIP_WHEEL_INSTALL:-}" = "false"\n'
         'test "${VLLM_USE_RUST_FRONTEND:-}" = "0"\n'
         'test "${VLLM_USE_RUST_BENCH:-}" = "0"\n'
+        'test "$TRITON_CACHE_DIR" = image-default\n'
         'if [[ "${TIER:-}" == fast_sanity ]]; then\n'
         '  test "$DG_CACHE_DIR" = "$DG_JIT_CACHE_DIR"\n'
         '  test "$DG_CACHE_DIR" != "$PPU_CI_DG_CACHE_DIR"\n'
@@ -513,6 +514,7 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         "PPU_CI_HF_HOME": str(hf_home),
         "PPU_CI_REUSE_CHECKPOINT_ROOT": str(ckpt_root),
         "PPU_CI_DG_CACHE_DIR": str(dg_root),
+        "TRITON_CACHE_DIR": "image-default",
         "TMPDIR": str(tmp_path),
         **extra_env,
     }
@@ -767,6 +769,7 @@ def test_pr_mounts_are_scoped_or_refused(tmp_path, external, revision, fast):
         env={
             **env,
             "PR_CANDIDATE": "true",
+            "PPU_CI_TRITON_CACHE_MODE": "seed",
             "MOUNT_LOG_DIR": str(log_dir),
             "MOUNT_JOB_NAME": job.name,
         },
@@ -1779,3 +1782,134 @@ def test_k8s_pod_entrypoint_fails_closed_when_probe_unavailable_for_host_remap(
     )
     assert res.returncode == 2
     assert "Unable to probe container PPU isolation" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "access,tier,expected",
+    [
+        ("shared", "model_sanity", "shared"),
+        ("shared", "light_perf", "shared"),
+        ("shared", "fast_sanity", "reject"),
+        ("seed", "model_sanity", "local"),
+        ("seed", "fast_sanity", "local"),
+        ("bad", "fast_sanity", "reject"),
+        ("off", "model_sanity", "image"),
+        ("timeout", "model_sanity", "private"),
+    ],
+)
+def test_recipe_triton_cache_handoff(tmp_path, access, tier, expected):
+    staged, root, bin_dir = _setup_staged_workspace(tmp_path, "recipe-sanity")
+    _install_fake_torch(tmp_path, bin_dir, host_device_count=1)
+    _install_dg_stack(bin_dir)
+    site = bin_dir / "image"
+    dist = site / "triton-3.7.1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Name: triton\nVersion: 3.7.1+ppu.2\n")
+    shim = bin_dir / "python"
+    shim.write_text(
+        shim.read_text().replace(
+            "*/ppu_k8s_dgcache_path.py",
+            '*/ppu_k8s_dgcache_path.py || "${3:-}" == */ppu_k8s_triton_cache.py',
+        )
+    )
+    mount = tmp_path / "execution"
+    nas = tmp_path / "readonly"
+    mount.mkdir()
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    entry = trusted / ENTRYPOINT.name
+    entry.write_text(
+        ENTRYPOINT.read_text()
+        .replace("/var/cache/vllm-ci/triton", str(mount))
+        .replace("/nas_aisw/vllmci_tritoncache", str(nas))
+    )
+    for helper in ENTRYPOINT.parent.glob("ppu_k8s_*.py"):
+        shutil.copy(helper, trusted)
+    if access == "timeout":
+        _write_exec(bin_dir / "timeout", "#!/bin/sh\nexit 124\n")
+    dataset = tmp_path / "datasets"
+    (dataset / "datasets/vision/EvalScope/data/gsm8k/v2/gsm8k").mkdir(parents=True)
+    (dataset / "hf_cache/hub").mkdir(parents=True)
+    _write_exec(
+        staged / ".ppu-test-source-100-1/scripts/ci/ppu_e2e_recipe_sanity.sh",
+        '#!/bin/sh\nset -eu\nmkdir -p "$RESULTS_DIR"\n'
+        'echo "$TRITON_CACHE_DIR" > "$TMPDIR/seen"\nexit 17\n',
+    )
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "CUDA_VISIBLE_DEVICES": "0",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": str(tier == "fast_sanity").lower(),
+        "PPU_CI_TRITON_CACHE_MODE": "shared" if access == "timeout" else access,
+        "PPU_CI_RECIPE_HARDWARE": "zhenwu_m890",
+        "TRITON_CACHE_DIR": "image",
+        "TIER": tier,
+        "MODEL_ID": "org/model",
+        "RECIPE_PATH": "recipe",
+        "POLICY_PATH": "policy",
+        "PPU_CI_DATASET_ROOT": str(dataset),
+        "PPU_CI_DG_CACHE_DIR": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["bash", entry, "recipe-sanity"], env=env, capture_output=True, text=True
+    )
+    seen = tmp_path / "seen"
+    if expected == "reject":
+        assert result.returncode == 2 and not seen.exists(), result.stderr
+        return
+    assert result.returncode == 17, result.stderr
+    selected = Path(seen.read_text().strip())
+    if expected == "image":
+        assert str(selected) == "image"
+    elif expected == "private":
+        assert selected.parent == tmp_path and selected.is_dir()
+    else:
+        assert selected == mount / "sdk-2.2.2/triton-3.7.1+ppu.2", result.stderr
+        assert selected.is_dir()
+    assert not nas.exists()
+
+
+@pytest.mark.parametrize(
+    "mode,candidate,access,allowed",
+    [
+        ("recipe-mounts", "false", "off", True),
+        ("recipe-mounts", "false", "shared", True),
+        ("recipe-mounts", "true", "shared", False),
+        ("recipe-fast-mounts", "false", "shared", False),
+        ("recipe-mounts", "false", "invalid", False),
+    ],
+)
+def test_only_approved_nightly_can_add_triton_mount(
+    tmp_path, mode, candidate, access, allowed
+):
+    output = tmp_path / "volumes"
+    result = subprocess.run(
+        ["bash", ENTRYPOINT, mode],
+        env={
+            **os.environ,
+            "PR_CANDIDATE": candidate,
+            "GITHUB_OUTPUT": str(output),
+            "PPU_CI_TRITON_CACHE_MODE": access,
+        },
+        capture_output=True,
+    )
+    if not allowed:
+        assert result.returncode == 2 and not output.exists()
+        return
+    assert result.returncode == 0
+    volumes = output.read_text().strip().removeprefix("volumes=").split(",")
+    expected = [
+        "/nas_aisw/datasets:/nas_aisw/datasets:ro",
+        "/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw",
+    ]
+    if access == "shared":
+        expected.append("/nas_aisw/vllmci_tritoncache:/var/cache/vllm-ci/triton:rw")
+    assert volumes == expected
