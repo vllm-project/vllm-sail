@@ -1221,9 +1221,7 @@ def megamoe_platform_gate(modules):
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         model_config=SimpleNamespace(),
         quant_config=None,
-        parallel_config=SimpleNamespace(
-            enable_eplb=True, use_ubatching=False, numa_bind=False
-        ),
+        parallel_config=SimpleNamespace(enable_eplb=True, use_ubatching=False),
         compilation_config=SimpleNamespace(custom_ops=[]),
         attention_config=SimpleNamespace(),
         speculative_config=None,
