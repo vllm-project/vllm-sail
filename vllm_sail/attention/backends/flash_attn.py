@@ -36,6 +36,7 @@ class PPUFlashAttentionBackend(FlashAttentionBackend):
     ) -> str | None:
         # The backend may be imported before SAIL rebinds the FA helpers.
         from vllm.v1.attention.backends.flash_attn import (
+            current_platform,
             flash_attn_supports_kv_cache_dtype,
             get_flash_attn_version,
         )
@@ -85,6 +86,7 @@ class PPUFlashAttentionBackend(FlashAttentionBackend):
             # PPU MODIFICATION: end
         if (
             use_mm_prefix
+            and not current_platform.is_xpu()
             and get_flash_attn_version(
                 head_size=head_size,
                 has_sinks=has_sink,

@@ -133,6 +133,12 @@ class PPUFlashMLASparseImpl(sparse.FlashMLASparseImpl):
             indices=topk_indices,
             softmax_scale=self.softmax_scale,
             topk_length=topk_length,
+            enable_batch_invariant=sparse.envs.VLLM_BATCH_INVARIANT,
+            **(
+                {"fp32_kv_scales": True}
+                if getattr(self, "fp32_kv_scales", False)
+                else {}
+            ),
         )
         # PPU MODIFICATION: end
 

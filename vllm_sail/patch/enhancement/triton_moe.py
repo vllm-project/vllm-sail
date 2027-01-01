@@ -643,6 +643,7 @@ def try_get_optimal_moe_config(
     dtype: str | None,
     M: int,
     block_shape: list[int] | None = None,
+    has_zp: bool = False,
 ) -> dict[str, int]:
     # PPU MODIFICATION: begin
     from vllm_sail.platform_utils import is_ppu
@@ -683,7 +684,11 @@ def try_get_optimal_moe_config(
             config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
         else:
             # Else use the default config
-            config = get_default_config(M, E, N, w1_shape[2], top_k, dtype, block_shape)
+            K = w1_shape[2] * 2 if dtype == "int4_w4a16" else w1_shape[2]
+            # PPU MODIFICATION: begin
+            # has_zp affects upstream's RDNA fast path only.
+            config = get_default_config(M, E, N, K, top_k, dtype, block_shape)
+            # PPU MODIFICATION: end
     return config
 
 
@@ -784,6 +789,7 @@ def fused_experts_impl(
         top_k_num,
         config_dtype,
         block_shape=block_shape,
+        has_zp=w1_zp is not None,
     )
 
     config = get_config_func(M)

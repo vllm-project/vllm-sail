@@ -215,6 +215,10 @@ def check_apply(modules, resident, router, source_root=None, copied=True, defer=
         activation_key=None,
         quantization_emulation=False,
         _lora_context=None,
+        fork_w13_lora=lambda *args, **kwargs: None,
+        join_w13_lora=lambda lora, cache: None,
+        fork_w2_lora=lambda lora, cache: None,
+        join_w2_lora=lambda lora, cache: None,
         # This fixture exercises legacy host assignment, with no tail consumer.
         _uses_post_gemm2_hook=lambda tokens: False,
         defer_finalize=defer,

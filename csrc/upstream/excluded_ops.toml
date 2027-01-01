@@ -6,7 +6,7 @@
 # tiers. vllm_sail/native/stubs.py registers each one so a call fails
 # with a named NotImplementedError instead of an AttributeError, and so
 # capability probes answer False instead of raising.
-# Upstream vLLM 26e4285ae427e415147d35d091963a8047c25168; compiled tiers a.
+# Upstream vLLM 025f09c99445b966ece85537938199e56268f4b4; compiled tiers a.
 
 [[op]]
 namespace = "_C_custom_ar"

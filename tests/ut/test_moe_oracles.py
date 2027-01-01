@@ -70,6 +70,7 @@ def moe_source_boundary(modules, upstream_source_root):
                 use_deepep_ll_kernels=format_name == "BatchedExperts",
                 use_nixl_ep_kernels=False,
                 use_deepep_v2_kernels=format_name == "PaddedStandard",
+                use_mooncake_ep_v2_kernels=False,
                 use_mooncake_ep_kernels=False,
                 use_moonep_kernels=False,
                 use_alltoall_batched_kernels=False,
@@ -1249,6 +1250,7 @@ def test_imported_requantization_release_keeps_runtime_parameters_and_loader(
 def _config(oracles):
     parallel = SimpleNamespace(
         use_deepep_v2_kernels=False,
+        use_mooncake_ep_v2_kernels=False,
         dp_size=1,
         ep_size=1,
     )
@@ -1566,6 +1568,7 @@ class _FakeExperts:
 def _select_config(oracles, *, backend: str, batched: bool):
     parallel = SimpleNamespace(
         use_deepep_v2_kernels=False,
+        use_mooncake_ep_v2_kernels=False,
         dp_size=1,
         ep_size=1,
     )

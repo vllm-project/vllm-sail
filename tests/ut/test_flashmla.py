@@ -263,7 +263,10 @@ def test_ppu_sparse_fp8_decode_forwards_native_query_without_padding(heads, quer
         _FP8_METHOD,
         {
             "torch": SimpleNamespace(uint8=uint8),
-            "sparse": SimpleNamespace(flash_mla_with_kvcache=provider),
+            "sparse": SimpleNamespace(
+                flash_mla_with_kvcache=provider,
+                envs=SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+            ),
         },
     )
     assert forward(impl, query, cache, indices, metadata) is result
@@ -281,6 +284,7 @@ def test_ppu_sparse_fp8_decode_forwards_native_query_without_padding(heads, quer
         indices=indices,
         softmax_scale=0.125,
         topk_length=None,
+        enable_batch_invariant=False,
     )
 
 
@@ -313,9 +317,9 @@ def test_sparse_fp8_decode_preserves_upstream_call_contract(upstream_source_root
     assert not original_call.args and not replacement_call.args
     # PPU resolves both providers on the backend module so lazy op rebinding
     # remains effective. Ignore only that namespace qualification.
-    assert ast.unparse(replacement_call).replace("sparse.", "") == ast.unparse(
-        original_call
-    )
+    assert ast.unparse(replacement_call).replace("sparse.", "").replace(
+        "getattr(self, 'fp32_kv_scales', False)", "self.fp32_kv_scales"
+    ) == ast.unparse(original_call)
 
 
 def test_ppu_sparse_fp8_decode_refreshes_length_dependent_schedule():
@@ -328,7 +332,9 @@ def test_ppu_sparse_fp8_decode_refreshes_length_dependent_schedule():
         {
             "torch": SimpleNamespace(uint8=object()),
             "sparse": SimpleNamespace(
-                flash_mla_with_kvcache=provider, get_mla_metadata=get_metadata
+                flash_mla_with_kvcache=provider,
+                get_mla_metadata=get_metadata,
+                envs=SimpleNamespace(VLLM_BATCH_INVARIANT=False),
             ),
         },
     )

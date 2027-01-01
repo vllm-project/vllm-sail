@@ -160,7 +160,9 @@ def _maybe_make_prepare_finalize_body(
             physical_to_global=physical_to_global,
             local_expert_global_ids=local_expert_global_ids,
         )
-    elif moe.use_deepep_v2_kernels:
+    # PPU MODIFICATION: begin
+    elif moe.use_deepep_v2_kernels or getattr(moe, "use_mooncake_ep_v2_kernels", False):
+        # PPU MODIFICATION: end
         assert moe.dp_size == all2all_manager.dp_world_size
 
         use_fp8_dispatch = (
@@ -177,7 +179,12 @@ def _maybe_make_prepare_finalize_body(
         )
         handle = all2all_manager.get_handle(all_to_all_args)
         kernel_config = get_current_vllm_config().kernel_config
-        prepare_finalize = DeepEPV2PrepareAndFinalize(
+        pf_cls = (
+            MooncakeEPV2PrepareAndFinalize
+            if moe.use_mooncake_ep_v2_kernels
+            else DeepEPV2PrepareAndFinalize
+        )
+        prepare_finalize = pf_cls(
             buffer=handle,
             num_dispatchers=all2all_manager.world_size,
             dp_size=all2all_manager.dp_world_size,
@@ -441,8 +448,11 @@ _ppu_factory = bind_body(_maybe_make_prepare_finalize_body, _all2all)
 def maybe_make_prepare_finalize(*args, **kwargs):
     if is_ppu(current_platform):
         moe = args[0] if args else kwargs["moe"]
-        # vLLM owns the DeepEP v2 layout, including the constructor ABI.
-        if not moe.use_deepep_v2_kernels:
+        # Both V2 backends are configured by the installed upstream factory.
+        if not (
+            moe.use_deepep_v2_kernels
+            or getattr(moe, "use_mooncake_ep_v2_kernels", False)
+        ):
             return _ppu_factory(*args, **kwargs)
     return _upstream_factory(*args, **kwargs)
 

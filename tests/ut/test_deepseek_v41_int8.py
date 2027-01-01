@@ -54,6 +54,8 @@ def test_operator_alias_inventory_matches_main(installed, upstream_source_root):
             BASE + ".common.ops",
             BASE + ".nvidia.flash_mla_mega_attn",
             BASE + ".nvidia.flashmla",
+            BASE + ".xpu.shardq",
+            BASE + ".xpu.xpu_sparse",
         },
     }
     for name, consumers in found.items():

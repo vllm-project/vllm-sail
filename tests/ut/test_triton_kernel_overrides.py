@@ -216,4 +216,9 @@ def test_registered_jit_arguments_match_core(worker, modules, upstream_source_ro
             assert (
                 inspect.signature(impl.fn).parameters["use_rounding"].default is False
             )
+        if name == "_engram_lookup_kernel" and "SOFTWARE_FP8" not in expected:
+            expected.append("SOFTWARE_FP8")
+            assert (
+                inspect.signature(impl.fn).parameters["SOFTWARE_FP8"].default is False
+            )
         assert impl.arg_names == expected

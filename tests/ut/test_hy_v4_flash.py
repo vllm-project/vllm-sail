@@ -143,7 +143,9 @@ def test_ppu_routes_through_bound_bodies(installed_patch):
         plugin.indexer_forward(*forward_args)
         is plugin._ppu_indexer_forward.return_value
     )
-    plugin._ppu_attention_init.assert_called_once_with(*init_args)
+    plugin._ppu_attention_init.assert_called_once_with(
+        *init_args, defer_reduction=False
+    )
     plugin._ppu_indexer_forward.assert_called_once_with(*forward_args)
     init.assert_not_called()
     forward.assert_not_called()

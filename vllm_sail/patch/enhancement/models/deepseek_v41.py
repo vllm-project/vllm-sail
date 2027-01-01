@@ -185,7 +185,6 @@ def _engram_forward(self, hidden_states, hash_ids, token_mask=None):
         or self.use_sequence_parallel
         or self._batch is not None
         or self.embed_tokens.tp_size != 1
-        or self._gather_columns is not None
         or torch.compiler.is_compiling()
         or torch.cuda.is_current_stream_capturing()
     ):

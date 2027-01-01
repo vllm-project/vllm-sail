@@ -36,6 +36,8 @@ patched ``get_mla_metadata`` returns at runtime.
 
 from __future__ import annotations
 
+from inspect import signature
+
 import torch
 from vllm.platforms import current_platform
 from vllm.v1.attention.ops import flashmla as _flashmla_ops
@@ -66,6 +68,7 @@ _FLASHMLA_ALIAS_CONSUMERS = {
     "flash_mla_sparse_fwd": (
         "vllm.models.deepseek_v4.nvidia.flashmla",
         "vllm.models.deepseek_v41.nvidia.flashmla",
+        "vllm.models.glm_loop.nvidia.attention",
         "vllm.models.hy_v4.nvidia.flashmla_sparse",
         "vllm.v1.attention.backends.mla.flashmla_sparse",
     ),
@@ -280,6 +283,13 @@ def flash_mla_with_kvcache(*args, **kwargs):
 
         # PPU MODIFICATION: begin
         args, kwargs = _ppu_sparse_fp8_args(args, kwargs)
+        for option in ("enable_batch_invariant", "fp32_kv_scales"):
+            if option not in kwargs:
+                continue
+            if not kwargs[option]:
+                del kwargs[option]
+            elif option not in signature(_ppu_impl).parameters:
+                raise NotImplementedError(f"The installed PPU FlashMLA lacks {option} support")
         # PPU MODIFICATION: end
         pushed = _fm_fmha_nvtx_push(kwargs)
         try:

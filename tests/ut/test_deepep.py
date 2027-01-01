@@ -19,7 +19,8 @@ from tests.support.source import (
 )
 
 
-def test_deepep_v2_delegates_expanded_layout_to_installed_factory(modules):
+@pytest.mark.parametrize("backend", ["deepep_v2", "mooncake_ep_v2"])
+def test_ep_v2_delegates_expanded_layout_to_installed_factory(modules, backend):
     from unittest.mock import Mock
 
     platform = NS(is_ppu=lambda: True)
@@ -31,7 +32,10 @@ def test_deepep_v2_delegates_expanded_layout_to_installed_factory(modules):
         maybe_roundup_layer_hidden_size=lambda *args: 0,
     )
     adapter = load_patch("vllm_sail/patch/enhancement/deepep.py")
-    moe = NS(use_deepep_v2_kernels=True)
+    moe = NS(
+        use_deepep_v2_kernels=backend == "deepep_v2",
+        use_mooncake_ep_v2_kernels=backend == "mooncake_ep_v2",
+    )
     dispatch = adapter.maybe_make_prepare_finalize
     assert dispatch(moe, None, expert_input_alignment=128) is upstream.return_value
     upstream.assert_called_once_with(moe, None, expert_input_alignment=128)
@@ -103,7 +107,7 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
             flags=re.DOTALL,
         )
     )
-    assert len(regions) == 5
+    assert len(regions) == 6
     original_dispatch = (
         "        use_fp8_dispatch = (\n"
         "            quant_config.quant_dtype == current_platform.fp8_dtype()\n"
@@ -117,6 +121,7 @@ def test_complete_factory_body_diff_is_limited_to_ppu_dispatch(upstream_source_r
         original_dispatch,
         "            max_tokens_per_rank=moe.max_num_tokens,\n",
         "",
+        "    elif moe.use_deepep_v2_kernels or moe.use_mooncake_ep_v2_kernels:\n",
     ]
     for region, replacement in reversed(list(zip(regions, replacements, strict=True))):
         source = source[: region.start()] + replacement + source[region.end() :]
@@ -156,6 +161,7 @@ def test_deepep_v2_preserves_upstream_expansion_and_alignment(
         use_deepep_ht_kernels=False,
         use_deepep_ll_kernels=False,
         use_deepep_v2_kernels=True,
+        use_mooncake_ep_v2_kernels=False,
         moe_parallel_config=NS(
             use_passthrough_all2all=False, use_all2all_kernels=True, sp_size=1
         ),
@@ -208,6 +214,7 @@ def test_mori_epv2_preserves_expert_partition_and_rank_offset(
         use_deepep_ht_kernels=False,
         use_deepep_ll_kernels=False,
         use_deepep_v2_kernels=False,
+        use_mooncake_ep_v2_kernels=False,
         use_mooncake_ep_kernels=False,
         use_moonep_kernels=False,
         use_mori_epv2_kernels=True,
@@ -283,6 +290,7 @@ def test_two_sided_factory_uses_real_constructor_dimensions(
         use_deepep_ht_kernels=False,
         use_deepep_ll_kernels=False,
         use_deepep_v2_kernels=False,
+        use_mooncake_ep_v2_kernels=False,
         use_mooncake_ep_kernels=False,
         use_moonep_kernels=False,
         use_mori_epv2_kernels=False,
@@ -368,6 +376,7 @@ def test_real_shared_oracle_factory_observes_installed_ppu_rebinding(
     )
     config = NS(
         use_deepep_v2_kernels=False,
+        use_mooncake_ep_v2_kernels=False,
         moe_parallel_config=NS(
             use_passthrough_all2all=False, use_all2all_kernels=False, dp_size=1
         ),
