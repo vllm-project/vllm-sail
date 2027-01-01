@@ -480,6 +480,7 @@ def test_real_streaming_session_mutates_owned_buffers_and_rehashes_kept_output(
     refreshed = []
     scheduler = NS(
         hash_block_size=2,
+        ec_connector=None,
         num_waiting_for_streaming_input=3,
         collect_stats=True,
         _refresh_queued_workload=refreshed.append,
