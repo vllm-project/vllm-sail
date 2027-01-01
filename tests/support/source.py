@@ -38,7 +38,10 @@ def source_root(source: str | None, *, required: bool = False) -> Path:
 
 
 def definition(path: Path, name: str):
-    node = ast.parse(path.read_text())
+    return _definition(ast.parse(path.read_text()), path, name)
+
+
+def _definition(node, path, name):
     for part in name.split("."):
         matches = [
             child
@@ -50,15 +53,27 @@ def definition(path: Path, name: str):
     return copy.deepcopy(node)
 
 
+def platform_imports(tree):
+    """Keep actual top-level helper imports. Rebound bodies need a local import."""
+    return [
+        stmt
+        for stmt in tree.body
+        if isinstance(stmt, ast.ImportFrom)
+        and stmt.module == "vllm_sail.platform_utils"
+    ]
+
+
 def function(relative, name, namespace):
     path = (PACKAGE_ROOT if str(relative).startswith("vllm_sail/") else ROOT) / relative
-    node = definition(path, name)
+    tree = ast.parse(path.read_text())
+    node = _definition(tree, path, name)
     node.decorator_list = []
     module = ast.Module(
         body=[
             ast.ImportFrom(
                 module="__future__", names=[ast.alias(name="annotations")], level=0
             ),
+            *platform_imports(tree),
             node,
         ],
         type_ignores=[],

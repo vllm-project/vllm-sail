@@ -8,7 +8,7 @@ Two tiers, following the suite's established split:
   carry well-formed mandatory metadata (``reason`` / ``remove_when``) on
   every ``@patch`` call. The patch modules themselves
   import their vLLM targets at import time — that is the framework's
-  convention (see ``custom_op_dispatch.py``) — so actually importing them
+  convention — so actually importing them
   is gated on vLLM being installed, exactly like ``test_patch_install.py``.
 * With vLLM: importing the subpackage must apply every patch, land each
   replacement on its target with the marker recording the original, and
@@ -314,16 +314,7 @@ def test_subpackage_wiring_is_present() -> None:
 
 @pytest.mark.requires_runtime
 def test_full_package_chain_on_clean_upstream() -> None:
-    """The full enhancement chain installs on a clean upstream vLLM.
-
-    Regression guard for a former known issue: on clean upstream,
-    ``SparseAttnIndexer`` subclasses ``CustomOp`` and inherits the
-    ``forward_ppu`` attribute installed by the Phase-2 ``custom_op_dispatch``
-    patch, which used to trip the double-patch guard of the Phase-4 additive
-    ``SparseAttnIndexer.forward_ppu`` patch. The patch framework now shadows
-    additive patches into the subclass namespace instead (see
-    ``test_patch_framework.py``), so the chain must import cleanly.
-    """
+    """The full enhancement chain installs on a clean upstream vLLM."""
     pytest.importorskip("torch", reason="requires torch")
     pytest.importorskip("vllm", reason="requires vLLM")
 
@@ -344,8 +335,7 @@ def installed_model_patches():
     # Load each models/ patch module in isolation instead of importing the
     # package: the parent enhancement/__init__ chain installs many more
     # patches, and loading in isolation keeps this fixture independent of
-    # unrelated patch failures. (The former clean-upstream forward_ppu
-    # collision that also motivated this is fixed in the patch framework.)
+    # unrelated patch failures.
     # Loading follows the package's own import order: some modules must
     # capture an upstream alias before another patch replaces it.
     import uuid

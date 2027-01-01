@@ -68,6 +68,7 @@ def test_forward_ppu_delegates_to_forward_cuda_on_fp8_ppu(monkeypatch) -> None:
     module = _patch_module()
     spy = _ForwardCudaSpy()
     monkeypatch.setattr(module, "current_platform", _fp8_ppu())
+    monkeypatch.setattr(module, "_upstream_forward_cuda", _ForwardCudaSpy.forward_cuda)
     monkeypatch.setattr(module, "_UPSTREAM_FORWARD_CUDA_KEYS", frozenset(_PIN_KEYS))
     q = torch.zeros(1)
     out = module.forward_ppu(spy, q, q, q, q, gate_score=None, topk_backend="triton")
@@ -110,14 +111,7 @@ def test_fwht_redirect_delegates_original_on_fp8_ppu(monkeypatch) -> None:
     markers = getattr(patch_module.fwht128_quant_fp8, PATCH_MARKER)
     key = "vllm.models.glm5next.nvidia.ops.kpool_compress.fwht128_quant_fp8"
     monkeypatch.setitem(markers, key, lambda _q: sentinel)
-    monkeypatch.setattr(
-        type(patch_module.current_platform), "is_ppu", lambda self: True
-    )
-    monkeypatch.setattr(
-        type(patch_module.current_platform),
-        "supports_fp8",
-        lambda self: True,
-    )
+    monkeypatch.setattr(patch_module, "current_platform", _fp8_ppu())
 
     q = torch.zeros((2, 128), dtype=torch.bfloat16)
     assert patch_module.fwht128_quant_fp8(q) is sentinel

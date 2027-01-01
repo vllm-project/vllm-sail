@@ -3,19 +3,10 @@
 # Copied bodies resolve globals in their upstream module through bind_body.
 """PPU patches for ``vllm.model_executor.layers.sparse_attn_indexer``.
 
-The fork makes three changes to ``SparseAttnIndexer``:
-
-* ``__init__`` rejects sharded indexer caches on PPU and warns instead
-  of raising when DeepGEMM is missing on PPU;
-  logits execution still requires SAIL DeepGEMM. Upstream raises on CUDA,
-  which PPU inherits via ``PlatformEnum.CUDA``. Verbatim body with markers —
-  delegation cannot intercept the upstream raise.
-* ``forward_native`` redirects to ``forward_ppu`` on PPU before the CUDA
-  branch. Verbatim body with markers (the fork's exact insertion point).
-* Adds ``forward_ppu``, which calls the PPU ``ppu_sparse_attn_indexer`` custom
-  op (registered by ``vllm_sail.ops``). Additive, installed with
-  ``allow_missing=True``; the enabled-custom-op path reaches it through the
-  ``custom_op_dispatch`` patch.
+The OOT subclass in registry/custom_ops reuses the copied constructor
+below. It rejects sharded caches and warns when DeepGEMM is missing,
+before upstream's CUDA-only error can fire. Both custom-op modes use
+the PPU sparse indexer kernel.
 
 The fork's module-level ``from vllm._ppu_ops import ppu_ops`` is what
 ``vllm_sail.ops`` replaces; importing it here ensures the custom op is
@@ -46,6 +37,7 @@ from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.enhancement.dsa_indexer_gate import int8_indexer_active
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.model_executor.layers.sparse_attn_indexer"
 
@@ -56,23 +48,6 @@ def _with_target_globals(fn):
     return bind_body(fn, _indexer)
 
 
-@patch(
-    _MODULE,
-    "SparseAttnIndexer.__init__",
-    reason=(
-        "PPU warns about a missing DeepGEMM in SparseAttnIndexer, while upstream "
-        "raises on CUDA. PPU inherits the CUDA raise via PlatformEnum.CUDA, so "
-        "the fork's PPU branch must run first. Delegation cannot intercept the "
-        "upstream raise, hence the verbatim body. PPU logits still require SAIL "
-        "DeepGEMM. The PPU op also publishes its required producer weights "
-        "dtype, following SparseMQAIndexer's contract. Reject indexer DCP "
-        "until the PPU op can merge and remap rank-local top-k indices."
-    ),
-    remove_when=(
-        "PPU can use upstream DeepGEMM and logits handling and supports "
-        "global top-k selection for DCP-sharded indexer caches."
-    ),
-)
 @_with_target_globals
 def sparse_attn_indexer_init(
     self,
@@ -127,7 +102,9 @@ def sparse_attn_indexer_init(
     # than threading them through per-step metadata.
     vllm_config = get_current_vllm_config()
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if is_ppu(current_platform):
         # Match SparseMQAIndexer's operator-owned producer contract. The
         # dense SAIL APIs require BF16 weights for MXFP4 and FP32 otherwise.
         self.weights_dtype = torch.bfloat16 if use_fp4_cache else torch.float32
@@ -146,7 +123,7 @@ def sparse_attn_indexer_init(
         vllm_config.attention_config.resolve_indexer_logits_dtype("float32")
     ]
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         # SAIL defaults to native BF16 reduction for MXFP4 and native FP32 reduction for FP8/INT8.
         default = "bfloat16" if use_fp4_cache else "float32"
         self.logits_dtype = STR_DTYPE_TO_TORCH_DTYPE[
@@ -164,7 +141,7 @@ def sparse_attn_indexer_init(
     )
     self.dcp_world_size = group_config.decode_context_parallel_size
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu() and self.dcp_world_size > 1:
+    if is_ppu(current_platform) and self.dcp_world_size > 1:
         raise NotImplementedError(
             "PPU SparseAttnIndexer requires indexer DCP size 1 "
             "(-dcp.indexer 1): cross-rank top-k merge and global index "
@@ -179,7 +156,7 @@ def sparse_attn_indexer_init(
         self.dcp_world_size > 1
         and not self.use_pcp
         # PPU MODIFICATION: begin
-        and not current_platform.is_ppu()
+        and not is_ppu(current_platform)
         # PPU MODIFICATION: end
         and parallel_config.dcp_comm_backend == "a2a"
         and not parallel_config.use_ubatching
@@ -201,10 +178,10 @@ def sparse_attn_indexer_init(
     # PPU MODIFICATION: begin
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
-    if current_platform.is_ppu() and not is_deep_gemm_supported():
+    if is_ppu(current_platform) and not is_deep_gemm_supported():
         logger.warning_once("SparseAttnIndexer requires SAIL DeepGEMM for PPU logits.")
     elif (
-        not current_platform.is_ppu()
+        not is_ppu(current_platform)
         and current_platform.is_cuda()
         and not has_deep_gemm()
     ):
@@ -249,7 +226,7 @@ def sparse_attn_indexer_init(
         # PPU MODIFICATION: begin
         if (
             self.dcp_world_size > 1
-            and not current_platform.is_ppu()
+            and not is_ppu(current_platform)
             and current_platform.is_cuda()
             and has_cutedsl()
         ):
@@ -285,7 +262,7 @@ _upstream_mqa_logits_mx_inputs = _indexer.mqa_logits_mx_inputs
 )
 def mqa_logits_mx_inputs_ppu(q, q_scale, weights, logits_dtype=torch.float32):
     result = _upstream_mqa_logits_mx_inputs(q, q_scale, weights, logits_dtype)
-    if q_scale is None or not current_platform.is_ppu():
+    if q_scale is None or not is_ppu(current_platform):
         return result
     q_scale_out, weights_out = result
     if weights_out.dtype != torch.bfloat16:
@@ -321,7 +298,7 @@ def fp8_fp4_mqa_logits_ppu(
     max_seqlen_k=None,
     logits_dtype=torch.float32,
 ):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_fp8_fp4_mqa_logits(
             q,
             kv,
@@ -371,7 +348,7 @@ def fp8_fp4_paged_mqa_logits_ppu(
     logits_dtype=torch.float32,
     indices=None,
 ):
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_fp8_fp4_paged_mqa_logits(
             q,
             kv_cache,
@@ -452,16 +429,6 @@ def _install_logits_dtype_pin() -> None:
 _install_logits_dtype_pin()
 
 
-@patch(
-    _MODULE,
-    "SparseAttnIndexer.forward_native",
-    reason=(
-        "Fork redirects SparseAttnIndexer.forward_native to forward_ppu on PPU "
-        "before the CUDA branch, so the disabled-custom-op path also uses the "
-        "PPU kernel; other platforms delegate to the upstream implementation."
-    ),
-    remove_when="upstream's forward_native grows a platform hook, or PPU stops overriding this op.",
-)
 def sparse_attn_indexer_forward_native(
     self,
     hidden_states: torch.Tensor,
@@ -469,24 +436,11 @@ def sparse_attn_indexer_forward_native(
     k: torch.Tensor | None,
     weights: torch.Tensor,
 ):
-    if current_platform.is_ppu():
-        return self.forward_ppu(hidden_states, q_quant, k, weights)
+    if is_ppu(current_platform):
+        return self.forward_cuda(hidden_states, q_quant, k, weights)
     return _upstream_forward_native(self, hidden_states, q_quant, k, weights)
 
 
-@patch(
-    _MODULE,
-    "SparseAttnIndexer.forward_ppu",
-    allow_missing=True,
-    reason=(
-        "PPU implementation of the sparse attention indexer, calling the PPU "
-        "ppu_sparse_attn_indexer custom op registered by vllm_sail.ops. Upstream "
-        "has no forward_ppu; installed additively and reached through the "
-        "custom_op_dispatch patch (enabled path) or the forward_native redirect "
-        "(disabled path)."
-    ),
-    remove_when="upstream adds a forward_ppu hook and the PPU op moves into the dispatch ladder.",
-)
 def sparse_attn_indexer_forward_ppu(
     self,
     hidden_states: torch.Tensor,

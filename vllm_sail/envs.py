@@ -21,6 +21,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from vllm_sail.platform_utils import is_ppu
+
 # ---------------------------------------------------------------------------
 # Declarations for static analysis and IDE completion only.
 #
@@ -216,7 +218,7 @@ def _default_on_m890_plus() -> Callable[[], bool]:
         try:
             from vllm.platforms import current_platform
 
-            return current_platform.is_ppu() and current_platform.has_device_capability(
+            return is_ppu(current_platform) and current_platform.has_device_capability(
                 (8, 9)
             )
         except Exception:

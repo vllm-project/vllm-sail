@@ -6,10 +6,7 @@ These are not bug fixes and not optimisations — they are the small set of
 additions that let a CUDA-compatible plugin reuse upstream vLLM's CUDA code
 paths. Removing any of them breaks PPU.
 
-Import order is significant for `platform_predicates` (must come first: every
-other patch may call `current_platform.is_ppu()`) and for `attention` (must
-come after `custom_op_dispatch`, which installs the `forward_ppu` dispatch
-reroute that the attention `forward_ppu` additions rely on).
+Import order is significant for providers imported by value by later patches.
 """
 
 from vllm_sail.patch.enhancement import platform_predicates  # noqa: F401  (must be first)
@@ -17,9 +14,7 @@ from vllm_sail.patch.enhancement import cumem
 from vllm_sail.patch.enhancement import pynccl  # noqa: F401  (before communicators)
 from vllm_sail.patch.enhancement import import_gates  # noqa: F401  (before kernel consumers)
 from vllm_sail.patch.enhancement import native_prefill_probes  # noqa: F401
-from vllm_sail.patch.enhancement import custom_op_dispatch  # noqa: F401
-from vllm_sail.patch.enhancement import attention  # noqa: F401  (needs custom_op_dispatch)
-from vllm_sail.patch.enhancement import fused_act  # noqa: F401  (needs custom_op_dispatch)
+from vllm_sail.patch.enhancement import attention  # noqa: F401
 from vllm_sail.patch.enhancement import compressed_tensors_ppu
 from vllm_sail.patch.enhancement import deepep  # noqa: F401
 from vllm_sail.patch.enhancement import deep_gemm_redirect  # noqa: F401
@@ -74,5 +69,4 @@ from vllm_sail.patch.enhancement import triton_moe  # noqa: F401
 
 from vllm_sail.patch.enhancement import dense  # noqa: F401
 
-from vllm_sail.patch.enhancement import fp8_quant  # noqa: F401
 from vllm_sail.patch.enhancement.models import qwen3_fused_quant  # noqa: F401
