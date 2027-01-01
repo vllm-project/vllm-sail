@@ -188,7 +188,7 @@ def test_delayed_prenorm_and_epilogue_contract(
 def test_non_ppu_delayed_body_matches_upstream(upstream_source_root, name):
     class RemovePPUBranch(ast.NodeTransformer):
         def visit_If(self, node):
-            if ast.unparse(node.test) == "current_platform.is_ppu()":
+            if ast.unparse(node.test) == "is_ppu(current_platform)":
                 return node.orelse
             return self.generic_visit(node)
 

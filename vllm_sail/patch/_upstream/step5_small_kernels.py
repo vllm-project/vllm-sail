@@ -36,8 +36,9 @@ class Step5DecoderLayer:
                     and (shared_output.requires_grad or moe_output.requires_grad)
                 )
             ):
-                is_ppu = getattr(current_platform, "is_ppu", None)
-                if callable(is_ppu) and is_ppu():
+                from vllm_sail.platform_utils import is_ppu
+
+                if is_ppu(current_platform):
                     return moe_output, shared_output
             # PPU MODIFICATION: end
             combined = (
@@ -72,6 +73,8 @@ class Step5DecoderLayer:
         tuple[torch.Tensor, torch.Tensor]
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
     ):
+        from vllm_sail.platform_utils import is_ppu
+
         if _shared_input is not None:
             hidden_states, residual = self.input_layernorm._forward_with_shared(
                 hidden_states, _shared_input, residual
@@ -79,8 +82,7 @@ class Step5DecoderLayer:
         elif (
             self.fp32_residual_connection
             or (
-                hasattr(current_platform, "is_ppu")
-                and current_platform.is_ppu()
+                is_ppu(current_platform)
                 and hidden_states.dtype == torch.bfloat16
                 and (residual is None or residual.dtype == torch.bfloat16)
             )
@@ -114,8 +116,7 @@ class Step5DecoderLayer:
         if (
             self.fp32_residual_connection
             or (
-                hasattr(current_platform, "is_ppu")
-                and current_platform.is_ppu()
+                is_ppu(current_platform)
                 and hidden_states.dtype == torch.bfloat16
                 and residual.dtype == torch.bfloat16
             )
@@ -170,11 +171,10 @@ class Step5Model:
             # PPU MODIFICATION: end
         residual = None
         # PPU MODIFICATION: begin
+        from vllm_sail.platform_utils import is_ppu
+
         pending_shared = None
-        is_ppu = getattr(current_platform, "is_ppu", None)
-        allow_deferred = (
-            callable(is_ppu) and is_ppu()
-        )
+        allow_deferred = is_ppu(current_platform)
         # PPU MODIFICATION: end
         for i in range(self.start_layer, self.end_layer):
             layer = self.layers[i]

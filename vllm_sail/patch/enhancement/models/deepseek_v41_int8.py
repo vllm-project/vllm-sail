@@ -14,6 +14,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.models.deepseek_v41.config import int8_w8a8_enabled
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _PREFIX = "vllm.models.deepseek_v41"
 REASON = "PPU V4.1 W8A8 uses INT8 DSA and software FP8 main-cache operators."
@@ -27,7 +28,7 @@ _gather = cache_utils.dequantize_and_gather_k_cache
 def _uses_int8():
     # These operators have no module receiver; like V4's capability dispatch,
     # read a decision fixed at model construction rather than the runtime config.
-    return current_platform.is_ppu() and int8_w8a8_enabled()
+    return is_ppu(current_platform) and int8_w8a8_enabled()
 
 
 @patch(
@@ -135,7 +136,7 @@ def rope_quant_insert(
     implementation = _store
     # PPU MODIFICATION: begin
     # Integer cache encoding is independent of the checkpoint W8A8 switch and must precede the FP writer.
-    if current_platform.is_ppu() and getattr(kv_cache, "dtype", None) == torch.int8:
+    if is_ppu(current_platform) and getattr(kv_cache, "dtype", None) == torch.int8:
         from vllm_sail.models.deepseek_v41.ops.latent_store import rope_quant_insert_int
 
         return rope_quant_insert_int(
@@ -183,7 +184,7 @@ def dequantize_and_gather_k_cache(
     max_gather_len=None,
 ):
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu() and k_cache.dtype == torch.int8:
+    if is_ppu(current_platform) and k_cache.dtype == torch.int8:
         if use_fnuz:
             raise ValueError("direct INT KV does not support FNUZ decoding")
         from vllm_sail.models.deepseek_v41.ops.cache_gather import register_ops
@@ -250,7 +251,7 @@ def dequantize_and_gather_k_cache(
     # ``max_gather_len`` only sizes the upstream grid, so the fixed-width
     # software grid below does not need it.
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.is_device_capability((8, 0))
         and not use_fnuz
         and k_cache.dtype == torch.uint8

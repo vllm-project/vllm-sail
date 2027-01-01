@@ -45,6 +45,7 @@ from vllm_sail.models.inkling2.attention import PPUInkling2Attention
 from vllm_sail.models.inkling2.contracts import CheckpointLoad, is_draft_weight
 from vllm_sail.models.inkling2.moe import PPUInkling2MoE
 from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
+from vllm_sail.platform_utils import is_ppu
 
 
 class PPUInkling2DecoderLayer(Inkling2DecoderLayer):
@@ -159,7 +160,7 @@ class PPUInkling2ForConditionalGeneration(Inkling2ForConditionalGeneration):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
         if not (
-            current_platform.is_ppu() and current_platform.is_device_capability((8, 9))
+            is_ppu(current_platform) and current_platform.is_device_capability((8, 9))
         ):
             raise ValueError("Inkling2 mixed-precision PPU models require Zhenwu M890")
         quant_config = vllm_config.quant_config

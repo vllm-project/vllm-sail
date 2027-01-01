@@ -26,6 +26,7 @@ import torch
 
 from vllm_sail import envs
 from vllm_sail.models.minimax_m3_msa.adapter import sail_msa_available
+from vllm_sail.platform_utils import is_ppu
 
 #: Sparse block size == index-K block == KV-cache page size.
 PAGE_SIZE = 128
@@ -59,7 +60,7 @@ def ppu_arch() -> str | None:
     """``"ppu_15"`` (890P), ``"ppu_10"`` (810E), or ``None`` off PPU."""
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return None
     try:
         capability = torch.cuda.get_device_capability()

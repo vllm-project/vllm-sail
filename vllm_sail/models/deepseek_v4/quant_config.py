@@ -21,6 +21,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
+from vllm_sail.platform_utils import is_ppu
+
 _DEEPSEEK_V4_EXPERT_DTYPES = ("fp4", "fp8")
 
 if TYPE_CHECKING:
@@ -158,7 +160,7 @@ class DeepseekV4FP8Config(Fp8Config):
             model_type == "deepseek_mtp" and "DeepSeekV4MTPModel" in architectures
         )
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and quant_method == "mxfp4"
             and is_v4_like
             and hf_quant_cfg.get("fp8_channelwise_layers")

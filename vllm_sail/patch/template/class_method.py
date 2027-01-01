@@ -31,8 +31,8 @@ def forward(self, hidden_states):
     #
     # then:
     #
-    #   from vllm.platforms import current_platform   # lazy: inside the body
-    #   if not current_platform.is_ppu():
+    #   from vllm_sail.platform_utils import is_ppu
+    #   if not is_ppu():
     #       return _upstream_forward(self, hidden_states)
     #   ...
     raise NotImplementedError("TODO")

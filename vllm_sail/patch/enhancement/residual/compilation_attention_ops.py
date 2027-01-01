@@ -5,8 +5,8 @@ The fork adds ``"vllm::ppu_sparse_attn_indexer"`` (+1 line) to
 ``CompilationConfig._attention_ops`` in ``vllm/config/compilation.py`` — the
 class-level list of attention ops that ``set_splitting_ops_for_v1`` copies into
 ``splitting_ops`` for piecewise cudagraphs. Without it, the PPU indexer op
-(registered by ``vllm_sail.ops`` and dispatched from the patched
-``SparseAttentionIndexer.forward_ppu``) is not treated as an attention
+(registered by ``vllm_sail.ops`` and dispatched from
+``PPUSparseAttnIndexer.forward_cuda``) is not treated as an attention
 boundary, unlike its upstream sibling ``vllm::sparse_attn_indexer``.
 
 This is distinct from ``PPUPlatform.apply_config_platform_defaults`` appending

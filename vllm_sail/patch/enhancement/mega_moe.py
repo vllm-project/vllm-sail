@@ -6,6 +6,7 @@ from __future__ import annotations
 import sys
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _REASON = "SAIL MegaMoE needs PPU-specific expert kernels and scale layouts."
 _REMOVE_WHEN = "vLLM supports selecting an out-of-tree MegaMoE expert backend."
@@ -23,7 +24,7 @@ def install() -> None:
     global _installed
     from vllm.platforms import current_platform
 
-    if _installed or not current_platform.is_ppu():
+    if _installed or not is_ppu(current_platform):
         return
 
     from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe

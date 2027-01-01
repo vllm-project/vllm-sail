@@ -9,8 +9,10 @@ def is_ppu(platform=None) -> bool:
 
         platform = current_platform
 
-    # Platform.__getattr__ can proxy unknown names to torch or return None.
-    # Avoid that lookup on platforms with a different device name.
+    # UnspecifiedPlatform only sets device_type. Its __getattr__ warns and
+    # proxies unknown attributes to torch, even for a device_name lookup.
+    if getattr(type(platform), "device_type", None) == "":
+        return False
     if getattr(platform, "device_name", "ppu") != "ppu":
         return False
     predicate = getattr(platform, "is_ppu", None)

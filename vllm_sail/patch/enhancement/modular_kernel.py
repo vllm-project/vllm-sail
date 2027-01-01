@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
 )
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _upstream_moe_problem_size = FusedMoEExpertsModular.moe_problem_size
 
@@ -57,7 +58,7 @@ def moe_problem_size(self, a1, w1, w2, topk_ids):
 
     if (
         not _UPSTREAM_ALREADY_DOUBLES_K
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and w1.dtype == torch.uint8
         and a1.dtype == torch.uint8
     ):
@@ -115,7 +116,7 @@ def apply(
 
     capacity = None
     if (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and not self.is_monolithic
         and self.moe_config.moe_parallel_config.use_deepep_ll_kernels
     ):

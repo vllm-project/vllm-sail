@@ -5,6 +5,7 @@ from vllm.config import model
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _upstream_get_dtype = model._get_and_verify_dtype
 
@@ -20,7 +21,7 @@ _upstream_get_dtype = model._get_and_verify_dtype
 )
 def get_and_verify_dtype(model_id, config, dtype, **kwargs):
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu() and isinstance(dtype, str) and dtype.lower() == "auto":
+    if is_ppu(current_platform) and isinstance(dtype, str) and dtype.lower() == "auto":
         quant = getattr(config, "quantization_config", None)
         if quant is None:
             quant = getattr(getattr(config, "text_config", None), "quantization_config", None)

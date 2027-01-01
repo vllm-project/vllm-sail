@@ -31,12 +31,13 @@ def _load_runtime():
 
     import vllm_sail
     from vllm_sail.patch.utils import PATCH_MARKER
+    from vllm_sail.platform_utils import is_ppu
 
     # Capture the class before installation, as pynccl.py does by value.
     load_general_plugins()
     from vllm.distributed.device_communicators import pynccl, pynccl_wrapper
 
-    assert current_platform.is_ppu(), current_platform
+    assert is_ppu(current_platform), current_platform
     assert torch.cuda.is_available(), "No usable PPU in this container"
     assert pynccl.NCCLLibrary is NCCLLibrary is pynccl_wrapper.NCCLLibrary
     for target, implementation in (

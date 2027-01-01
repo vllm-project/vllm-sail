@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.distributed.device_communicators.flashinfer_all_reduce"
 _META = dict(
@@ -49,7 +50,7 @@ else:
 
 
 def _resolve_fi_ar_backend(group) -> tuple[str | None, bool]:
-    if current_platform.is_ppu() and current_platform.is_device_capability((9, 0)):
+    if is_ppu(current_platform) and current_platform.is_device_capability((9, 0)):
         logger.info_once(
             "PPU 1.7 disables the FlashInfer allreduce+norm fusion: its trtllm "
             "workspace JIT requires nvfp4 intrinsics PPU does not provide."

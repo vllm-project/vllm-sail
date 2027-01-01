@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail import _custom_ops as sail_ops
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _original_gdn = gdn.gdn_prefill_conv_supported
 _original_ihc = ops.ihc_boundary_supported
@@ -21,7 +22,7 @@ _gdn_meta = dict(
 
 @patch("vllm.model_executor.layers.mamba.ops.gdn_prefill_conv", "gdn_prefill_conv_supported", **_gdn_meta)
 def gdn_prefill_conv_supported(x, weight, conv_states, head_k_dim, head_v_dim):
-    return not current_platform.is_ppu() and _original_gdn(
+    return not is_ppu(current_platform) and _original_gdn(
         x, weight, conv_states, head_k_dim, head_v_dim
     )
 
@@ -38,7 +39,7 @@ if getattr(_consumer, "gdn_prefill_conv_supported", None) is _original_gdn:
     remove_when="Upstream vLLM supports out-of-tree plugin dispatch for ihc_boundary.",
 )
 def ihc_boundary_supported(hc_mult, hidden_size, *, fp8_out=False):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return sail_ops.hy_v4_ihc_boundary_supported(hc_mult, hidden_size, fp8_out=fp8_out)
     return (not fp8_out or hidden_size % 512 == 0) and _original_ihc(hc_mult, hidden_size)
 
@@ -65,7 +66,7 @@ def ihc_boundary(
     fp8_out=False,
     post_eps=None,
 ):
-    if current_platform.is_ppu() and sail_ops.ensure_hy_v4_ihc_ops_initialized():
+    if is_ppu(current_platform) and sail_ops.ensure_hy_v4_ihc_ops_initialized():
         return sail_ops.hy_v4_ihc_boundary(
             residual,
             x,

@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.v1.worker.gpu.sample.topk_topp_sampler"
 _META = dict(
@@ -51,7 +52,7 @@ else:
 
 
 def flashinfer_sampler_supported() -> bool:
-    if current_platform.is_ppu() and current_platform.is_device_capability((9, 0)):
+    if is_ppu(current_platform) and current_platform.is_device_capability((9, 0)):
         logger.info_once(
             "PPU 1.7 uses the native top-k/top-p sampler: FlashInfer's sampling "
             "JIT conflicts with the installed SDK headers."

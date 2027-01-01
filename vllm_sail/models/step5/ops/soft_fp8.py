@@ -41,6 +41,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 try:
     from triton.language.target_info import cuda_capability_geq
@@ -735,9 +736,9 @@ class ByteFP8Launch:
                 and args[index].dtype == torch.float16
                 for index in byte_args
             )
-            is_ppu = current_platform.is_ppu()
+            on_ppu = is_ppu(current_platform)
             launch_grid = grid
-            if not (half or is_ppu):
+            if not (half or on_ppu):
                 return self._submit_paged(
                     self.upstream[grid], args, kwargs, source, "upstream_paged"
                 )
@@ -750,7 +751,7 @@ class ByteFP8Launch:
             # Slot-first keeps the CSA update; only per-token lacks it.
             if (
                 self.optimize_indexer
-                and is_ppu
+                and on_ppu
                 and args[26] in (4, 8)
                 and args[28] == 1
                 and args[30] in (32, 64)
@@ -894,9 +895,8 @@ class DirectScoresLaunch(ByteFP8Launch):
 
     @staticmethod
     def _eligible(grid, args):
-        if (
-            envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v0"
-            or not current_platform.is_ppu()
+        if envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE == "v0" or not is_ppu(
+            current_platform
         ):
             return False
         if len(args) != 30 or not isinstance(grid, tuple) or len(grid) != 2:

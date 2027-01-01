@@ -22,6 +22,8 @@ from vllm.models.deepseek_v4.nvidia.mtp import (
 )
 from vllm.platforms import current_platform
 
+from vllm_sail.platform_utils import is_ppu
+
 _EXPERT_SCALE_RE = re.compile(r"\.experts\.\d+\.w[123]\.scale$")
 
 
@@ -86,7 +88,7 @@ class DeepSeekV4MTP(NvidiaDeepSeekV4MTP):
         # PPU mxfp4 MoE + fp8 channelwise dense uses ``.weight_scale`` (no
         # ``_inv``) for both experts and channelwise dense layers.
         has_fp8_channelwise = False
-        if current_platform.is_ppu() and expert_dtype == "fp4":
+        if is_ppu(current_platform) and expert_dtype == "fp4":
             quant_cfg = getattr(self.config, "quantization_config", {}) or {}
             has_fp8_channelwise = bool(quant_cfg.get("fp8_channelwise_layers"))
         expert_scale_suffix = (

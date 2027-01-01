@@ -11,6 +11,8 @@ from vllm.models.deepseek_v41.quant_config import (
 )
 from vllm.platforms import current_platform
 
+from vllm_sail.platform_utils import is_ppu
+
 
 class DeepseekV41FP8Config(UpstreamDeepseekV41FP8Config):
     """Reuse upstream MXFP8 and MoE dispatch; specialize PPU mixed exports."""
@@ -35,7 +37,7 @@ class DeepseekV41FP8Config(UpstreamDeepseekV41FP8Config):
 
     @classmethod
     def override_quantization_method(cls, hf_quant_cfg, user_quant, hf_config=None):
-        if not current_platform.is_ppu() or not isinstance(hf_quant_cfg, dict):
+        if not is_ppu(current_platform) or not isinstance(hf_quant_cfg, dict):
             return None
         model_type = getattr(hf_config, "model_type", None)
         # SpeculativeConfig validates the draft before DSpark restores its
@@ -87,7 +89,7 @@ class DeepseekV41FP8Config(UpstreamDeepseekV41FP8Config):
 
     def get_quant_method(self, layer, prefix):
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and isinstance(layer, LinearBase)
             and self.fp8_channelwise_layers
         ):

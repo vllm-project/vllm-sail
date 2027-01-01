@@ -21,6 +21,7 @@ from vllm_sail.model_executor.layers.quantization.online_conversion.selection im
     is_ignored,
     is_mixed_layer,
 )
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -95,7 +96,7 @@ class Fp8ToInt8Config(QuantizationConfig):
         selected = select_conversion(
             hf_quant_cfg.get("quant_method"),
             user_quant,
-            is_ppu=current_platform.is_ppu(),
+            is_ppu=is_ppu(current_platform),
         )
         if selected is not None:
             logger.info_once(
@@ -115,7 +116,7 @@ class Fp8ToInt8Config(QuantizationConfig):
         self.ignored_layers = mapped(self._target_ignored)
 
     def get_quant_method(self, layer, prefix):
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             raise ValueError("Online checkpoint conversion is supported only on PPU")
         if isinstance(layer, VocabParallelEmbedding):
             return None

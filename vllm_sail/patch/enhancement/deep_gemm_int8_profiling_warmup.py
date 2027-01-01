@@ -24,6 +24,7 @@ import functools
 import time
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _TARGET_MODULE = "vllm.v1.worker.gpu.model_runner"
 _TARGET = f"{_TARGET_MODULE}.GPUModelRunner.profile_run"
@@ -33,7 +34,7 @@ def _budget_grouped_int8_warmup(runner) -> None:
     """Warm the int8 grouped DeepGEMM variant up inside the profiling window."""
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return
     # kv_cache_memory_bytes sizes the cache manually; there is no budget to move.
     cache_config = getattr(runner, "cache_config", None)

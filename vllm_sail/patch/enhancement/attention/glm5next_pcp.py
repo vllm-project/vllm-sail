@@ -8,6 +8,7 @@ from copy import copy
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MANAGER = "vllm.v1.worker.gpu.pcp_manager"
 _MODEL = "vllm.models.glm5next.common.model"
@@ -23,7 +24,7 @@ def _enabled(config):
     return (
         config.parallel_config.prefill_context_parallel_size > 1
         and config.model_config.architecture in _ARCHITECTURES
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
     )
 
 

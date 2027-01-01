@@ -16,8 +16,9 @@ def test_step5_fused_router(monkeypatch, rows, renormalize):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", "1")
     vllm_sail.register_out_of_tree()
@@ -80,8 +81,9 @@ def test_fused_router_preserves_small_probabilities(
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", "1")
     vllm_sail.register_out_of_tree()
@@ -131,8 +133,9 @@ def test_fused_router_padding_zeroes_weights(
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires Zhenwu M890 (PPU SM89)")
     monkeypatch.setenv("VLLM_SAIL_STEP5_FUSED_ROUTER", "1")
     vllm_sail.register_out_of_tree()
@@ -168,8 +171,9 @@ def test_step5_router_nan_matches_independent_topk(parallel):
     from vllm.platforms import current_platform
 
     from vllm_sail.models.step5.ops.fused_router import _reduce_router_kernel
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         pytest.skip("Requires an M890 PPU")
     logits = torch.linspace(-1, 1, 352, device="cuda").view(1, 352)
     logits[0, 0] = torch.nan

@@ -12,6 +12,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.registry.moe_backends._extend import extend_enum
 
 _MODULE = "vllm.model_executor.layers.fused_moe.oracle.mxfp4"
@@ -164,7 +165,7 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
     backends = _upstream_get_priority_backends_for_gpt_oss()
     from vllm.platforms import current_platform
 
-    if current_platform.is_ppu() and Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4 not in backends:
+    if is_ppu(current_platform) and Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4 not in backends:
         backends[0:0] = list(_PPU_CANDIDATES)
     return backends
 
@@ -179,7 +180,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
     backends = _upstream_get_priority_backends()
     from vllm.platforms import current_platform
 
-    if current_platform.is_ppu() and Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4 not in backends:
+    if is_ppu(current_platform) and Mxfp4MoeBackend.PPU_DEEPGEMM_MXFP4 not in backends:
         insertion = backends.index(Mxfp4MoeBackend.DEEPGEMM_MXFP4) + 1
         backends[insertion:insertion] = list(_PPU_CANDIDATES)
     return backends
@@ -227,7 +228,7 @@ _upstream_select_deepseek_v4 = oracle.select_deepseek_v4_mxfp4_moe_backend
 def select_deepseek_v4_mxfp4_moe_backend(config):
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_select_deepseek_v4(config)
     activation_key = None
     if not current_platform.is_device_capability((8, 0)):

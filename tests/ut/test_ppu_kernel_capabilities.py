@@ -40,13 +40,15 @@ def test_compressor_complete_body_matches_provider_outside_ppu_regions(
         assert inspect.cleandoc(
             ast.get_docstring(copied, clean=False)
         ) == inspect.cleandoc(ast.get_docstring(original, clean=False))
+    platform_import = copied.body.pop(0 if name == "__init__" else 1)
+    assert ast.unparse(platform_import) == "from vllm_sail.platform_utils import is_ppu"
     copied.body[0] = original.body[0]
     for node in ast.walk(copied):
         if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp):
             node.test.values = [
                 value
                 for value in node.test.values
-                if ast.unparse(value) != "not current_platform.is_ppu()"
+                if ast.unparse(value) != "not is_ppu(current_platform)"
             ]
     assert ast.dump(copied, include_attributes=False) == ast.dump(
         original,

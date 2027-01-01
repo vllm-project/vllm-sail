@@ -23,6 +23,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 _META = dict(
@@ -98,7 +99,7 @@ _original = _utils.dispatch_unquantized_gemm
 
 @patch(_utils.__name__, "dispatch_unquantized_gemm", **_META)
 def dispatch_unquantized_gemm(linear_backend: str = "auto"):
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         return ppu_unquantized_gemm
     return _original(linear_backend)
 
@@ -180,7 +181,7 @@ def _step5_mtp_init(original):
     @wraps(original)
     def __init__(self, vllm_config, prefix):
         original(self, vllm_config=vllm_config, prefix=prefix)
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             self.eh_proj.forward = MethodType(_step5_eh_forward, self.eh_proj)
 
     __init__._sail_step5_dense_eh = True
@@ -250,7 +251,7 @@ def vocab_parallel_embedding_init(self, *args, **kwargs):
     # PPU MODIFICATION: begin
     if (
         self.use_fused_embedding
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and current_platform.is_device_capability((8, 9))
     ):
         self.use_fused_embedding = False

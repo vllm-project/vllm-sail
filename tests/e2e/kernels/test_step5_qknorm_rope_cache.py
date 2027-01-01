@@ -29,9 +29,10 @@ def test_qknorm_rope_cache(
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
     sm80 = current_platform.is_device_capability(80)
-    if not current_platform.is_ppu() or not (
+    if not is_ppu(current_platform) or not (
         sm80 or current_platform.has_device_capability(89)
     ):
         pytest.skip("Requires Zhenwu 810E or M890 PPU")

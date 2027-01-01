@@ -11,6 +11,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = 'vllm.models.muse_spark.common.ops.fused_routing'
 _META = dict(
@@ -35,7 +36,7 @@ else:
     )
     @functools.wraps(_original_can_use)
     def can_use_muse_spark_routing(*args, **kwargs):
-        return not current_platform.is_ppu() and _original_can_use(*args, **kwargs)
+        return not is_ppu(current_platform) and _original_can_use(*args, **kwargs)
 
     for _name in (
         "vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router",
@@ -175,7 +176,7 @@ if not _unavailable:
     @patch(_MODULE, 'fused_muse_spark_routing', **_META)
     @functools.wraps(_original)
     def fused_muse_spark_routing(*args, **kwargs):
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             return _ppu_routing(*args, **kwargs)
         return _original(*args, **kwargs)
 

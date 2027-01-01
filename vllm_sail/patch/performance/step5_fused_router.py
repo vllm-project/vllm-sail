@@ -2,6 +2,7 @@
 """Optimize Step5 independent and split-K routing on M890."""
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 
 _installed = False
 
@@ -181,13 +182,13 @@ def install() -> None:
     from vllm.platforms import current_platform
 
     # PPU MODIFICATION: begin — Route at installation; 810E bypasses MegaMoE/GEMM.
-    if current_platform.is_ppu() and current_platform.is_device_capability(80):
+    if is_ppu(current_platform) and current_platform.is_device_capability(80):
         if envs.VLLM_SAIL_STEP5_FUSED_ROUTER:
             _install_independent_topk_sm80()
         _installed = True
         return
     # PPU MODIFICATION: end
-    if not current_platform.is_ppu() or not current_platform.is_device_capability(89):
+    if not is_ppu(current_platform) or not current_platform.is_device_capability(89):
         return
 
     fuse_router = envs.VLLM_SAIL_STEP5_FUSED_ROUTER

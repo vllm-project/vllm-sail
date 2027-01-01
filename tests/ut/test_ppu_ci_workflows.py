@@ -5099,7 +5099,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert "PIP_INDEX_URL" not in text
     assert text.count("python -m pip install") == 1
     assert "requirements/dev.txt" not in text
-    assert "current_platform.is_ppu()" in text
+    assert "is_ppu(current_platform)" in text
     assert "VLLM_TARGET_DEVICE=cpu" in text
     assert "torch.cuda.is_available()" in text
     assert "assert count == expected" in text

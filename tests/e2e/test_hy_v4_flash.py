@@ -20,7 +20,9 @@ def runtime():
     vllm_sail.register_out_of_tree()
     from vllm.platforms import current_platform
 
-    assert current_platform.is_ppu(), "cap89 device present but PPU plugin not active"
+    from vllm_sail.platform_utils import is_ppu
+
+    assert is_ppu(current_platform), "cap89 device present but PPU plugin not active"
     from vllm.v1.attention.ops import flashmla as mla_ops
 
     from tests.e2e.kernels import _reference as ref

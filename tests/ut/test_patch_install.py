@@ -136,8 +136,9 @@ def test_patches_actually_land(installed_patches) -> None:
 
     from vllm_sail.patch.utils import PATCH_MARKER
 
-    assert hasattr(Platform, "is_ppu")
+    assert "is_ppu" not in vars(Platform)
     assert "forward_ppu" not in vars(CustomOp)
+    assert not getattr(Platform.is_sleep_mode_available, PATCH_MARKER, None)
     assert not getattr(CustomOp.dispatch_forward, PATCH_MARKER, None)
 
     # Replacements carry the marker recording what they replaced.
@@ -222,13 +223,13 @@ def test_every_patch_has_metadata(installed_patches) -> None:
 
 @pytest.mark.requires_runtime
 def test_is_ppu_false_for_non_ppu_platforms(installed_patches) -> None:
-    """The additive predicate must be safe for every platform, not just PPU."""
+    """The local predicate must be safe on platforms without a PPU method."""
     from vllm.platforms.interface import Platform
 
     class _NotPPU(Platform):
         device_name = "cuda"
 
-    assert Platform.is_ppu(_NotPPU()) is False
+    assert is_ppu(_NotPPU()) is False
 
 
 @pytest.mark.requires_runtime
@@ -248,6 +249,7 @@ def test_is_ppu_true_for_the_ppu_platform(installed_patches) -> None:
         pytest.skip(f"vLLM compiled extensions unavailable: {exc}")
 
     platform = PPUPlatform()
+    assert is_ppu(platform) is True
     assert platform.is_ppu() is True
     # The compatibility declaration that makes upstream's CUDA code paths work.
     assert platform.is_cuda() is True

@@ -13,6 +13,7 @@ from vllm.platforms import current_platform
 from vllm_sail import envs
 from vllm_sail.patch.utils import patch
 from vllm_sail.step5_sparse_cases import profiled
+from vllm_sail.platform_utils import is_ppu
 
 _TARGET = "vllm.models.step5.common.ops.sparse_indexer"
 _REASON = "Step5 selector_v2 exact FP32 radix candidate reusing stabilization; off by default, chosen by UT performance."
@@ -37,7 +38,7 @@ def install():
     def select(scores, current, topk, backend="auto", **kwargs):
         # vLLM 0.35 adds an out buffer and a history-only mode; selector_v2
         # implements neither, so those calls stay on upstream.
-        if (not envs.VLLM_SAIL_STEP5_DSA_SELECTOR_PPU or not current_platform.is_ppu()
+        if (not envs.VLLM_SAIL_STEP5_DSA_SELECTOR_PPU or not is_ppu(current_platform)
                 or kwargs.get("out") is not None
                 or kwargs.get("history_only", False)
                 or backend not in ("auto", "per_row") or not 0 < topk <= 1024

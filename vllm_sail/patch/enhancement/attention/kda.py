@@ -24,6 +24,7 @@ from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm_sail import envs as ppu_envs
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.kimi_k3.nvidia.kda"
 _META = dict(
@@ -68,7 +69,7 @@ def is_fused_kda_decode_supported(
     conv_state_dtype: torch.dtype,
     recurrent_state_dtype: torch.dtype,
 ) -> bool:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_is_fused_kda_decode_supported(
             num_heads,
             head_dim,
@@ -105,7 +106,7 @@ def is_flashkda_supported(
     recurrent_state_dtype: torch.dtype,
     lower_bound: float | None,
 ) -> bool:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_is_flashkda_supported(
             head_dim, input_dtype, recurrent_state_dtype, lower_bound
         )
@@ -142,7 +143,7 @@ def _flashkda_prefill(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not (current_platform.is_ppu() and ppu_envs.VLLM_SAIL_USE_PLA):
+    if not (is_ppu(current_platform) and ppu_envs.VLLM_SAIL_USE_PLA):
         return _upstream_flashkda_prefill(
             q,
             k,
@@ -198,7 +199,7 @@ def _forward(
     beta: torch.Tensor,
     core_attn_out: torch.Tensor,
 ) -> None:
-    if current_platform.is_ppu() and ppu_envs.VLLM_SAIL_USE_PLA:
+    if is_ppu(current_platform) and ppu_envs.VLLM_SAIL_USE_PLA:
         metadata = get_forward_context().attn_metadata
         m = metadata.get(self.prefix) if isinstance(metadata, dict) else None
         # Exactly upstream's fully fused decode branch: that is the only case
@@ -254,7 +255,7 @@ def _init(
     aux_stream: torch.cuda.Stream | None = None,
     run_gemm_rs_ar: bool = False,
 ) -> None:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         _upstream_init(self, config, vllm_config, prefix, aux_stream, run_gemm_rs_ar)
         return
 
@@ -448,7 +449,7 @@ def _create_recoverssm_context(
 
 @patch(_MODULE, "KimiK3DeltaAttention.get_cache_checkpoint_alignment", **_META)
 def _get_cache_checkpoint_alignment(self):
-    if current_platform.is_ppu() and self.kda_prefill_backend == "flashkda":
+    if is_ppu(current_platform) and self.kda_prefill_backend == "flashkda":
         # PLA can export the final state only.
         return None
     return _upstream_get_cache_checkpoint_alignment(self)

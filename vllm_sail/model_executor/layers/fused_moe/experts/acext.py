@@ -21,11 +21,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
+from vllm_sail.platform_utils import is_ppu
+
 logger = init_logger(__name__)
 
 
 # Acext availability check
-if current_platform.is_ppu() and current_platform.is_device_capability((8, 0)):
+if is_ppu(current_platform) and current_platform.is_device_capability((8, 0)):
     try:
         from vllm_sail.utils.acext import load_acext
 
@@ -70,7 +72,7 @@ class AcextExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_current_device() -> bool:
-        return current_platform.is_ppu()
+        return is_ppu(current_platform)
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

@@ -19,7 +19,9 @@ def test_kda_constructor_reserves_workspace_before_norm(monkeypatch, backend):
     from vllm.platforms import current_platform
     from vllm.v1.worker.workspace import WorkspaceManager
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         pytest.skip("requires the installed SAIL platform")
     provider = importlib.import_module("vllm.models.kimi_k3.nvidia.kda")
     attention = provider.KimiK3DeltaAttention

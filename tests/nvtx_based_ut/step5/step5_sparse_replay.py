@@ -941,7 +941,9 @@ def _topk(torch, case, geo, work, backend, views, args):
     if backend == "deep_select":
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        from vllm_sail.platform_utils import is_ppu
+
+        if is_ppu(current_platform):
             from vllm_sail.utils.deep_select import can_use_deep_select
 
             supported = can_use_deep_select(scores, k)
@@ -996,9 +998,11 @@ def _topk(torch, case, geo, work, backend, views, args):
         if direct_deep_select:
             from vllm.platforms import current_platform
 
+            from vllm_sail.platform_utils import is_ppu
+
             if backend != "deep_select":
                 raise Unsupported("Direct DeepSelect dump requires deep_select backend")
-            if current_platform.is_ppu():
+            if is_ppu(current_platform):
                 from vllm_sail.utils.deep_select import deep_select_topk as run
             else:
                 from vllm.model_executor.layers.indexer_topk import (
@@ -1433,8 +1437,9 @@ def _packed(torch, case, geo, work, backend, views, args):
             from vllm.platforms import current_platform
 
             from vllm_sail.models.step5.ops.soft_fp8 import ByteFP8Launch
+            from vllm_sail.platform_utils import is_ppu
 
-            if isinstance(leaf, ByteFP8Launch) and current_platform.is_ppu():
+            if isinstance(leaf, ByteFP8Launch) and is_ppu(current_platform):
                 leaf, actual_backend = leaf.ppu, "software_paged"
         config.update(actual_backend=actual_backend, actual_leaf=_entry(leaf))
         # Group-major staging is a production cost for this baseline, inside each call.

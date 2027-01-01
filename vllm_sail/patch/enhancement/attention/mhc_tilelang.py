@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _upstream_prenorm = _tilelang._hc_prenorm_gemm_outputs
 
@@ -27,7 +28,7 @@ def _hc_prenorm_gemm_outputs(
     hc_mult: int,
     use_tilelang_fallback: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_prenorm(
             x,
             fn,

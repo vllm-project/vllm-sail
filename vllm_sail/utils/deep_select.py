@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail import envs
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.step5_sparse_cases import profiled
 
 logger = init_logger(__name__)
@@ -55,7 +56,7 @@ def _wheel_supports_fp32() -> bool:
 
 def is_deep_select_available() -> bool:
     return (
-        current_platform.is_ppu()
+        is_ppu(current_platform)
         and current_platform.has_device_capability(89)
         and envs.VLLM_SAIL_USE_DEEPSELECT
         and _wheel() is not None

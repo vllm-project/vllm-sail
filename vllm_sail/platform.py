@@ -20,6 +20,7 @@ from vllm.platforms.cuda import CudaPlatformBase
 from vllm.platforms.interface import DeviceCapability, PlatformEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_sail import platform_utils
 from vllm_sail.native.hgml import HgmlError, get_hgml
 
 if TYPE_CHECKING:
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
 logger = init_logger(__name__)
+is_ppu = platform_utils.is_ppu
 
 # PyTorch >= 2.5 enables the cuDNN SDPA backend by default, which crashes on
 # some models. See https://github.com/huggingface/diffusers/issues/9704.
@@ -118,9 +120,8 @@ class PPUPlatform(CudaPlatformBase):
       ``distributed/parallel_state.py``, ``distributed/stateless_coordinator.py``)
       correctly fall through to the CUDA behaviour PPU wants.
 
-    PPU is distinguished from real CUDA by ``current_platform.is_ppu()``,
-    available here before general plugins run. The platform-predicate patch
-    later adds the method to the upstream base for non-PPU platforms.
+    Use ``is_ppu(current_platform)`` from ``vllm_sail.platform_utils`` to
+    distinguish PPU from CUDA before and after general plugins run.
 
     See ``docs/developer_guide/architecture.md``.
     """
@@ -342,12 +343,11 @@ class PPUPlatform(CudaPlatformBase):
 
     @classmethod
     def is_ppu(cls) -> bool:
-        """Expose PPU identity even before general-plugin patches install.
+        """Retain the PPU-specific predicate for existing callers."""
+        return True
 
-        Direct imports of registered kernels can precede that lifecycle. Relying
-        on its additive base-class patch makes upstream's __getattr__ return
-        None, turning is_ppu() into a NoneType call at import time.
-        """
+    def is_sleep_mode_available(self) -> bool:
+        """PPU supports sleep mode independently of vLLM's enum allow-list."""
         return True
 
     @classmethod

@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.distributed.device_communicators.all2all"
 _TARGET = "DeepEPLLAll2AllManager._make_all2all_kwargs"
@@ -65,7 +66,7 @@ def install() -> None:
         buffer_kwargs = _upstream_make_all2all_kwargs(self, *args, **kwargs)
         from vllm.platforms import current_platform
 
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             buffer_kwargs.pop("enable_shrink", None)
         return buffer_kwargs
 

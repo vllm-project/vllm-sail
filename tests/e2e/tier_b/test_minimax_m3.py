@@ -46,9 +46,10 @@ def test_bf16_router_load_and_fp32_logits(monkeypatch, force_fp32):
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     from vllm_sail import register_out_of_tree
+    from vllm_sail.platform_utils import is_ppu
 
     register_out_of_tree()
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("MiniMax BF16 router test requires a PPU")
     for module in ("layers.linear", "parameter"):
         prefix = f"vllm.model_executor.{module}.get_tensor_model_parallel"
@@ -115,8 +116,9 @@ def test_dspark_context_k_norm(num_tokens, num_kv_heads, strided):
     from vllm.platforms import current_platform
 
     from vllm_sail import register_out_of_tree
+    from vllm_sail.platform_utils import is_ppu
 
-    assert current_platform.is_ppu()
+    assert is_ppu(current_platform)
     register_out_of_tree()
     torch.manual_seed(42)
     eps = 1e-6

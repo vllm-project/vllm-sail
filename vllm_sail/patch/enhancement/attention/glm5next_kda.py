@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.glm5next.common.kda"
 _META = dict(
@@ -68,7 +69,7 @@ def _resolve_kda_prefill_backend(
     state_dtype: torch.dtype = torch.float32,
 ) -> str:
     if not (
-        current_platform.is_ppu() and current_platform.is_device_capability((9, 0))
+        is_ppu(current_platform) and current_platform.is_device_capability((9, 0))
     ):
         # PPU 1.0/1.5 and non-PPU: upstream decision, unchanged (the pinned
         # upstream resolver also takes the recurrent state dtype).

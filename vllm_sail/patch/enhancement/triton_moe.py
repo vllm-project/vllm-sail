@@ -15,6 +15,7 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.bodies import bind_body
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _META = dict(
     reason="PPU tuned configurations require per-projection launch parameters, VALU and PPU Triton kernels.",
@@ -53,6 +54,8 @@ def invoke_fused_moe_triton_kernel(
 ):
     # PPU MODIFICATION: begin
     # PPU uses the pointer kernel; sorted activation buffers require NVIDIA TMA.
+    from vllm_sail.platform_utils import is_ppu
+
     if A_is_sorted or C_is_sorted:
         raise ValueError("PPU Triton MoE requires unsorted activation buffers")
     from vllm_sail.model_executor.layers.fused_moe.triton_kernels import (
@@ -168,7 +171,7 @@ def invoke_fused_moe_triton_kernel(
 
     even_Ks = (
         B.size(2) % BLOCK_SIZE_K == 0
-        and current_platform.is_ppu()
+        and is_ppu(current_platform)
         and current_platform.has_device_capability((8, 9))
         and _aiu_load_ok
     )
@@ -557,6 +560,10 @@ def get_moe_wna16_block_config(
     real_top_k: int,
     block_size_m: int,
 ):
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if "BLOCK_SIZE_N" in config and "BLOCK_SIZE_K" in config:
         # optimal block config is set
         return {}
@@ -605,7 +612,7 @@ def get_moe_wna16_block_config(
             num_blocks = num_blocks // 2
 
         # PPU MODIFICATION: begin
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             # size_k must divisible by BLOCK_SIZE_K
             # BLOCK_SIZE_K must divisible by group_size
             if size_k % block_size_k or block_size_k % group_size:
@@ -637,6 +644,10 @@ def try_get_optimal_moe_config(
     M: int,
     block_shape: list[int] | None = None,
 ) -> dict[str, int]:
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     from vllm.model_executor.layers.fused_moe import get_config
 
     override_config = get_config()
@@ -652,7 +663,7 @@ def try_get_optimal_moe_config(
         # PPU MODIFICATION: begin
 
         if (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and dtype in ["int4_w4a16", "int8_w8a16"]
             and block_shape is not None
             and should_moe_wna16_use_cuda(
@@ -703,6 +714,10 @@ def fused_experts_impl(
     w2_bias: torch.Tensor | None = None,
     per_out_ch_quant: bool | None = None,
 ) -> torch.Tensor:
+    # PPU MODIFICATION: begin
+    from vllm_sail.platform_utils import is_ppu
+    # PPU MODIFICATION: end
+
     if ocp_mx_scheme is not None:
         raise NotImplementedError(
             f"Using ocp_mx_scheme={ocp_mx_scheme} in functional fused_experts call is "
@@ -903,7 +918,7 @@ def fused_experts_impl(
     )
 
     # PPU MODIFICATION: begin
-    if current_platform.is_ppu() and M > 1024:
+    if is_ppu(current_platform) and M > 1024:
         moe_sum_reduce_triton(
             intermediate_cache3.view(*intermediate_cache3.size()),
             out_hidden_states,
@@ -965,7 +980,7 @@ def _install(module, name, body, *, target_name=None):
 
     @functools.wraps(original)
     def dispatch(*args, **kwargs):
-        if current_platform.is_ppu():
+        if is_ppu(current_platform):
             if name == "fused_experts_impl":
                 from vllm_sail import envs as ppu_envs
 

@@ -40,6 +40,7 @@ from tests.support.source import (
     function,
     linear_support_base,
     load_moe_oracle,
+    platform_imports,
 )
 from tests.ut.test_step5_decode_score_v2 import _direct_launch_fixture
 
@@ -510,8 +511,9 @@ def test_qwen4_exp_mega_moe_block_installation(installed_model_patches) -> None:
     from vllm.platforms import current_platform
 
     from vllm_sail.patch.utils import PATCH_REGISTRY, original_of
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("requires the PPU platform")
     block = mega_moe.Qwen4ExpMegaMoeBlock
     assert block is model.Qwen4ExpMegaMoeBlock
@@ -1051,7 +1053,11 @@ def _load_step5_soft_bodies(names, namespace):
     for node in bodies:
         node.decorator_list = []
     module = ast.Module(
-        body=[*ast.parse("from __future__ import annotations").body, *bodies],
+        body=[
+            *ast.parse("from __future__ import annotations").body,
+            *platform_imports(tree),
+            *bodies,
+        ],
         type_ignores=[],
     )
     exec(compile(module, str(path), "exec"), namespace)
@@ -1241,11 +1247,7 @@ def _joint_launch_fixture(
     )
     _load_step5_soft_bodies(["ByteFP8Launch"], namespace)
     path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/joint_prepare.py"
-    tree = ast.parse(path.read_text(), filename=str(path))
-    body = next(n for n in tree.body if isinstance(n, ast.ClassDef))
-    exec(
-        compile(ast.Module(body=[body], type_ignores=[]), str(path), "exec"), namespace
-    )
+    function(path, "JointPrepareLaunch", namespace)
     # vLLM 0.35 appends FP8_QUERY and QScale to _joint_prepare.
     args = [None] * 62
     shapes = {
@@ -1678,15 +1680,7 @@ def _sm80_direct_fixture(
         query_len,
     ]
     path = PACKAGE_ROOT / "vllm_sail/models/step5/ops/direct_scores_sm80.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "SM80DirectScoresLaunch"
-    )
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    cls = namespace["SM80DirectScoresLaunch"]
+    cls = function(path, "SM80DirectScoresLaunch", namespace)
     monkeypatch.setattr(
         cls, "_sm80_kernel", staticmethod(lambda: type(launch.ppu)("sm80"))
     )
@@ -1776,11 +1770,6 @@ def test_direct_installs_architecture_once_without_changing_sm89(
         SimpleNamespace(SM80DirectScoresLaunch=factory("sm80")),
     )
     path = PACKAGE_ROOT / "vllm_sail/patch/enhancement/models/step5_soft_fp8.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.FunctionDef) and n.name == "_direct_launcher"
-    )
     namespace = dict(
         current_platform=SimpleNamespace(
             is_ppu=lambda: ppu, is_device_capability=lambda c: c == capability
@@ -1789,10 +1778,8 @@ def test_direct_installs_architecture_once_without_changing_sm89(
             DirectScoresLaunch=factory("original"), _direct_scores="baseline"
         ),
     )
-    exec(
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    name, args, kwargs = namespace["_direct_launcher"]("upstream")
+    launcher = function(path, "_direct_launcher", namespace)
+    name, args, kwargs = launcher("upstream")
     assert (name, args, kwargs) == (
         expected,
         ("upstream", "baseline"),
@@ -2584,9 +2571,12 @@ def test_nvfp4_copied_selector_keeps_complete_upstream_body(upstream_source_root
     branch = branches[0]
     assert len(branch.body) == 1 and isinstance(branch.body[0], ast.If)
     guard = branch.body[0]
-    assert ast.unparse(guard.test) == "not current_platform.is_ppu()"
+    assert ast.unparse(guard.test) == "not is_ppu(current_platform)"
     assert not guard.orelse
     branch.body = guard.body
+    assert (
+        ast.unparse(copied.body.pop(1)) == "from vllm_sail.platform_utils import is_ppu"
+    )
     assert ast.dump(copied, include_attributes=False) == ast.dump(
         original, include_attributes=False
     )

@@ -11,6 +11,7 @@ from vllm.triton_utils import tl, triton
 
 from vllm_sail import envs
 from vllm_sail.models.step5.ops.soft_fp8 import ByteFP8Launch, _indexer_norm_rope
+from vllm_sail.platform_utils import is_ppu
 
 logger = init_logger(__name__)
 
@@ -31,7 +32,7 @@ class JointPrepareLaunch(ByteFP8Launch):
     def _fallback_reason(grid, args, kwargs):
         if not envs.VLLM_SAIL_STEP5_JOINT_PREPARE:
             return "disabled"
-        if not current_platform.is_ppu():
+        if not is_ppu(current_platform):
             return "platform"
         if len(args) != 62 or not isinstance(grid, tuple) or len(grid) != 2:
             return "launch_contract"
@@ -154,7 +155,7 @@ class JointPrepareLaunch(ByteFP8Launch):
             self.optimized.ppu
             if reason is None and self.optimized is not None
             else self.ppu
-            if current_platform.is_ppu()
+            if is_ppu(current_platform)
             else self.upstream
         )
         logger.info(

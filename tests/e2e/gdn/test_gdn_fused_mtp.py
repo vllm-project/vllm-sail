@@ -41,8 +41,9 @@ def runtime():
 
     from vllm_sail.attention.gdn_decode import has_fused_gdn_kernel
     from vllm_sail.attention.pla_decode import get_sail_cuda_pla_k_last
+    from vllm_sail.platform_utils import is_ppu
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         pytest.skip("requires the PPU platform")
     assert has_fused_gdn_kernel(), "Build/install the native GDN MTP kernel"
     return SimpleNamespace(

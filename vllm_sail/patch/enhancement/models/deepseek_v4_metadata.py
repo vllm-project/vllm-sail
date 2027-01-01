@@ -9,6 +9,7 @@ from vllm.models.deepseek_v4 import attention
 from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 
 _MODULE = "vllm.models.deepseek_v4.attention"
 _METADATA = dict(
@@ -40,7 +41,7 @@ def cache_init(self, *args, n_head=None, q_head_dim=None, **kwargs):
 )
 def indexer_init(self, *args, **kwargs):
     _indexer_init(self, *args, **kwargs)
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         self.k_cache.n_head = self.n_head
         self.k_cache.q_head_dim = self.head_dim
 
@@ -54,7 +55,7 @@ def indexer_init(self, *args, **kwargs):
 def get_kv_cache_config(self, vllm_config):
     layer = _cache_spec(self, vllm_config)
     spec = layer.spec
-    if current_platform.is_ppu():
+    if is_ppu(current_platform):
         spec = replace(
             spec, indexer_n_head=self.n_head, indexer_q_head_dim=self.q_head_dim
         )

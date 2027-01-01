@@ -8,6 +8,7 @@ from vllm.triton_utils import tl, triton
 from vllm_sail import envs
 from vllm_sail.models.step5.ops.soft_fp8 import DirectScoresLaunch, e4m3_dot
 from vllm_sail.models.step5.ops.sparse_attention_opt import _direct_split_epilogue
+from vllm_sail.platform_utils import is_ppu
 
 
 @triton.jit
@@ -97,9 +98,8 @@ class SM80DirectScoresLaunch(DirectScoresLaunch):
 
     @staticmethod
     def _sm80_eligible(grid, args):
-        if (
-            envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE != "v1"
-            or not current_platform.is_ppu()
+        if envs.VLLM_SAIL_STEP5_DSA_SCORE_DECODE != "v1" or not is_ppu(
+            current_platform
         ):
             return False
         if len(args) != 30 or not isinstance(grid, tuple) or len(grid) != 2:

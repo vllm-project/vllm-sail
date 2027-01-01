@@ -14,7 +14,9 @@ def runtime(monkeypatch):
     vllm_sail.register_out_of_tree()
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    from vllm_sail.platform_utils import is_ppu
+
+    if not is_ppu(current_platform):
         pytest.skip("requires PPU")
     # Standalone, unsharded layer test; no distributed process group is needed.
     import vllm.model_executor.parameter as parameter

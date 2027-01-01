@@ -57,10 +57,11 @@ import vllm_sail
 # Platform discovery can succeed even if the wheel has unresolved native symbols.
 import vllm_sail._upstream_C
 from vllm.platforms import current_platform
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.compat import check_vllm_compatibility
 
 check_vllm_compatibility(force=True, strict=True)
-assert current_platform.is_ppu(), current_platform
+assert is_ppu(current_platform), current_platform
 assert torch.cuda.is_available(), "the pin UT pod requires a PPU driver/device"
 print("SAIL PyTorch:", torch.__version__, torch.__file__)
 print("vLLM:", vllm.__file__)

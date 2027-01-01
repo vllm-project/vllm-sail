@@ -10,6 +10,7 @@ from vllm.model_executor.layers.fused_moe.oracle import unquantized as oracle
 
 import vllm_sail.envs as ppu_envs
 from vllm_sail.patch.utils import patch
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.registry.moe_backends._extend import extend_enum
 
 _MODULE = "vllm.model_executor.layers.fused_moe.oracle.unquantized"
@@ -47,7 +48,7 @@ def _get_priority_backends(
 ) -> list[UnquantizedMoeBackend]:
     from vllm.platforms import current_platform
 
-    if not current_platform.is_ppu():
+    if not is_ppu(current_platform):
         return _upstream_get_priority_backends(moe_config)
 
     from vllm_sail.model_executor.layers.fused_moe.experts.acext import (

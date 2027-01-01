@@ -39,6 +39,7 @@ from vllm_sail.model_executor.layers.quantization.utils.mxfp4_utils import (
 )
 from vllm_sail.models.inkling2.contracts import resolve_moe_backend
 from vllm_sail.models.inkling2.quant_config import PPUInkling2MixedConfig
+from vllm_sail.platform_utils import is_ppu
 from vllm_sail.utils.deep_gemm import (
     is_deep_gemm_supported,
     m_grouped_fp4_gemm_nt_nopad,
@@ -159,7 +160,7 @@ class PPUInkling2Experts(nn.Module):
     @staticmethod
     def _check_runtime_supported() -> None:
         if not (
-            current_platform.is_ppu()
+            is_ppu(current_platform)
             and current_platform.is_device_capability((8, 9))
             and is_deep_gemm_supported()
         ):

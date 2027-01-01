@@ -35,9 +35,10 @@ def runtime(monkeypatch):
     from vllm.platforms import current_platform
 
     import vllm_sail
+    from vllm_sail.platform_utils import is_ppu
 
     vllm_sail.register_out_of_tree()
-    assert current_platform.is_ppu()
+    assert is_ppu(current_platform)
     assert torch.cuda.get_device_capability() == (8, 0)
     monkeypatch.setenv("VLLM_TRITON_JIT_WARMUP_NUM_THREADS", "2")
 
