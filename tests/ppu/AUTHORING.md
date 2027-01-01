@@ -268,9 +268,12 @@ CI runners. Promotion follows three tiers:
    benchmarking and result export. Other ranks run headless. Validate
    each layout separately, including offline loading of any draft weights.
 
-   Use the reviewed GSM8K golden for the same chip, checkpoint and sampling
-   contract under `tests/e2e/models/_golden/`. Parallel layouts can share
-   this reference. Preserve the serving metadata of the measured layout.
+   Use one [GSM8K reference](../e2e/models/_golden/README.md) per canonical
+   Recipe `model_id` across chips, quantizations and parallel layouts.
+   The source is the default M890 variant unless the model has an explicit
+   entry in `_MODEL_SANITY_GOLDEN_SOURCES`. Verify the source checkpoint,
+   use matching sampling settings and preserve the ±0.02 accuracy band.
+   Capture the reference on the designated source variant and chip.
    A full evaluation without a golden can export a candidate for review.
    The accuracy gate stays red until the approved golden is committed.
 

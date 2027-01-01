@@ -8908,7 +8908,11 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
         "accuracy_gate": {"method": "golden_band"},
         "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
     }
-    resolved = {"golden_model_key": "sample", "hardware": "zhenwu_m890"}
+    resolved = {
+        "golden_model_key": "sample-int8",
+        "hardware": "zhenwu_810e",
+        "golden_reference": {"golden_model_key": "sample", "chip": "890p"},
+    }
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
 
     golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
@@ -8919,7 +8923,11 @@ def test_model_sanity_coverage_requires_committed_accuracy_golden(
     (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
     assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
     assert not ppu_recipe.model_sanity_has_accuracy_golden(
-        policy, {**resolved, "hardware": "zhenwu_810e"}
+        policy,
+        {
+            **resolved,
+            "golden_reference": {"golden_model_key": "sample", "chip": "810e"},
+        },
     )
     policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
     assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)

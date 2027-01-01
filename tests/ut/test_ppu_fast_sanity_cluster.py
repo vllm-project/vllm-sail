@@ -313,8 +313,8 @@ def _kimi_model_policy(tmp_path, monkeypatch, preset, devices, with_golden):
     if with_golden:
         evaluation = next(s for s in stages if s["kind"] == "evalscope")
         record = gate.build_accuracy_golden(
-            model_key="kimi_k3_1_mxfp4" if devices == 8 else "kimi_k3_1_w4a16",
-            chip="890p" if devices == 8 else "810e",
+            model_key="kimi_k3_1_mxfp4",
+            chip="890p",
             checkpoint=doc["model_id"],
             dataset_cfg=runner._resolve_dataset_spec(evaluation["dataset"]),
             generation_cfg=evaluation["generation"],
@@ -491,10 +491,18 @@ def test_distributed_model_sanity(
     assert all(f"node {rank} log" in log for rank in ranks)
     if scenario == "pending":
         candidate = json.loads(pending.read_text())
+        assert candidate["chip"] == ("890p" if devices == 8 else "810e")
+        assert candidate["model"] == (
+            "kimi_k3_1_mxfp4" if devices == 8 else "kimi_k3_1_w4a16"
+        )
         assert candidate["serving"]["ppu_count"] == nodes * devices
         assert candidate["serving"]["config_digest"] == summary["config_digest"]
         assert summary["accuracy"]["golden_score"] is None
         assert summary["micro_e2e_passed"]
+    elif scenario == "pass":
+        assert summary["golden_reference"]["chip"] == "890p"
+        assert summary["golden_reference"]["golden_model_key"] == "kimi_k3_1_mxfp4"
+        assert summary["accuracy"]["within_band"]
     elif scenario == "worker_exit":
         assert summary["worker_failed"] and "worker 1" in summary["error"]
     elif scenario == "bench_failure":

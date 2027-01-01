@@ -89,6 +89,7 @@ E810 = {
     "qwen4-35b-a3b-810e": (QWEN4, None, (2, 1, 1, False), None),
 }
 NIGHTLY = M890 | E810
+CHIP_BY_HARDWARE = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}
 
 
 def _serving(resolved, scheduled):
@@ -176,8 +177,16 @@ def _gsm8k(policy, root):
     }
 
 
-def _check_golden(resolved, evaluation):
-    """Bind even shared dataset changes to the board's accuracy reference."""
+def _measurement(resolved):
+    return {
+        "chip": CHIP_BY_HARDWARE[resolved["hardware"]],
+        "golden_model_key": resolved["golden_model_key"],
+        "hf_model_id": resolved["hf_model_id"],
+    }
+
+
+def _check_golden(resolved, evaluation, reference):
+    """Check the measurement's identity and the actual run's GSM8K workload."""
     # Older goldens contain local dataset paths or omit filters entirely.
     # Check the public workload here even when every policy changes together.
     assert evaluation["dataset"] == "gsm8k@2026-11", "dataset"
@@ -185,26 +194,30 @@ def _check_golden(resolved, evaluation):
     assert evaluation["filters"] == {"remove_until": "</think>"}, "filters"
     assert evaluation["limit"] == evaluation["num_expected"] == gate.GSM8K_FULL_SIZE
     assert evaluation["seed"] == 42
-    chip = {"zhenwu_m890": "890p", "zhenwu_810e": "810e"}[resolved["hardware"]]
-    key = resolved["golden_model_key"]
+    chip = reference["chip"]
+    key = reference["golden_model_key"]
     path = (
         recipe.REPO_ROOT / "tests/e2e/models/_golden" / gate.golden_filename(key, chip)
     )
     assert path.is_file(), f"Missing GSM8K golden: {path.name}"
     golden = gate.read_golden(path)
     assert golden["model"] == key
+    assert gate.check_model_sanity_reference(golden, reference) == (True, None)
     if chip == "810e":
         recipe.redact_and_verify_public_payload(golden, allow_loopback=False)
         # A shared golden describes the measured layout only.
         serving = golden["serving"]
-        if serving["preset"] == resolved["preset"]:
+        if (
+            reference == _measurement(resolved)
+            and serving["preset"] == resolved["preset"]
+        ):
             assert serving["ppu_count"] == resolved["ppu_count"]
             assert serving["config_digest"] == resolved["config_digest"]
     dataset_id = golden["dataset"].get("dataset_id", "")
     if "@" in dataset_id:
         assert dataset_id == evaluation["dataset"]
     assert gate.check_golden_identity(
-        golden, chip=chip, checkpoint_tail=resolved["hf_model_id"]
+        golden, chip=chip, checkpoint_tail=reference["hf_model_id"]
     ) == (True, None)
     ok, reason = gate.check_generation_config(golden, evaluation["generation"])
     assert ok, reason
@@ -229,6 +242,16 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
     evaluation = None
     if tier == "model_sanity":
         assert not resolved["dummy_weights"]
+        # Sharing a score must never redirect the actual serving checkpoint.
+        doc = recipe._load_yaml(root / policy["recipe"])
+        variant = doc["variants"][resolved["variant"]]
+        identity = recipe._effective_variant_identity(doc["ppu"], doc["model"], variant)
+        assert (
+            resolved["resolved_model"]
+            == resolved["hf_model_id"]
+            == identity["hf_model_id"]
+        )
+        assert resolved["golden_model_key"] == identity["golden_model_key"]
         evaluation = _gsm8k(policy, root)
     return resolved, _serving(resolved, scheduled), evaluation
 
@@ -236,8 +259,8 @@ def _case(policy_path: Path, tier: str, scheduled: int, root=recipe.REPO_ROOT):
 def _same_group(a, b):
     if a["hardware"] != b["hardware"]:
         return False
-    # Aliases can change model, variant or precision labels. A single board
-    # golden must never arbitrate two checkpoints, even across recipe files.
+    # Group actual launches by checkpoint, independent of whether multiple
+    # checkpoints use the same model-level accuracy reference.
     return (
         a["hf_model_id"] == b["hf_model_id"]
         or a["golden_model_key"] == b["golden_model_key"]
@@ -312,6 +335,33 @@ def test_selected_parallel_policies(tier, monkeypatch):
         _check_nightly_matrix(cases, seen)
 
 
+def _check_model_references(cases):
+    # The designated source must itself be an enrolled layout of this model.
+    # MiniMax-M3 uses MXFP4 and Qwen4 has only the 810E BF16 layout.
+    sources = {}
+    for resolved, _, _ in cases.values():
+        model = resolved["model_id"]
+        variant = {MINIMAX[0]: MINIMAX[1], QWEN4[0]: QWEN4[1]}.get(model, "default")
+        chip = "810e" if model == QWEN4[0] else "890p"
+        if (
+            resolved["variant"] == variant
+            and CHIP_BY_HARDWARE[resolved["hardware"]] == chip
+        ):
+            sources[model] = _measurement(resolved)
+    files = {
+        gate.golden_filename(r["golden_model_key"], r["chip"]) for r in sources.values()
+    }
+    assert len(files) == len(sources) == 12
+    contracts = {}
+    for slug, (resolved, _, evaluation) in cases.items():
+        model = resolved["model_id"]
+        assert resolved["golden_reference"] == sources[model], slug
+        # Batch size is a board-specific capacity setting. _compare checks
+        # it separately across parallel launches of each checkpoint.
+        contract = {k: v for k, v in evaluation.items() if k != "eval_batch_size"}
+        assert contracts.setdefault(model, contract) == contract, f"{slug} GSM8K drift"
+
+
 def _check_nightly_matrix(cases, seen):
     assert set(cases) == set(NIGHTLY)
     # Parallel launches of a given variant on one board must still share
@@ -350,6 +400,7 @@ def _check_nightly_matrix(cases, seen):
         ("zhenwu_m890", GLM_FLASH, (2, 1, 1, False)),
     }
     assert (len(M890), len(E810)) == (23, 7)
+    _check_model_references(cases)
 
 
 @pytest.mark.parametrize("slug", NIGHTLY)
@@ -357,7 +408,14 @@ def test_nightly_golden(slug):
     _, _, (tp, pp, dp, _), _ = NIGHTLY[slug]
     path = recipe.DEFAULT_POLICY_ROOT / f"models/{slug}.yaml"
     resolved, _, evaluation = _case(path, "model_sanity", tp * pp * dp)
-    _check_golden(resolved, evaluation)
+    _check_golden(resolved, evaluation, resolved["golden_reference"])
+
+
+def test_historical_minimax_int8_measurement_keeps_its_serving_identity():
+    path = recipe.DEFAULT_POLICY_ROOT / "models/minimax-m3.1-flash-810e.yaml"
+    resolved, _, evaluation = _case(path, "model_sanity", 8)
+    assert resolved["golden_reference"] != _measurement(resolved)
+    _check_golden(resolved, evaluation, _measurement(resolved))
 
 
 def test_retired_nightly_cases_stay_available_on_demand():
@@ -531,7 +589,7 @@ def test_shared_dataset_drift(field, value):
     evaluation = _gsm8k(policy, recipe.REPO_ROOT)
     evaluation[field] = value
     with pytest.raises(AssertionError, match=field):
-        _check_golden(resolved, evaluation)
+        _check_golden(resolved, evaluation, resolved["golden_reference"])
 
 
 def test_revision_is_part_of_main_weights(tmp_path):

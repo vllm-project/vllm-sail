@@ -9,8 +9,7 @@ so in their own `baseline_origin`.
 ## What changed (schema v1 → v2)
 
 Schema v1 stored per-token logprob goldens; schema v2 stores a single accuracy
-score from evalscope GSM8K evaluation. A score is judged against its own
-checkpoint's golden: the run passes when it lands inside
+score from evalscope GSM8K evaluation. A run passes when its score lands inside
 **`golden ± 0.02`**. The former `score >= 0.9` threshold is no longer a gate —
 it only applies to a checkpoint that has no golden yet, so a first run cannot
 be reported as "created" while scoring far below anything acceptable.
@@ -27,9 +26,17 @@ accuracy_<model_key>_<chip>.pending-review.json    unreviewed first-run output
 
 ## Recipe policies and goldens
 
-A `model_sanity` policy selects a serving configuration. The resolved Recipe's
-`golden_model_key` identifies the **checkpoint**, not the policy slug: different
-parallel layouts can use the same reviewed baseline for the same model and chip.
+Nightly `model_sanity` uses one reference per canonical Recipe `model_id`.
+Quantization, hardware, parallelism and speculative decoding can vary. The
+resolver selects the default M890 variant unless `_MODEL_SANITY_GOLDEN_SOURCES`
+in `scripts/ci/ppu_recipe.py` specifies another source. MiniMax-M3 uses its
+M890 MXFP4-FP8 variant and Qwen4-35B-A3B uses the 810E BF16 TP2 variant.
+
+`golden_reference` identifies the source file, chip and checkpoint. The
+launch's `golden_model_key` and `hf_model_id` still identify the actual
+weights, including on candidate export. Preserve the original measurement
+metadata. Historical measurements remain available to standalone evaluators.
+
 See the [Recipe CI matrix](../../../ppu/README.md) for enabled policies and
 the [authoring guide](../../../ppu/AUTHORING.md) for adding a policy.
 
@@ -39,7 +46,7 @@ the [authoring guide](../../../ppu/AUTHORING.md) for adding a policy.
 {
   "schema_version": 2,
   "model": "deepseek_v4_int8",        // model key
-  "chip": "890p",                      // must equal the running device chip
+  "chip": "890p",                      // chip that produced this reference
   "checkpoint": "T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8",  // identifier served
   "checkpoint_tail": "T-HEAD/DeepSeek-V4-Flash-0731-W8A8-INT8",  // identity
   "benchmark": "gsm8k",
@@ -123,7 +130,7 @@ The nightly then reports `fail_config` naming the drifted knob rather than
 `fail_accuracy`, and the fix is to re-record with `--update-golden`, not to
 widen the band.
 
-## Comparison rules
+## Standalone evaluator comparison rules
 
 1. **Identity gate**: `chip` must match; `checkpoint_tail` (when present) must
    match — prevents cross-chip or cross-checkpoint comparison. The accuracy
@@ -155,12 +162,12 @@ blank or pass `recipe:all` for the full set; pass `recipe:<slug1,slug2>` for a
 subset. Recipe checks the committed golden's identity, dataset, generation
 settings and score band. It does not promote or seed a new baseline.
 
-The `chip` field identifies the device exposed to the Nightly runtime. The
-Recipe lanes select Zhenwu M890 and Zhenwu 810E separately and use one golden
-per checkpoint and chip. A Zhenwu 810E Recipe case without a golden retains
-`gsm8k.pending-review.json` after a full per-question capture above the score
-floor; its accuracy gate reports failure until the candidate is reviewed and
-committed here as `accuracy_<model>_<chip>.json`.
+The reference must match its source key, chip, checkpoint and GSM8K schema.
+Each run must match the reference's sampling settings, evaluate 1,319
+questions and land within ±0.02 of its score. If the source is missing, a
+full per-question capture meeting the score floor can produce
+`gsm8k.pending-review.json`. The gate stays red until the reviewed source
+is committed. Never relabel a candidate from another chip or checkpoint.
 
 ## Capturing / refreshing
 
@@ -223,12 +230,9 @@ The `glm_5_3_flash_mxfp4` golden comes from the full 1,319-question
 the GSM8K number the checkpoint README publishes for this quantized export
 (97.42), measured under the same sampling contract this lane runs.
 
-`chip` here is the golden's identity, so a checkpoint evaluated on more than
-one board needs one golden per board. Cases that only differ in parallel
-layout (`tensor-parallel-size`) still share a golden: the band is the same
-±2 points, which is what makes a TP8 baseline a meaningful reference for a
-DP8+EP8 run of the same weights — if the two layouts really do diverge by more
-than that, the case needs its own `model_key` rather than a wider band.
+The table includes historical scores for individual checkpoints and
+boards. All Nightly policies of a model use the same selected reference,
+even when the table contains multiple records for that model.
 
 Sampling parameters per weight (`max_tokens` 10240 for every one of them):
 

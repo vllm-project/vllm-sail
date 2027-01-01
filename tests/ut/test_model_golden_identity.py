@@ -22,6 +22,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from tests.e2e.models import _accuracy_gate as gate
 from tests.e2e.models import _offline_runner as runner
 
@@ -90,6 +92,32 @@ def _make_golden(
     }
     kwargs.update(overrides)
     return gate.build_accuracy_golden(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"model": "another_model"},
+        {"chip": "810e"},
+        {"checkpoint": "org/another"},
+        {"checkpoint_tail": "org/another"},
+        {"checkpoint_tail": None},
+        {"schema_version": 1},
+        {"benchmark": "other"},
+        {"dataset": {"num_expected": 128}},
+        {"tolerance": {"mode": "band", "abs": 0.05}},
+    ],
+)
+def test_model_sanity_binds_the_reference_measurement(change):
+    reference = {
+        "golden_model_key": "demo_model",
+        "chip": CHIP,
+        "hf_model_id": "org/source",
+    }
+    measurement = _make_golden(checkpoint="org/source")
+    assert gate.check_model_sanity_reference(measurement, reference) == (True, None)
+    ok, error = gate.check_model_sanity_reference(measurement | change, reference)
+    assert not ok and error
 
 
 # ---------------------------------------------------------------------------
