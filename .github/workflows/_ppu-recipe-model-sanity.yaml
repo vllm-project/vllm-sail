@@ -208,6 +208,7 @@ jobs:
                   # Older target refs omitted hardware for M890 jobs.
                   or entry.get("hardware", "zhenwu_m890") != "zhenwu_m890"
                   or type(entry["ppu_count"]) is not int or not 1 <= entry["ppu_count"] <= 8
+                  or any(field in entry for field in ("nodes", "devices_per_node", "draft_model_id"))
                   or (not capture and "capture_cases" in entry)
                   or (capture and not (entry.get("capture_cases") or entry.get("presets")))
               ):
@@ -218,44 +219,87 @@ jobs:
               raise SystemExit("Light Perf matrix does not match the selected policies")
           print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
-          elif [[ -n "${SELECTED_MATRIX:-}${NIGHTLY_MATRIX:-}" ]]; then
+          elif [[ "$TIER" == light_perf ]]; then
+            args=()
+            if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
+              args+=(--capture-baseline)
+            fi
+            python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" "${args[@]}" >> "$GITHUB_OUTPUT"
+          else
+            # Use the same checks for PR, scheduled and directly resolved jobs.
+            # The source checkout can be a PR head or an older release.
+            if [[ -z "${SELECTED_MATRIX:-}${NIGHTLY_MATRIX:-}" ]]; then
+              args=()
+              if [[ "${HARDWARE:-zhenwu_m890}" != zhenwu_m890 ]]; then
+                args+=(--hardware "$HARDWARE")
+              fi
+              selected="$(python3 scripts/ci/ppu_e2e_select.py --recipes "$MODELS" "$TIER" "${args[@]}")"
+              [[ "$selected" == recipe_matrix=* ]] || exit 2
+              export DIRECT_MATRIX="${selected#recipe_matrix=}"
+            fi
             python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
           import json
           import os
+          import re
+
+          hardware = os.environ.get("HARDWARE") or "zhenwu_m890"
+          per_node = 16 if hardware == "zhenwu_810e" else 8
+
+          def valid_entry(entry):
+              # Legacy single-node rows have no topology and can omit M890.
+              if entry.get("hardware", "zhenwu_m890") != hardware:
+                  return False
+              if any(key != key.lower() for key in entry):
+                  return False
+              total = entry["ppu_count"]
+              if type(total) is not int:
+                  return False
+              if "draft_model_id" in entry:
+                  draft = entry["draft_model_id"]
+                  if (not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", draft)
+                          or ".." in draft or draft == entry["model_id"]):
+                      return False
+              if "nodes" not in entry and "devices_per_node" not in entry:
+                  return 1 <= total <= per_node
+              nodes, devices = entry["nodes"], entry["devices_per_node"]
+              slug = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
+              return (
+                  entry.get("hardware") == hardware
+                  and type(nodes) is int and type(devices) is int
+                  and nodes in ((2,) if hardware == "zhenwu_810e" else (2, 4))
+                  and devices == per_node and total == nodes * devices
+                  and entry["policy_path"] == "tests/ppu/policy/models/" + entry["key"] + ".yaml"
+                  and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", entry["key"])
+                  and re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*", entry["model_id"])
+                  and re.fullmatch(slug, entry["golden_model_key"])
+                  and re.fullmatch(slug, entry["variant"])
+                  and ("preset" not in entry or re.fullmatch(slug, entry["preset"]))
+                  and re.fullmatch(r"[0-9a-f]{64}", entry["config_digest"])
+              )
 
           try:
-              expected = [m for m in os.environ["MODELS"].split(",") if m]
+              expected = [m.strip() for m in os.environ["MODELS"].split(",") if m.strip()]
               nightly = os.environ.get("NIGHTLY_MATRIX")
-              if nightly and os.environ.get("SELECTED_MATRIX"):
+              pr = os.environ.get("SELECTED_MATRIX")
+              if nightly and pr:
                   raise ValueError
-              entries = json.loads(nightly or os.environ["SELECTED_MATRIX"])["include"]
-              if nightly and not expected:
-                  # Full M890 selections leave models blank.
-                  expected = [entry["key"] for entry in entries]
+              entries = json.loads(nightly or pr or os.environ["DIRECT_MATRIX"])["include"]
+              if not isinstance(entries, list) or not all(isinstance(row, dict) for row in entries):
+                  raise ValueError
+              keys = [entry["key"] for entry in entries]
+              if not pr and (not expected or expected == ["all"]):
+                  expected = keys
               if (
-                  not expected
+                  (not expected and (pr or nightly))
                   or len(expected) != len(set(expected))
-                  or not isinstance(entries, list)
-                  or len(entries) != len(expected)
-                  or not all(isinstance(entry, dict) for entry in entries)
-                  or [entry.get("key") for entry in entries] != expected
-                  or any(entry.get("hardware", "zhenwu_m890") != os.environ.get("HARDWARE", "zhenwu_m890") for entry in entries)
-                  or any(type(entry.get("ppu_count")) is not int or not 1 <= entry["ppu_count"] <= (16 if os.environ.get("HARDWARE") == "zhenwu_810e" else 8) for entry in entries)
+                  or keys != expected
+                  or not all(valid_entry(entry) for entry in entries)
               ):
                   raise ValueError
           except (ValueError, KeyError, TypeError, RecursionError):
               raise SystemExit("Expected a matrix matching the requested Nightly cases.") from None
           print("recipe_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
-          else
-            args=()
-            if [[ "${CAPTURE_BASELINE:-false}" == true ]]; then
-              args+=(--capture-baseline)
-            fi
-            if [[ "${HARDWARE:-zhenwu_m890}" != zhenwu_m890 ]]; then
-              args+=(--hardware "$HARDWARE")
-            fi
-            python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" "${args[@]}" >> "$GITHUB_OUTPUT"
           fi
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
 
@@ -398,7 +442,9 @@ jobs:
         env:
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
+          TIER: model_sanity
           MODEL_ID: ${{ matrix.model.model_id }}
+          DRAFT_MODEL_ID: ${{ matrix.model.draft_model_id || '' }}
           PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
         with:
           namespace: ppu-sched
@@ -423,6 +469,12 @@ jobs:
           ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           MOUNT_LOG_DIR: ${{ steps.runtime.outputs.mount_log_dir }}
           MOUNT_JOB_NAME: ${{ steps.mount-probe.outputs.job_name }}
+          TIER: ${{ inputs.light_perf && 'light_perf' || 'model_sanity' }}
+          MODEL_ID: ${{ matrix.model.model_id }}
+          DRAFT_MODEL_ID: ${{ !inputs.light_perf && matrix.model.draft_model_id || '' }}
+          PPU_CI_RECIPE_HARDWARE: ${{ inputs.hardware }}
+          PPU_CI_RECIPE_NODES: ${{ !inputs.light_perf && matrix.model.nodes || 1 }}
+          PPU_CI_DEVICE_COUNT: ${{ !inputs.light_perf && matrix.model.devices_per_node || matrix.model.ppu_count }}
         run: bash "$TRUSTED_DIR/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-mounts
 
       - name: Check out vLLM SAIL
@@ -475,7 +527,10 @@ jobs:
           SAIL_K8S_WHEELS_REL: ${{ steps.runtime.outputs.wheels_rel }}
           SAIL_K8S_ART_NONCE: ${{ steps.runtime.outputs.art_nonce }}
           PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
-          PPU_CI_DEVICE_COUNT: ${{ matrix.model.ppu_count }}
+          PPU_CI_DEVICE_COUNT: ${{ !inputs.light_perf && matrix.model.devices_per_node || matrix.model.ppu_count }}
+          PPU_CI_RECIPE_NODES: ${{ !inputs.light_perf && matrix.model.nodes || 1 }}
+          PPU_CI_RECIPE_CONFIG_DIGEST: ${{ !inputs.light_perf && matrix.model.nodes && matrix.model.config_digest || '' }}
+          DRAFT_MODEL_ID: ${{ !inputs.light_perf && matrix.model.draft_model_id || '' }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ !inputs.skip_wheel_build && (inputs.wheel_source_sha || inputs.pr_head_sha || github.sha) || '' }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.expected }}
@@ -496,8 +551,10 @@ jobs:
           SAIL_K8S_RECIPE_TIMEOUT_MINUTES: ${{ !inputs.light_perf && (matrix.model.recipe_timeout_minutes || 110) || '' }}
         with:
           namespace: ppu-sched
-          nnodes: 0
-          nproc_per_node: ${{ matrix.model.ppu_count }}
+          nnodes: ${{ !inputs.light_perf && matrix.model.nodes || '0' }}
+          nproc_per_node: ${{ !inputs.light_perf && matrix.model.devices_per_node || matrix.model.ppu_count }}
+          rack_policy: ${{ steps.mounts.outputs.m890_multinode == 'true' && 'same' || '' }}
+          segment_policy: ${{ !inputs.light_perf && inputs.hardware == 'zhenwu_810e' && matrix.model.nodes == 2 && 'same' || '' }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
           # Override even explicit or legacy 810E scheduling values at dispatch.
@@ -508,6 +565,7 @@ jobs:
           host_volumes: ${{ steps.mounts.outputs.volumes }}
           container_options: |
             shm_size: 32Gi
+            privileged: ${{ steps.mounts.outputs.m890_multinode == 'true' }}
           command: |
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
@@ -745,6 +803,7 @@ jobs:
           PRIVATE_DIR: ${{ steps.runtime.outputs.artifacts }}
           PUBLIC_DIR: ${{ steps.runtime.outputs.public }}
           GOLDEN_KEY: ${{ matrix.model.golden_model_key }}
+          MODEL_SANITY_MATRIX_ENTRY: ${{ toJSON(matrix.model) }}
           CHECKPOINT: ${{ matrix.model.model_id }}
           HARDWARE: ${{ inputs.hardware }}
         run: |

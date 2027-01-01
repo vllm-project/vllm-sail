@@ -3110,6 +3110,162 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
+@pytest.mark.parametrize("source", ["SELECTED_MATRIX", "NIGHTLY_MATRIX", "direct"])
+@pytest.mark.parametrize(
+    "hardware,nodes,cards",
+    [
+        ("zhenwu_m890", 2, 8),
+        ("zhenwu_m890", 4, 8),
+        ("zhenwu_810e", 2, 16),
+    ],
+)
+def test_model_sanity_leaf_validates_topology(tmp_path, source, hardware, nodes, cards):
+    step = find_step(
+        workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["prepare"]["steps"],
+        id="select",
+    )
+    key = "kimi-k3.1-pro-prefill"
+    row = dict(
+        key=key,
+        hardware=hardware,
+        nodes=nodes,
+        devices_per_node=cards,
+        ppu_count=nodes * cards,
+        policy_path=f"tests/ppu/policy/models/{key}.yaml",
+        config_digest="1" * 64,
+        model_id="moonshotai/Kimi-K3.1-Pro",
+        variant="w4a16" if hardware == "zhenwu_810e" else "default",
+        golden_model_key="kimi_k3_1_w4a16"
+        if hardware == "zhenwu_810e"
+        else "kimi_k3_1_mxfp4",
+    )
+    output = tmp_path / "selected"
+    env = dict(
+        os.environ,
+        TIER="model_sanity",
+        HARDWARE=hardware,
+        MODELS=f" {key} " if source == "direct" else key,
+        PR_MODE="false",
+        GITHUB_RUN_ID="10",
+        BUILD_RUN_ID="10",
+        SELECTED_MATRIX="",
+        NIGHTLY_MATRIX="",
+        LIGHT_PERF_MATRIX="",
+    )
+    if source == "direct":
+        fake_ci_checkout(
+            tmp_path,
+            {
+                "ppu_e2e_select.py": 'import os\nprint("recipe_matrix=" + os.environ["TEST_ROWS"])\n'
+            },
+        )
+    for change in (
+        {},
+        {"nodes": True},
+        {"nodes": 3},
+        {"devices_per_node": "8"},
+        {"devices_per_node": None},
+        {"ppu_count": 8},
+        {"nodes": 1},
+        {"config_digest": "bad"},
+        {"model_id": "../other"},
+        {"variant": None},
+        {"golden_model_key": ""},
+        {"policy_path": "tests/ppu/policy/models/other.yaml"},
+        {"draft_model_id": "../untrusted"},
+        {"nodes": 4, "devices_per_node": 16, "ppu_count": 64},
+    ):
+        matrix = {"include": [row | change]}
+        env[source if source != "direct" else "TEST_ROWS"] = json.dumps(matrix)
+        output.unlink(missing_ok=True)
+        result = run_shell(
+            step["run"], env=env, output=output, cwd=tmp_path, strict=True
+        )
+        if change:
+            assert result.returncode and not output.read_text(), change
+        else:
+            assert result.returncode == 0, result.stderr
+            assert json.loads(read_github_file(output)["recipe_matrix"]) == matrix
+
+
+@pytest.mark.parametrize(
+    "hardware,nodes,cards,light",
+    [
+        ("zhenwu_m890", 1, 4, False),
+        ("zhenwu_810e", 1, 16, False),
+        ("zhenwu_m890", 2, 8, False),
+        ("zhenwu_m890", 4, 8, False),
+        ("zhenwu_810e", 2, 16, False),
+        ("zhenwu_m890", 1, 8, True),
+    ],
+)
+def test_model_sanity_worker_placement(tmp_path, hardware, nodes, cards, light):
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    probe = find_step(steps, id="mount-probe")
+    mounts = find_step(steps, id="mounts")
+    worker = find_step(steps, id="recipe")
+    cfg = worker["with"]
+    assert probe["with"]["nnodes"] == 0
+    assert {"rack_policy", "segment_policy", "container_options"}.isdisjoint(
+        probe["with"]
+    )
+    ctx = {
+        "inputs.hardware": hardware,
+        "inputs.light_perf": light,
+        "matrix.model.ppu_count": nodes * cards,
+        "matrix.model.model_id": "owner/model",
+    }
+    if nodes > 1:
+        ctx.update(
+            {"matrix.model.nodes": nodes, "matrix.model.devices_per_node": cards}
+        )
+    if nodes == 4:
+        ctx["matrix.model.draft_model_id"] = "owner/draft"
+    ctx["matrix.model.config_digest"] = "1" * 64
+    assert expression(worker["env"]["PPU_CI_RECIPE_CONFIG_DIGEST"], ctx) == (
+        "1" * 64 if nodes > 1 else ""
+    )
+    assert int(expression(cfg["nnodes"], ctx)) == (0 if nodes == 1 else nodes)
+    assert expression(cfg["nproc_per_node"], ctx) == cards
+    for step in (mounts, worker):
+        assert expression(step["env"]["PPU_CI_DEVICE_COUNT"], ctx) == cards
+        assert expression(step["env"]["PPU_CI_RECIPE_NODES"], ctx) == nodes
+        assert expression(step["env"]["DRAFT_MODEL_ID"], ctx) == (
+            "owner/draft" if nodes == 4 else ""
+        )
+    assert expression(probe["env"]["DRAFT_MODEL_ID"], ctx) == (
+        "owner/draft" if nodes == 4 else ""
+    )
+    env = {k: str(expression(v, ctx)) for k, v in mounts["env"].items()}
+    out = tmp_path / "mounts"
+    run_shell(
+        mounts["run"],
+        output=out,
+        check=True,
+        env={
+            **os.environ,
+            **env,
+            "TRUSTED_DIR": str(ROOT),
+            "PR_CANDIDATE": "false",
+        },
+    )
+    outputs = read_github_file(out)
+    ctx["steps.mounts.outputs.m890_multinode"] = outputs.get("m890_multinode")
+    m890 = nodes > 1 and hardware == "zhenwu_m890"
+    assert expression(cfg["rack_policy"], ctx) == ("same" if m890 else "")
+    assert expression(cfg["segment_policy"], ctx) == (
+        "same" if nodes > 1 and not m890 else ""
+    )
+    options = yaml.safe_load(cfg["container_options"])
+    assert expression(options["privileged"], ctx) is m890
+    assert ("/dev/infiniband" in outputs["volumes"]) is m890
+    assert ("/dev/alixpu-caps-imex-channels" in outputs["volumes"]) is m890
+    assert (
+        find_step(steps, id="candidate")["env"]["MODEL_SANITY_MATRIX_ENTRY"]
+        == "${{ toJSON(matrix.model) }}"
+    )
+
+
 @pytest.mark.parametrize(
     "hardware,board", [("zhenwu_m890", "ZW-M890P"), ("zhenwu_810e", "OAM-810E")]
 )

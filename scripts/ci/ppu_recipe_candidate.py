@@ -11,10 +11,14 @@ from datetime import datetime
 from pathlib import Path
 
 
-def validate(doc, model, checkpoint, hardware):
+def validate(doc, model, checkpoint, hardware, *, matrix_entry=None):
     # Only the verified workflow checkout is on this isolated CLI's import path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from ppu_recipe import redact_and_verify_public_payload
+    from ppu_recipe import (
+        _MODEL_SANITY_LAYOUTS,
+        SINGLE_NODE_MAX_DEVICES_BY_HARDWARE,
+        redact_and_verify_public_payload,
+    )
 
     redact_and_verify_public_payload(doc, allow_loopback=False)
 
@@ -60,10 +64,41 @@ def validate(doc, model, checkpoint, hardware):
     )
     serving = doc["serving"]
     require(set(serving) == {"ppu_count", "config_digest", "variant", "preset"})
-    require(type(serving["ppu_count"]) is int and 1 <= serving["ppu_count"] <= 16)
+    count = serving["ppu_count"]
+    require(type(count) is int)
     require(re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", serving["config_digest"]))
     for key in ("variant", "preset"):
         require(serving[key] is None or re.fullmatch(slug, serving[key]))
+
+    # Old selectors omit topology for single-node jobs. Only the workflow's
+    # matrix may authorize a larger allocation, including 2 x 8 on M890.
+    if matrix_entry is not None:
+        require(
+            isinstance(matrix_entry, dict)
+            and type(matrix_entry.get("ppu_count")) is int
+            and matrix_entry["ppu_count"] == count
+        )
+    if matrix_entry is None or (
+        "nodes" not in matrix_entry and "devices_per_node" not in matrix_entry
+    ):
+        require(1 <= count <= SINGLE_NODE_MAX_DEVICES_BY_HARDWARE[hardware])
+    else:
+        nodes = matrix_entry.get("nodes")
+        devices = matrix_entry.get("devices_per_node")
+        require(
+            type(nodes) is int
+            and type(devices) is int
+            and (nodes, devices) in _MODEL_SANITY_LAYOUTS[hardware]
+            and nodes * devices == count
+            and matrix_entry.get("hardware") == hardware
+            and matrix_entry.get("golden_model_key") == model
+            and matrix_entry.get("model_id") == checkpoint
+            and matrix_entry.get("config_digest") == serving["config_digest"]
+            and serving["variant"] is not None
+            and matrix_entry.get("variant") == serving["variant"]
+            and matrix_entry.get("preset") == serving["preset"]
+        )
+
     gen = doc["generation"]
     require(
         isinstance(gen, dict)
@@ -120,8 +155,13 @@ def main():
     ):
         raise ValueError
     doc = json.loads(src.read_bytes())
+    entry = os.environ.get("MODEL_SANITY_MATRIX_ENTRY")
     validate(
-        doc, os.environ["GOLDEN_KEY"], os.environ["CHECKPOINT"], os.environ["HARDWARE"]
+        doc,
+        os.environ["GOLDEN_KEY"],
+        os.environ["CHECKPOINT"],
+        os.environ["HARDWARE"],
+        matrix_entry=json.loads(entry) if entry is not None else None,
     )
     (Path(os.environ["PUBLIC_DIR"]) / src.name).write_text(
         json.dumps(doc, indent=2, allow_nan=False) + "\n"

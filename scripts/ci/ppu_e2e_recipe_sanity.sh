@@ -373,12 +373,45 @@ from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 model_id, catalog_path, output_path = sys.argv[1:]
-if draft_id := os.environ.get("DRAFT_MODEL_ID"):
+draft_id = os.environ.get("DRAFT_MODEL_ID")
+check_weights = os.environ.get("TIER") == "model_sanity" and (
+    os.environ.get("PPU_CI_RECIPE_NODES", "1") != "1" or draft_id
+)
+
+
+def require_weights(snapshot, role):
+    # A cached config is enough for dummy loads, but not Model Sanity. Check
+    # each distinct shard locally without reading the weights themselves.
+    root = Path(snapshot)
+    config = root / "config.json"
+    if not config.is_file() or not os.access(config, os.R_OK):
+        raise SystemExit(f"Missing offline {role} configuration")
+    index = root / "model.safetensors.index.json"
+    files = {"model.safetensors"}
+    if index.is_file():
+        try:
+            mapping = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            if not isinstance(mapping, dict) or not mapping:
+                raise ValueError
+            files = set(mapping.values())
+        except (OSError, KeyError, TypeError, ValueError):
+            raise SystemExit(f"Invalid offline {role} weight index") from None
+    for name in files:
+        if not isinstance(name, str) or Path(name).name != name or not name.endswith(".safetensors"):
+            raise SystemExit(f"Invalid offline {role} weight index")
+        shard = root / name
+        if not shard.is_file() or not os.access(shard, os.R_OK) or not shard.stat().st_size:
+            raise SystemExit(f"Missing offline {role} weights")
+
+
+if draft_id:
     draft = Path(snapshot_download(repo_id=draft_id, local_files_only=True))
-    if not (draft / "config.json").is_file():
+    if check_weights:
+        require_weights(draft, "draft")
+    elif not (draft / "config.json").is_file():
         raise SystemExit("Missing offline draft configuration")
 try:
-    snapshot_download(repo_id=model_id, local_files_only=True)
+    checkpoint = snapshot_download(repo_id=model_id, local_files_only=True)
 except LocalEntryNotFoundError:
     if os.environ.get("PPU_CI_RECIPE_HARDWARE") != "zhenwu_810e":
         raise
@@ -404,6 +437,10 @@ except LocalEntryNotFoundError:
     Path(output_path).write_text(
         json.dumps({entry["asset"]: str(checkpoint)}), encoding="utf-8"
     )
+if check_weights:
+    require_weights(checkpoint, "target")
+    if draft_id and draft.samefile(checkpoint):
+        raise SystemExit("Target and draft checkpoints must be distinct")
 PY
 fi
 

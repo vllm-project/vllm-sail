@@ -3975,6 +3975,16 @@ def _resolve_recipe_from_doc(
         server_env.update(layer.get("env", {}))
         topology = layer.get("topology", topology)
 
+    # Keep true-weight startup budgets out of public serving and PR Fast Sanity.
+    if (
+        policy is not None
+        and tier == "model_sanity"
+        and "engine_ready_timeout_s" in tier_cfg
+    ):
+        server_env["VLLM_ENGINE_READY_TIMEOUT_S"] = str(
+            tier_cfg["engine_ready_timeout_s"]
+        )
+
     eff_topology = copy.deepcopy(topology)
     if (
         eff_preset in {"pd_prefill", "pd_decode"}
@@ -5526,7 +5536,7 @@ def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None
 def _validate_stage_cache_rules(
     stage: dict[str, Any],
     *,
-    resolved_flags: list[str],
+    resolved: Mapping[str, Any] | None = None,
     context: str,
 ) -> None:
     kind = stage.get("kind")
@@ -5535,8 +5545,25 @@ def _validate_stage_cache_rules(
     if kind in {"sanity", "evalscope"}:
         if cache != "enabled":
             raise ValidationError(f"{context}: kind={kind!r} requires cache='enabled'")
-        if any(
-            f in resolved_flags for f in ("--disable-cuda-graph", "--enforce-eager")
+        if resolved is None:
+            return
+        flags = {key: val for key, val, _ in _parse_flag_entries(resolved["flags"])}
+        # The 810E TP8 preset pairs eager execution with auto KV dtype.
+        # Its prefill preset would silently switch KV to FP8.
+        allow_eager = (
+            resolved["model_id"] == "deepseek-ai/DeepSeek-V4.1-Flash"
+            and resolved["hardware"] == "zhenwu_810e"
+            and resolved["variant"] == resolved["precision"] == "w8a8_int8"
+            and resolved["preset"] == "decode_nographs"
+            and resolved["topology"]["kind"] == "single_node"
+            and resolved["ppu_count"] == 8
+            and flags.get("--tensor-parallel-size") == "8"
+            and flags.get("--kv-cache-dtype") == "auto"
+            and "--enable-expert-parallel" not in flags
+            and "--speculative-config" not in flags
+        )
+        if "--disable-cuda-graph" in flags or (
+            "--enforce-eager" in flags and not allow_eager
         ):
             raise ValidationError(
                 f"{context}: kind={kind!r} cannot run with --disable-cuda-graph or --enforce-eager"
@@ -5636,7 +5663,16 @@ def model_sanity_overrides() -> dict[str, dict[str, int]]:
         raise FileNotFoundError(f"Expected model policy directory at {models_dir}")
 
     # releases/v0.36.0 has the 810E policies but predates scheduling.
-    overrides = {}
+    # MiniMax-M3 has since left Nightly, but its older release jobs still
+    # need the original budget when selected by the current workflow.
+    overrides = {
+        "minimax-m3-810e": {
+            "priority": 1,
+            "queue_timeout_minutes": 120,
+            "execution_timeout_minutes": 210,
+            "recipe_timeout_minutes": 195,
+        }
+    }
     for path in sorted(models_dir.glob("*.yaml")):
         policy = _load_yaml(path)
         tier = policy.get("tiers", {}).get("model_sanity", {})
@@ -5887,11 +5923,23 @@ def validate_policy_structure(
         if "model_sanity" in tiers:
             ms = _check_keys(
                 tiers["model_sanity"],
-                allowed={"stages", "scheduling"},
+                allowed={"stages", "scheduling", "engine_ready_timeout_s"},
                 required={"stages"},
                 context=f"{context}.tiers.model_sanity",
             )
-            model_sanity_schedule(ms, context=f"{context}.tiers.model_sanity")
+            schedule = model_sanity_schedule(
+                ms, context=f"{context}.tiers.model_sanity"
+            )
+            if "engine_ready_timeout_s" in ms:
+                timeout = ms["engine_ready_timeout_s"]
+                if (
+                    type(timeout) is not int
+                    or not 0 < timeout < schedule["recipe_timeout_minutes"] * 60
+                ):
+                    raise ValidationError(
+                        f"{context}.tiers.model_sanity.engine_ready_timeout_s must be a "
+                        "positive integer below the recipe timeout in seconds"
+                    )
             if not isinstance(ms["stages"], list):
                 raise ValidationError(
                     f"{context}.tiers.model_sanity.stages must be a list"
@@ -5931,9 +5979,9 @@ def validate_policy_structure(
                         f"{context}.tiers.model_sanity: duplicate stage kind {stage_kind!r}"
                     )
                 seen_kinds.add(stage_kind)
-                flags: list[str] = []
+                stage_recipe = None
                 if recipe_path is not None:
-                    resolved = resolve_recipe(
+                    stage_recipe = resolve_recipe(
                         recipe_path,
                         variant=policy_variant,
                         hardware=policy["hardware"],
@@ -5942,10 +5990,9 @@ def validate_policy_structure(
                         tier="model_sanity",
                         base_env={},
                     )
-                    flags = resolved["flags"]
                 _validate_stage_cache_rules(
                     stage,
-                    resolved_flags=flags,
+                    resolved=stage_recipe,
                     context=f"{context}.tiers.model_sanity.stages[{idx}]",
                 )
                 if stage.get("cache") != "enabled":
@@ -5991,9 +6038,7 @@ def validate_policy_structure(
                 )
 
     for idx, stage in enumerate(policy.get("stages", [])):
-        _validate_stage_cache_rules(
-            stage, resolved_flags=[], context=f"{context}.stages[{idx}]"
-        )
+        _validate_stage_cache_rules(stage, context=f"{context}.stages[{idx}]")
 
     for loc, s in _walk_strings(policy, context):
         findings = _scan_text(s, context=loc, allow_loopback=False)

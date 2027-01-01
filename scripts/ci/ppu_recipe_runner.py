@@ -1318,6 +1318,17 @@ def run_model_sanity(
     label = "model_sanity"
     unique_served = resolved["served_name"]
     if nodes > 1:
+        # The selector and worker may come from different revisions. Verify
+        # that the runner will load exactly the probed target and draft.
+        if "PPU_CI_RECIPE_CONFIG_DIGEST" in os.environ and (
+            os.environ["PPU_CI_RECIPE_CONFIG_DIGEST"] != resolved["config_digest"]
+            or os.environ.get("MODEL_ID") != resolved["hf_model_id"]
+            or os.environ.get("DRAFT_MODEL_ID", "")
+            != (resolved.get("draft_hf_model_id") or "")
+        ):
+            raise ValidationError(
+                "Model Sanity recipe differs from the scheduled configuration"
+            )
         schedule = model_sanity_schedule(policy["tiers"][label], context=label)
         minutes = schedule["recipe_timeout_minutes"]
         if configured := os.environ.get("SAIL_K8S_RECIPE_TIMEOUT_MINUTES"):
