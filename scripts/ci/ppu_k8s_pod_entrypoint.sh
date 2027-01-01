@@ -722,10 +722,6 @@ if not actual or any(capability != expected for capability in actual):
 PY
     fi
     export HF_HOME="${PPU_CI_HF_HOME:-${dataset_root}/hf_cache}"
-    if [[ "${TIER:-}" == model_sanity && ( "${PPU_CI_RECIPE_NODES:-1}" != 1 || -n "${DRAFT_MODEL_ID:-}" ) ]]; then
-        # Use the mounted snapshots for both the offline checks and vLLM on every rank.
-        export HF_HUB_CACHE="${HF_HOME}/hub" HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
-    fi
     if [[ "$mode" == recipe-sanity && "${TIER:-fast_sanity}" == fast_sanity &&
           "$PPU_CI_REQUIRE_PR_ARTIFACT" == true ]]; then
         # A catalog-only 810E checkpoint has no HF mount. Keep HF_HOME next
@@ -742,6 +738,10 @@ PY
     fi
     [[ -d "${HF_HOME}" ]] || { echo "PPU_CI_HF_HOME is not a directory" >&2; exit 2; }
     [[ -d "${dg_cache_root}" ]] || { echo "PPU_CI_DG_CACHE_DIR is not a directory" >&2; exit 2; }
+    if [[ "${TIER:-}" == model_sanity && ( "${PPU_CI_RECIPE_NODES:-1}" != 1 || -n "${DRAFT_MODEL_ID:-}" ) ]]; then
+        # Use the mounted snapshots for both the offline checks and vLLM on every rank.
+        export HF_HUB_CACHE="${HF_HOME}/hub" HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
+    fi
     export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
     export DG_JIT_CACHE_DIR="${dg_cache_root}" DG_CACHE_DIR="${dg_cache_root}"
 }
