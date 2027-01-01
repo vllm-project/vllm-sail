@@ -45,7 +45,7 @@ def test_glm_platform_selects_mma_from_quantization_format(
     config = SimpleNamespace(
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
         model_config=SimpleNamespace(hf_text_config=text),
-        parallel_config=SimpleNamespace(use_ubatching=False),
+        parallel_config=SimpleNamespace(use_ubatching=False, numa_bind=False),
         quant_config=SimpleNamespace(get_name=lambda: kind),
         compilation_config=SimpleNamespace(custom_ops=[]),
         attention_config=SimpleNamespace(),

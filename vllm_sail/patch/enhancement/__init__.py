@@ -28,7 +28,6 @@ from vllm_sail.patch.enhancement import mega_moe
 from vllm_sail.patch.enhancement import triton_warmup
 from vllm_sail.patch.enhancement import modular_kernel  # noqa: F401
 from vllm_sail.patch.enhancement import online_quantization_dtype  # noqa: F401
-from vllm_sail.patch.enhancement import quant_keys  # noqa: F401
 from vllm_sail.patch.enhancement import tuned_config_lookup  # noqa: F401
 from vllm_sail.patch.enhancement import models  # noqa: F401
 

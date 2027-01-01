@@ -605,6 +605,16 @@ class PPUPlatform(CudaPlatformBase):
                     "SAIL DeepGEMM MegaMoE selected MMA type %s.", mma_type
                 )
 
+        # Keep NUMA binding opt-in on PPU. Explicit node or CPU lists also
+        # request binding, even when the CLI flag was omitted.
+        parallel_config = vllm_config.parallel_config
+        if (
+            parallel_config.numa_bind is None
+            and parallel_config.numa_bind_nodes is None
+            and parallel_config.numa_bind_cpus is None
+        ):
+            parallel_config.numa_bind = False
+
         compilation_config = vllm_config.compilation_config
         attention_config = vllm_config.attention_config
 

@@ -2,8 +2,6 @@
 # ruff: noqa: I001  (V4 cache ownership and delayed providers precede V4.1 consumers)
 """Model-layer PPU patches (Phase 5).
 
-Ports the fork's seven modified ``vllm/model_executor/models/`` files
-(+155/-44) plus the Marlin MoE gate from decision D2 (phase-1 spec 1.8(c)).
 Importing this package applies every patch in it, exactly like the
 ``bugfix`` / ``enhancement`` / ``performance`` category packages do.
 
@@ -35,7 +33,6 @@ Modules, and why each is import-on-install like the rest of the framework:
 * ``minimax_m3_msa`` — route MiniMax M3 indexer + sparse attend to the SAIL
   (``msa_for_sail``) kernels on PPU, with 890P fp8 / 810E bf16 defaults.
 * ``qwen3_moe`` — per-layer mix_layer quant overrides (+36).
-* ``qwen3_next`` — NVTX profiling scaffold (+19).
 * ``qwen4_exp_mega_moe`` — uses SAIL experts with the upstream checkpoint loader.
 * ``qwen4_exp_mega_moe_block`` — replaces the native Qwen4Exp MegaMoE block
   introduced by upstream #64315. The decoder, MTP and expert-loader contracts
@@ -91,7 +88,6 @@ from vllm_sail.patch.enhancement.models import (
     minimax_m3_msa,  # noqa: F401
     moe_marlin_gate,  # noqa: F401
     qwen3_moe,  # noqa: F401
-    qwen3_next,  # noqa: F401
     qwen4_exp_cutedsl,  # noqa: F401
     qwen4_exp_mega_moe,  # noqa: F401
     qwen4_exp_mega_moe_block,  # noqa: F401
