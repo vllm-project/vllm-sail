@@ -94,7 +94,7 @@ def test_qwen_smoke_catalog_targets_both_boards(key: str, board: str) -> None:
 
 
 def test_model_sanity_selector_resolves_explicit_board_from_candidate(tmp_path, capsys):
-    policy = "tests/ppu/policy/models/qwen3.8-27b-810e.yaml"
+    policy = "tests/ppu/policy/models/qwen4-35b-a3b-810e.yaml"
     recipe = yaml.safe_load((ROOT / policy).read_text())["recipe"]
     for path in (policy, recipe, "tests/ppu/policy/datasets/gsm8k.yaml"):
         target = tmp_path / path
@@ -153,18 +153,49 @@ def test_builtin_argv_also_pins_the_served_window() -> None:
 
 
 def _recipe_golden_contracts() -> dict[str, dict[str, object]]:
-    import yaml
-
     select = _load_select()
     contracts: dict[str, dict[str, object]] = {}
+
+    def register(resolved, generation):
+        key = resolved["golden_model_key"]
+        contract = {
+            "model_id": resolved["hf_model_id"],
+            "generation_config": dict(generation),
+        }
+        if key in contracts:
+            assert contracts[key] == contract, key
+        contracts[key] = contract
+
     for entry, resolved in select._recipe_entries("", "model_sanity", hardware=None):
         policy = yaml.safe_load((ROOT / entry["policy_path"]).read_text())
         stages = policy["tiers"]["model_sanity"]["stages"]
         eval_stage = next(st for st in stages if st["kind"] == "evalscope")
-        contracts[resolved["golden_model_key"]] = {
-            "model_id": resolved["hf_model_id"],
-            "generation_config": dict(eval_stage["generation"]),
-        }
+        register(resolved, eval_stage["generation"])
+
+    # These retired 810E cases have no standalone evaluator entry. Keep the
+    # original sampling settings independent of the golden under test and
+    # resolve each checkpoint through its retained Fast Sanity policy.
+    standard = {"temperature": 1.0, "top_p": 0.95, "max_tokens": 10240}
+    retired = {
+        "kimi-k2.6-810e": standard,
+        "minimax-m3-810e": standard,
+        "step-5-preview-810e": standard,
+        "qwen3.5-397b-a17b-810e": {**standard, "temperature": 0.6},
+        "qwen3.8-27b-810e": {**standard, "top_p": 1.0},
+        "qwen3.8-flash-next-810e": {
+            **standard,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0,
+        },
+    }
+    for entry, resolved in select._recipe_entries(
+        ",".join(retired), "fast_sanity", hardware="zhenwu_810e"
+    ):
+        key = resolved["golden_model_key"]
+        assert (GOLDEN / f"accuracy_{key}_810e.json").is_file(), key
+        register(resolved, retired[entry["key"]])
     return contracts
 
 

@@ -3428,7 +3428,7 @@ def test_nightly_command_dispatches_exact_cases_and_head_without_formal_status(
         ("/ci nightly", "read", "/ci run nightly <case[,case...]|all>"),
         ("/ci run nightly", "read", "List of available Nightly cases"),
         ("/ci run nightly", "read", "M890 only"),
-        ("/ci run nightly", "read", "/ci run nightly qwen3.8-27b-810e"),
+        ("/ci run nightly", "read", "/ci run nightly qwen4-35b-a3b-810e"),
         ("/ci run nightly all,qwen3.8-27b-810e", "write", "Cannot combine"),
         ("/ci run nightly all,glm-5.3", "write", "Cannot combine"),
         ("/ci run nightly glm-5.3,glm-5.3", "write", "Duplicate"),

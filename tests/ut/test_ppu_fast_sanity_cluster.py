@@ -296,25 +296,18 @@ def test_worker_losing_primary_fails_without_waiting_for_retry(tmp_path):
 
 
 def _kimi_model_policy(tmp_path, monkeypatch, preset, devices, with_golden):
-    # Reuse a full Nightly policy without enrolling Kimi in the default matrix.
-    template = runner.REPO_ROOT / "tests/ppu/policy/models/glm-5.3.yaml"
-    doc = yaml.safe_load(template.read_text())
-    model = "moonshotai/Kimi-K3.1-Pro"
-    recipe = f"recipes/models/{model}.yaml"
+    suffix = "" if devices == 8 else "-810e"
+    slug = f"kimi-k3.1-pro-{preset.replace('_', '-')}{suffix}"
+    policy = runner.REPO_ROOT / f"tests/ppu/policy/models/{slug}.yaml"
+    doc = yaml.safe_load(policy.read_text())
     hardware = "zhenwu_m890" if devices == 8 else "zhenwu_810e"
-    variant = "default" if devices == 8 else "w4a16"
-    doc.update(model_id=model, recipe=recipe, hardware=hardware, variant=variant)
-    del doc["tiers"]["fast_sanity"]
     stages = doc["tiers"]["model_sanity"]["stages"]
-    for stage in stages:
-        stage["preset"] = preset
-    policy = tmp_path / "kimi.yaml"
-    policy.write_text(yaml.safe_dump(doc))
+    assert all(stage["preset"] == preset for stage in stages)
     monkeypatch.setenv("PPU_CI_RECIPE_HARDWARE", hardware)
     monkeypatch.setenv("PPU_CI_DEVICE_COUNT", str(devices))
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
-    # Always isolate the test from any future committed Kimi goldens.
+    # Exercise both pass and pending-review independently of committed goldens.
     golden = tmp_path / "accuracy.json"
     monkeypatch.setattr(gate, "golden_filename", lambda *args: str(golden))
     if with_golden:
@@ -322,7 +315,7 @@ def _kimi_model_policy(tmp_path, monkeypatch, preset, devices, with_golden):
         record = gate.build_accuracy_golden(
             model_key="kimi_k3_1_mxfp4" if devices == 8 else "kimi_k3_1_w4a16",
             chip="890p" if devices == 8 else "810e",
-            checkpoint=model,
+            checkpoint=doc["model_id"],
             dataset_cfg=runner._resolve_dataset_spec(evaluation["dataset"]),
             generation_cfg=evaluation["generation"],
             serving_cfg={},
@@ -330,7 +323,7 @@ def _kimi_model_policy(tmp_path, monkeypatch, preset, devices, with_golden):
             score_num=1319,
         )
         gate.write_golden(record, golden)
-    return runner.REPO_ROOT / recipe, policy
+    return runner.REPO_ROOT / doc["recipe"], policy
 
 
 @pytest.mark.parametrize(

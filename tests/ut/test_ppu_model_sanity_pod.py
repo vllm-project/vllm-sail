@@ -172,9 +172,14 @@ def test_model_sanity_worker(tmp_path, hardware, nodes, devices, primary):
     _write_exec(
         bin_dir / "python",
         f"""#!/usr/bin/env bash
-if [[ "$3" == -c ]]; then echo {devices}; exit 0; fi
-[[ "$3" == - && "$4" == {hardware} ]] || exit 1
-cat >/dev/null
+case "$3" in
+    -c) echo {devices} ;;
+    -) [[ "$4" == {hardware} ]] || exit 1; cat >/dev/null ;;
+    */ppu_k8s_dgcache_path.py)
+        [[ "$4" == writable && "$5" == "$PPU_CI_DG_CACHE_DIR" ]] || exit 1
+        echo "$5" ;;
+    *) exit 1 ;;
+esac
 """,
     )
     _write_exec(

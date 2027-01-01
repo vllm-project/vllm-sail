@@ -19,7 +19,7 @@ from scripts.ci.ppu_pr_nightly import NightlyController, recipe_lanes, resolve_c
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("case", ["glm-5.3", "deepseek-v4-flash"])
+@pytest.mark.parametrize("case", ["glm-5.3-flash", "deepseek-v4.1-flash"])
 def test_resolves_a_built_in_nightly_recipe(case):
     assert resolve_cases(ROOT, case, True) == (
         [case],
@@ -29,7 +29,7 @@ def test_resolves_a_built_in_nightly_recipe(case):
 
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize(
-    "case_spec", ["deepseek-v4-int8-dp-ep", "glm-5.3,deepseek-v4-int8-dp-ep"]
+    "case_spec", ["deepseek-v4-int8-dp-ep", "glm-5.3-flash,deepseek-v4-int8-dp-ep"]
 )
 def test_retired_legacy_case_never_reaches_build(case_spec, enabled):
     with pytest.raises(Rejected, match="Unknown Nightly Recipe policy|disabled"):
@@ -38,11 +38,11 @@ def test_retired_legacy_case_never_reaches_build(case_spec, enabled):
 
 def test_resolves_multiple_recipe_cases_in_request_order():
     recipe_cases, recipe_matrix = resolve_cases(
-        ROOT, "glm-5.3, deepseek-v4-flash", True
+        ROOT, "glm-5.3-flash, deepseek-v4.1-flash", True
     )
-    assert recipe_cases == ["glm-5.3", "deepseek-v4-flash"]
+    assert recipe_cases == ["glm-5.3-flash", "deepseek-v4.1-flash"]
     assert recipe_matrix == build_recipe_matrix(
-        "glm-5.3,deepseek-v4-flash", "model_sanity"
+        "glm-5.3-flash,deepseek-v4.1-flash", "model_sanity"
     )
 
 
@@ -52,6 +52,18 @@ def test_all_selects_only_m890_even_when_810e_policies_are_available():
     assert recipe_matrix == expected_recipe
     assert recipe_cases == [row["key"] for row in expected_recipe["include"]]
     assert {row["hardware"] for row in recipe_matrix["include"]} == {"zhenwu_m890"}
+    assert len(recipe_cases) == 23
+    assert {
+        row["key"]: row["nodes"]
+        for row in recipe_matrix["include"]
+        if row.get("nodes", 1) > 1
+    } == {
+        "deepseek-v4-pro-decode-ep": 4,
+        "glm-5.3-decode-ep": 4,
+        "kimi-k3.1-pro-decode-ep": 4,
+        "kimi-k3.1-pro-prefill": 2,
+        "qwen3.8-2.4t-a95b-decode-ep": 4,
+    }
 
 
 def test_resolves_all_cases_rejected_when_recipes_disabled():
@@ -62,13 +74,15 @@ def test_resolves_all_cases_rejected_when_recipes_disabled():
 @pytest.mark.parametrize(
     "case,enabled,error",
     [
-        ("glm-5.3", False, "disabled"),
+        ("glm-5.3-flash", False, "disabled"),
         ("qwen3.8-27b", True, "selection failed"),
+        ("glm-5.3", True, "selection failed"),
+        ("qwen3.8-27b-810e", True, "selection failed"),
         ("unknown-case", True, "Unknown"),
-        ("glm-5.3,unknown-case", True, "Unknown"),
-        ("all,glm-5.3", True, "Cannot combine"),
-        ("glm-5.3,glm-5.3", True, "Duplicate"),
-        ("glm-5.3,", True, "Use `/ci run nightly"),
+        ("glm-5.3-flash,unknown-case", True, "Unknown"),
+        ("all,glm-5.3-flash", True, "Cannot combine"),
+        ("glm-5.3-flash,glm-5.3-flash", True, "Duplicate"),
+        ("glm-5.3-flash,", True, "Use `/ci run nightly"),
     ],
 )
 def test_invalid_or_disabled_case_never_reaches_build(case, enabled, error):
@@ -77,7 +91,7 @@ def test_invalid_or_disabled_case_never_reaches_build(case, enabled, error):
 
 
 def test_trusted_selector_accepts_only_retired_metadata_on_older_candidates(tmp_path):
-    policy = Path("tests/ppu/policy/models/glm-5.3.yaml")
+    policy = Path("tests/ppu/policy/models/glm-5.3-flash.yaml")
     doc = yaml.safe_load((ROOT / policy).read_text())
     for path in (doc["recipe"], "tests/ppu/policy/datasets/gsm8k.yaml"):
         target = tmp_path / path
@@ -88,15 +102,15 @@ def test_trusted_selector_accepts_only_retired_metadata_on_older_candidates(tmp_
     doc["replaces_legacy_cases"] = ["glm-5.3-mxfp4-tp4"]
     path.write_text(yaml.safe_dump(doc))
 
-    expected = resolve_cases(ROOT, "glm-5.3", True)
-    assert resolve_cases(tmp_path, "glm-5.3", True) == expected
+    expected = resolve_cases(ROOT, "glm-5.3-flash", True)
+    assert resolve_cases(tmp_path, "glm-5.3-flash", True) == expected
     assert resolve_cases(tmp_path, "all", True) == expected
     assert yaml.safe_load(path.read_text()) == doc
 
     doc["unknown_policy_key"] = True
     path.write_text(yaml.safe_dump(doc))
     with pytest.raises(Rejected, match="Recipe policy selection failed"):
-        resolve_cases(tmp_path, "glm-5.3", True)
+        resolve_cases(tmp_path, "glm-5.3-flash", True)
 
 
 def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tmp_path):
@@ -107,19 +121,19 @@ def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tm
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
     shutil.copytree(ROOT / "recipes", tmp_path / "recipes")
     policy_dir = tmp_path / "tests/ppu/policy/models"
-    shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-policy.yaml")
+    shutil.copy(policy_dir / "glm-5.3-flash.yaml", policy_dir / "new-pr-policy.yaml")
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy", True)
     assert recipe_cases == ["new-pr-policy"]
     assert [row["key"] for row in matrix["include"]] == ["new-pr-policy"]
     assert not (selector_dir / "ppu_e2e_models.json").exists()
     with pytest.raises(Rejected, match="Unknown"):
         resolve_cases(tmp_path, "new-pr-case", True)
-    shutil.copy(policy_dir / "glm-5.3.yaml", policy_dir / "new-pr-case.yaml")
+    shutil.copy(policy_dir / "glm-5.3-flash.yaml", policy_dir / "new-pr-case.yaml")
     recipe_cases, matrix = resolve_cases(tmp_path, "new-pr-policy,new-pr-case", True)
     assert recipe_cases == ["new-pr-policy", "new-pr-case"]
     assert [row["key"] for row in matrix["include"]] == recipe_cases
     assert "new-pr-policy" in resolve_cases(tmp_path, "all", True)[0]
-    shutil.copy(policy_dir / "qwen3.8-27b-810e.yaml", policy_dir / "new-board.yaml")
+    shutil.copy(policy_dir / "qwen4-35b-a3b-810e.yaml", policy_dir / "new-board.yaml")
     _, matrix = resolve_cases(tmp_path, "new-board", True)
     assert recipe_lanes(matrix)["include"][0]["hardware"] == "zhenwu_810e"
     assert "new-board" not in resolve_cases(tmp_path, "all", True)[0]
@@ -129,11 +143,11 @@ def test_trusted_selector_reads_new_policies_without_executing_candidate_code(tm
     "selected",
     [
         [],
-        [{"key": "glm-5.3"}],
-        [{"key": "deepseek-v4-flash"}, {"key": "glm-5.3"}],
-        [{"key": "glm-5.3"}, {"key": "glm-5.3"}],
-        [{"key": "glm-5.3"}, {"key": "deepseek-v4-flash"}, {"key": "extra"}],
-        [{"key": "glm-5.3"}, None],
+        [{"key": "glm-5.3-flash"}],
+        [{"key": "deepseek-v4.1-flash"}, {"key": "glm-5.3-flash"}],
+        [{"key": "glm-5.3-flash"}, {"key": "glm-5.3-flash"}],
+        [{"key": "glm-5.3-flash"}, {"key": "deepseek-v4.1-flash"}, {"key": "extra"}],
+        [{"key": "glm-5.3-flash"}, None],
     ],
 )
 def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selected):
@@ -142,7 +156,7 @@ def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selecte
         lambda source, models: selected,
     )
     with pytest.raises(Rejected, match="Expected exact Recipe model sanity cases"):
-        resolve_cases(ROOT, "glm-5.3,deepseek-v4-flash", True)
+        resolve_cases(ROOT, "glm-5.3-flash,deepseek-v4.1-flash", True)
 
 
 @pytest.mark.parametrize(
@@ -153,8 +167,8 @@ def test_explicit_selection_requires_exact_candidate_matrix(monkeypatch, selecte
         ([{}], "Invalid"),
         ([{"key": "../escape"}], "Invalid"),
         ([{"key": "missing-policy"}], "Invalid"),
-        ([{"key": "glm-5.3", "hardware": "zhenwu_m890"}] * 2, "Invalid"),
-        ([{"key": "qwen3.8-27b-810e", "hardware": "zhenwu_810e"}], "M890"),
+        ([{"key": "glm-5.3-flash", "hardware": "zhenwu_m890"}] * 2, "Invalid"),
+        ([{"key": "qwen4-35b-a3b-810e", "hardware": "zhenwu_810e"}], "M890"),
     ],
 )
 def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, error):
@@ -166,7 +180,7 @@ def test_all_selection_rejects_invalid_candidate_matrix(monkeypatch, selected, e
         resolve_cases(ROOT, "all", True)
 
 
-@pytest.mark.parametrize("case_spec", ["glm-5.3", "all"])
+@pytest.mark.parametrize("case_spec", ["glm-5.3-flash", "all"])
 @pytest.mark.parametrize(
     "output,exit_code", [("not-json", 0), ("{}", 0), ('{"include": []}', 1)]
 )
@@ -179,7 +193,7 @@ def test_trusted_selector_failure_has_no_legacy_fallback(
         return subprocess.CompletedProcess(args, exit_code, stdout=output)
 
     monkeypatch.setattr(subprocess, "run", run)
-    policy = tmp_path / "tests/ppu/policy/models/glm-5.3.yaml"
+    policy = tmp_path / "tests/ppu/policy/models/glm-5.3-flash.yaml"
     policy.parent.mkdir(parents=True)
     policy.write_text("{}\n")
     with pytest.raises(Rejected, match="Recipe policy selection failed"):
@@ -190,10 +204,10 @@ def test_trusted_selector_failure_has_no_legacy_fallback(
     "spec,boards",
     [
         ("all", ["zhenwu_m890"]),
-        ("glm-5.3", ["zhenwu_m890"]),
-        ("qwen3.8-27b-810e", ["zhenwu_810e"]),
+        ("glm-5.3-flash", ["zhenwu_m890"]),
+        ("qwen4-35b-a3b-810e", ["zhenwu_810e"]),
         (
-            "qwen3.8-27b-810e,glm-5.3,deepseek-v4-flash-810e",
+            "qwen4-35b-a3b-810e,kimi-k3.1-pro-prefill,kimi-k3.1-pro-decode-ep-810e",
             ["zhenwu_m890", "zhenwu_810e"],
         ),
     ],
@@ -249,22 +263,22 @@ def test_pr_nightly_rejects_unsupported_hardware():
     ],
 )
 def test_device_matrix_uses_the_exact_selected_cases(tmp_path, scope):
-    two_models = "glm-5.3,deepseek-v4-flash"
+    two_models = "glm-5.3-flash,deepseek-v4.1-flash"
     two_cases = build_recipe_matrix(two_models, "model_sanity")
-    _, single_case = resolve_cases(ROOT, "glm-5.3", True)
-    swapped = build_recipe_matrix("deepseek-v4-flash,glm-5.3", "model_sanity")
-    board_case = "deepseek-v4-flash-810e"
+    _, single_case = resolve_cases(ROOT, "glm-5.3-flash", True)
+    swapped = build_recipe_matrix("deepseek-v4.1-flash,glm-5.3-flash", "model_sanity")
+    board_case = "deepseek-v4.1-flash-810e"
     board_matrix = build_recipe_matrix(
         board_case, "model_sanity", hardware="zhenwu_810e"
     )
     values = {
         "810e": (board_case, json.dumps(board_matrix), board_matrix),
         "wrong_board": (board_case, json.dumps(board_matrix), None),
-        "single": ("glm-5.3", json.dumps(single_case), single_case),
+        "single": ("glm-5.3-flash", json.dumps(single_case), single_case),
         "multiple": (two_models, json.dumps(two_cases), two_cases),
-        "extra": ("glm-5.3", json.dumps(two_cases), None),
+        "extra": ("glm-5.3-flash", json.dumps(two_cases), None),
         "wrong_order": (two_models, json.dumps(swapped), None),
-        "duplicate": ("glm-5.3,glm-5.3", json.dumps(single_case), None),
+        "duplicate": ("glm-5.3-flash,glm-5.3-flash", json.dumps(single_case), None),
         "scheduled": ("", "", two_cases),
     }
     requested_models, selected_matrix, expected = values[scope]
@@ -499,7 +513,7 @@ def test_recipe_sanity_isolates_actions_env_and_sanitizes_diagnostics(tmp_path):
                 "RETENTION": "retained",
                 "TRUSTED_CI_DIR": str(diag_dir),
                 "PPU_CI_SOURCE_DIR": str(candidate_dir),
-                "MODEL_KEY": "glm-5.3",
+                "MODEL_KEY": "glm-5.3-flash",
                 "PRIVATE_DIR": str(artifacts),
                 "PUBLIC_DIR": str(public_dir),
                 "TIER": "model_sanity",
@@ -552,7 +566,7 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
         "head_sha": SHA,
         "requester": "author",
         "comment_id": "42",
-        "case_id": "glm-5.3",
+        "case_id": "glm-5.3-flash",
     }
     gh = FakeGitHub()
     gh.add("GET", REPO_ROOT + "/pulls/7", PR)
@@ -564,7 +578,7 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
             "id": 42,
             "issue_url": f"https://api.github.example{REPO_ROOT}/issues/7",
             "user": {"login": "author", "type": "User"},
-            "body": "/ci run nightly glm-5.3",
+            "body": "/ci run nightly glm-5.3-flash",
         },
     )
     env = {
@@ -605,7 +619,7 @@ def test_pr_nightly_cli_validate_and_report_work_without_event_file(tmp_path):
             {
                 "select": {
                     "result": "success",
-                    "outputs": {"recipe_models": "glm-5.3"},
+                    "outputs": {"recipe_models": "glm-5.3-flash"},
                 },
                 "build": {"result": "success"},
                 "recipe": {"result": "success"},

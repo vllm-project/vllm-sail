@@ -29,7 +29,7 @@ MAX_CASE_SPEC_LEN = 150
 USAGE = (
     f"Use `{COMMAND} <case>`, `{COMMAND} <case1>,<case2>`, or `{COMMAND} all` "
     "with Recipe model_sanity policy slugs. `all` runs Zhenwu M890 only. "
-    f"For Zhenwu 810E, request explicit slugs such as `{COMMAND} qwen3.8-27b-810e`."
+    f"For Zhenwu 810E, request explicit slugs such as `{COMMAND} qwen4-35b-a3b-810e`."
 )
 NIGHTLY_HELP = f"{HELP}, `{COMMAND} <case[,case...]|all>`"
 TITLE = re.compile(

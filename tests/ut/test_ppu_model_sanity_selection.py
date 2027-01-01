@@ -19,24 +19,6 @@ HW_810E = "zhenwu_810e"
 TEMPLATE = ROOT / POLICY / "models/minimax-m3.1-flash-810e.yaml"
 
 
-def _kimi_policy(preset, hardware):
-    models = ROOT / POLICY / "models"
-    slug = "kimi-k3.1-pro-" + preset.replace("_", "-")
-    policy = yaml.safe_load((models / f"{slug}.yaml").read_text())
-    template = yaml.safe_load(TEMPLATE.read_text())
-    policy["accuracy_gate"] = template["accuracy_gate"]
-    tier = template["tiers"]["model_sanity"]
-    if hardware == HW_810E:
-        slug += "-810e"
-        policy.update(hardware=hardware, variant="w4a16", tiers={})
-    else:
-        tier.pop("scheduling")
-    for stage in tier["stages"]:
-        stage["preset"] = preset
-    policy["tiers"]["model_sanity"] = tier
-    return slug, policy
-
-
 def _write_policy(root, slug, policy):
     path = root / POLICY / "models" / f"{slug}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,9 +31,11 @@ def _write_policy(root, slug, policy):
 @pytest.fixture
 def candidate(tmp_path):
     shutil.copytree(ROOT / POLICY / "datasets", tmp_path / POLICY / "datasets")
-    for hardware in (HW_M890, HW_810E):
-        for preset in ("prefill", "decode_ep"):
-            _write_policy(tmp_path, *_kimi_policy(preset, hardware))
+    for suffix in ("", "-810e"):
+        for preset in ("prefill", "decode-ep"):
+            slug = f"kimi-k3.1-pro-{preset}{suffix}"
+            path = ROOT / POLICY / "models" / f"{slug}.yaml"
+            _write_policy(tmp_path, slug, yaml.safe_load(path.read_text()))
     return tmp_path
 
 
@@ -91,8 +75,24 @@ def test_nightly_dispatch(candidate):
 
 def test_enrolling_model_sanity_preserves_fast_sanity(candidate):
     cases = "kimi-k3.1-pro-prefill,kimi-k3.1-pro-decode-ep"
-    previous = build_recipe_matrix(cases, "fast_sanity")
-    assert build_recipe_matrix(cases, "fast_sanity", repo_root=candidate) == previous
+    for slug in cases.split(","):
+        path = candidate / POLICY / "models" / f"{slug}.yaml"
+        policy = yaml.safe_load(path.read_text())
+        del policy["tiers"]["model_sanity"]
+        _write_policy(candidate, slug, policy)
+    previous = build_recipe_matrix(cases, "fast_sanity", repo_root=candidate)
+    assert build_recipe_matrix(cases, "fast_sanity") == previous
+
+
+def test_new_multinode_policy_uses_default_schedule(candidate):
+    path = candidate / POLICY / "models/kimi-k3.1-pro-prefill.yaml"
+    policy = yaml.safe_load(path.read_text())
+    del policy["tiers"]["model_sanity"]["scheduling"]
+    _write_policy(candidate, "new-prefill", policy)
+    (row,) = build_recipe_matrix("new-prefill", "model_sanity", repo_root=candidate)[
+        "include"
+    ]
+    assert recipe.MODEL_SANITY_DEFAULTS.items() <= row.items()
 
 
 def test_pr_nightly_all_and_named_lanes(candidate):
