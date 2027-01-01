@@ -24,6 +24,7 @@ from vllm_sail.native.hgml import HgmlError, get_hgml
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.device_allocator import MemAllocator
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
@@ -354,6 +355,12 @@ class PPUPlatform(CudaPlatformBase):
         from vllm_sail.native.cumem import is_available
 
         return is_available()
+
+    @classmethod
+    def get_mem_allocator_instance(cls) -> MemAllocator:
+        from vllm_sail.native import cumem as hggc
+
+        return hggc.get_instance()
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
