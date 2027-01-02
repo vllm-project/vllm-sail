@@ -229,6 +229,28 @@ def resolve_manifest_digest(repo: str, tag: str) -> str:
         return digest
 
 
+def locked_recipe_image(image: str) -> str:
+    """Return a verified offline pin or an empty string for an unlocked tag."""
+    validate_runtime_image(image)
+    if "@" in image:
+        return image
+    with _stage("default-lock"):
+        lock = json.loads(
+            Path(__file__).with_name("ppu_recipe_default_image.lock.json").read_text()
+        )
+        # The scheduler verifies this digest. Changing the reference invalidates
+        # the lock, even if the tag text is unchanged.
+        if (
+            image.rsplit(":", 1)[1] != lock["tag"]
+            or hashlib.sha256(image.encode()).hexdigest() != lock["reference_sha256"]
+        ):
+            return ""
+        digest = lock["digest"]
+        if not _DIGEST_RE.fullmatch(digest):
+            raise ValueError("Invalid default image lock")
+        return f"{_image_repo(image)}@{digest}"
+
+
 def select_recipe_image(config: dict, environ=None) -> dict:
     """Select a digest, resolving mutable tags against the trusted repository.
 
@@ -262,27 +284,12 @@ def select_recipe_image(config: dict, environ=None) -> dict:
     if digest and not _DIGEST_RE.fullmatch(digest):
         raise ValueError("Invalid runtime image digest")
     if not tag and not digest:
+        if image == trusted_image:
+            image = locked_recipe_image(image) or image
         if "@" in image:
             digest = image.split("@", 1)[1]
         else:
             tag = image.rsplit(":", 1)[1]
-            # The default is already verified by the Nightly scheduler and its
-            # run receipt. A changed reference cannot reuse this offline lock.
-            with _stage("default-lock"):
-                lock = json.loads(
-                    Path(__file__)
-                    .with_name("ppu_recipe_default_image.lock.json")
-                    .read_text()
-                )
-                if (
-                    image == trusted_image
-                    and tag == lock["tag"]
-                    and hashlib.sha256(image.encode()).hexdigest()
-                    == lock["reference_sha256"]
-                ):
-                    digest = lock["digest"]
-                    if not _DIGEST_RE.fullmatch(digest):
-                        raise ValueError("Invalid default image lock")
     if not digest:
         with _stage("registry-manifest"):
             digest = resolve_manifest_digest(override_repo or repo, tag)

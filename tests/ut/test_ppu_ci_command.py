@@ -2539,6 +2539,7 @@ def test_ci_reuse_files_cover_controller_and_reachable_reusable_workflows():
         "scripts/ci/build_ppu_wheels.sh",
         "scripts/ci/ppu_k8s_dgcache.py",
         "scripts/ci/ppu_k8s_dgcache_path.py",
+        "scripts/ci/ppu_k8s_triton_cache.py",
         "scripts/ci/ppu_upstream_reuse.sh",
         "scripts/ci/ppu_k8s_pod_entrypoint.sh",
         "scripts/ci/ppu_image_stack.py",
